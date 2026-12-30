@@ -124,11 +124,11 @@ class TestToolResultWindowProcessor:
     @pytest.mark.asyncio
     async def test_matches_tool_name_by_suffix(self, tmp_path):
         # A bare suffix matches a registry-prefixed tool name.
-        config = ToolResultWindowProcessorConfig(tool_names=["browser_snapshot"], keep_last_k=1)
+        config = ToolResultWindowProcessorConfig(tool_names=["web_search"], keep_last_k=1)
         context, _ = await build_context(str(tmp_path), config)
 
-        mcp_name = "mcp_playwright-official_browser_snapshot"
-        msgs: List = [UserMessage(content="browse")]
+        mcp_name = "mcp_search-official_web_search"
+        msgs: List = [UserMessage(content="search")]
         msgs += tool_round("s0", mcp_name, "snap-old-" + "x" * 100)
         msgs += tool_round("s1", mcp_name, "snap-new-" + "x" * 100)
         await context.add_messages(msgs)

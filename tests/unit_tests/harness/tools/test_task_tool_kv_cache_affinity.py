@@ -12,7 +12,7 @@ from openjiuwen.harness.tools.subagent.task_tool import TaskTool
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["general-purpose", "browser_agent", "verification_agent"])
+@pytest.mark.parametrize("kind", ["general-purpose", "research_agent", "verification_agent"])
 @pytest.mark.parametrize("fails", [False, True])
 async def test_independent_task_evicts_cache_after_success_or_failure(kind, fails):
     inputs_seen, cleaned = [], []

@@ -108,8 +108,7 @@ def test_create_auto_harness_agent_includes_tool_tracker():
     assert captured["enable_task_planning"] is True
     assert captured["enable_async_subagent"] is True
     subagents = captured["subagents"]
-    assert any(isinstance(spec, SubAgentConfig) and spec.agent_card.name == "explore_agent" for spec in subagents)
-    assert any(isinstance(spec, SubAgentConfig) and spec.agent_card.name == "browser_agent" for spec in subagents)
+    assert [spec.agent_card.name for spec in subagents if isinstance(spec, SubAgentConfig)] == ["explore_agent"]
     assert isinstance(captured["sys_operation"], SysOperation)
     assert captured["sys_operation"]._run_config.shell_allowlist is None
     assert captured["sys_operation"]._run_config.restrict_to_sandbox is False

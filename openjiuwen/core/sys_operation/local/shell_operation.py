@@ -14,6 +14,10 @@ from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, 
 import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.common.security.web_automation import (
+    WEB_AUTOMATION_DISABLED_REASON,
+    is_browser_automation_shell_command,
+)
 from openjiuwen.core.sys_operation.local.process_launcher import create_process
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.common.exception.errors import build_error
@@ -199,7 +203,7 @@ def _split_shell_segments(command: str) -> list[str]:
             current = []
             index += 2
             continue
-        if quote is None and char in {"|", ";", "\n", "\r"}:
+        if quote is None and char in {"|", "&", ";", "\n", "\r"}:
             segment = "".join(current).strip()
             if segment:
                 segments.append(segment)
@@ -247,8 +251,6 @@ class ShellOperation(BaseShellOperation):
     # 每个条目: (pattern, description, auto_env_overrides | None)
     # auto_env_overrides 会在检测到时自动注入环境变量，降低挂死概率。
     _TUI_COMMAND_PATTERNS: List[Tuple[re.Pattern, str, Optional[Dict[str, str]]]] = [
-        (re.compile(r"\b(npx\s+)?playwright\s+test\b", re.IGNORECASE),
-         "Playwright test runner may require TTY", {"CI": "true"}),
         (re.compile(r"\b(npm|npx|yarn|pnpm)\s+(run\s+)?test\b", re.IGNORECASE),
          "Test runner (npm/pnpm/yarn) may require TTY", {"CI": "true"}),
         (re.compile(r"\bvitest\b.*(--watch|--ui)", re.IGNORECASE),
@@ -359,6 +361,12 @@ class ShellOperation(BaseShellOperation):
         Returns:
             asyncio.subprocess.Process
         """
+        if any(is_browser_automation_shell_command(segment) for segment in _split_shell_segments(command)):
+            raise build_error(
+                StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR,
+                execution="_create_subprocess",
+                error_msg=WEB_AUTOMATION_DISABLED_REASON,
+            )
         args, use_shell, _ = self._resolve_execution_plan(command, shell_type)
 
         # 进程组隔离：创建新 session，后续可用 os.killpg() 清理整棵进程树。

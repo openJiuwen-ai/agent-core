@@ -9,10 +9,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from openjiuwen.rsi.evaluator.evidence_adapters.web import (
-    WebArtifactAdapter,
-)
-
 
 def collect_artifact_runtime_evidence(
     artifacts_dir: Path,
@@ -24,7 +20,11 @@ def collect_artifact_runtime_evidence(
     judge_skills: list[str] | None = None,
     score_policy: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Collect bounded machine evidence requested by active judge skills."""
+    """Return no live browser evidence; static artifact analysis stays elsewhere.
+
+    The signature remains compatible with existing evaluator callers. Legacy
+    browser-evidence cache entries are intentionally not reused.
+    """
     cache_path = evidence_dir / "artifact_runtime_evidence.json"
     request_payload = {
         "viewport_widths": sorted(viewport_widths or []),
@@ -48,28 +48,18 @@ def collect_artifact_runtime_evidence(
             legacy_cache_matches = (
                 isinstance(cached, dict) and request_is_legacy_default and "request_fingerprint" not in cached
             )
-            if fingerprint_matches or legacy_cache_matches:
+            cache_is_legacy_browser_evidence = isinstance(cached, dict) and (
+                cached.get("evidence_profile") == "web_browser" or cached.get("adapter") == "web"
+            )
+            if (fingerprint_matches or legacy_cache_matches) and not cache_is_legacy_browser_evidence:
                 return cached
         except (OSError, json.JSONDecodeError):
             pass
-    profiles = set(evidence_profiles or [])
-    adapters = (("web_browser", WebArtifactAdapter()),)
-    for profile, adapter in adapters:
-        if (not profiles or profile in profiles) and adapter.supports(artifacts_dir):
-            evidence = adapter.collect(
-                artifacts_dir,
-                evidence_dir,
-                viewport_widths=viewport_widths,
-                verification=web_verification,
-            )
-            evidence["evidence_profile"] = profile
-            break
-    else:
-        evidence = {
-            "adapter": "none",
-            "status": "not_applicable",
-            "observations": [],
-        }
+    evidence: dict[str, Any] = {
+        "adapter": "none",
+        "status": "not_applicable",
+        "observations": [],
+    }
     evidence_dir.mkdir(parents=True, exist_ok=True)
     evidence["judge_skills"] = list(judge_skills or [])
     evidence["score_policy"] = dict(score_policy or {})

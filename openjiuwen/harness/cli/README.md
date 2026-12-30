@@ -360,20 +360,8 @@ CLI Agent 可以将复杂任务委派给专用子 Agent，通过 SessionRail 在
 |----------|------|------|
 | **code_agent** | 软件工程 / 编码任务 | 资深软件工程师，擅长把任务落到可运行的代码与可验证的结果。自带 SysOperationRail 工具集 |
 | **research_agent** | 研究调查任务 | 专注研究与调查，每次给出一个主题进行深度分析。自带 SysOperationRail 工具集 |
-| **browser_agent** | 浏览器自动化 | 使用 Playwright 执行网页操作（点击、填表、截图等）。需安装额外依赖 |
 
-### 5.4 Browser 子 Agent
-
-**前置条件：** 需要安装 Playwright 相关依赖。
-
-```bash
-pip install playwright
-playwright install chromium
-```
-
-> **注意：** 如果未安装 Playwright，browser_agent 会被自动跳过，不影响其他功能使用。
-
-### 5.5 MCP 服务器扩展
+### 5.4 MCP 服务器扩展
 
 通过 `~/.openjiuwen/mcp.json` 配置外部 MCP（Model Context Protocol）服务器，动态扩展 Agent 工具集。格式兼容 Claude Code：
 
@@ -392,7 +380,7 @@ playwright install chromium
 
 支持的传输方式：`stdio`、`sse`、`streamable-http`。
 
-### 5.6 技能系统（Skills）
+### 5.5 技能系统（Skills）
 
 SkillUseRail 会扫描以下目录（优先级从高到低）：
 

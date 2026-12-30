@@ -30,7 +30,6 @@ class SubagentTaskScope:
 class TaskRequest:
     subagent_type: str
     task_description: str
-    browser_capabilities: tuple[str, ...] | None = None
 
 
 @dataclass

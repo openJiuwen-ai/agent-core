@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 
 import pytest
-from dotenv import load_dotenv
 
 from openjiuwen.core.runner import Runner
 from openjiuwen.harness.schema.config import VisionModelConfig
@@ -22,19 +21,6 @@ def _vision_system_tests_enabled() -> bool:
         "yes",
         "on",
     }
-
-
-def _load_vision_repo_dotenv(override: bool = True) -> None:
-    env_file = (
-        Path(__file__).resolve().parents[4]
-        / "openjiuwen"
-        / "harness"
-        / "tools"
-        / "browser_move"
-        / ".env"
-    )
-    if env_file.exists():
-        load_dotenv(env_file, override=override)
 
 
 def _write_red_png(path: Path) -> None:
@@ -133,7 +119,6 @@ def test_runner_stop_clears_registered_vision_tools():
     reason="Set RUN_VISION_SYSTEM_TESTS=1 to run live vision system tests.",
 )
 def test_create_vision_tools_with_real_api_from_env(tmp_path: Path):
-    _load_vision_repo_dotenv(override=True)
     vision_model_config = VisionModelConfig.from_env()
     if not vision_model_config.api_key:
         pytest.skip(

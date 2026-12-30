@@ -35,8 +35,8 @@ from openjiuwen.harness.subagent_types import (
     resolved_type_from_parent,
     tool_owner_id_of,
 )
-# Keep the delegation deadline above the browser runtime's 600-second task
-# budget so subagent startup and final response assembly are not cut short.
+# Keep the delegation deadline above long-running subagent budgets so startup
+# and final response assembly are not cut short.
 DEFAULT_SUBAGENT_TASK_TIMEOUT_S = 1800.0
 
 
@@ -101,16 +101,9 @@ class TaskTool(Tool):
                 resolved = self._resolve_requested_type(kind)
                 if isinstance(resolved, ToolOutput):
                     raise ValueError(str(resolved.error))
-                capabilities = task.get("browser_capabilities")
-                if capabilities is not None:
-                    if (
-                        resolved != "browser_agent"
-                        or not isinstance(capabilities, list)
-                        or any(not isinstance(item, str) for item in capabilities)
-                    ):
-                        raise ValueError("invalid_arguments: invalid browser_capabilities")
-                    capabilities = tuple(capabilities)
-                requests.append(TaskRequest(resolved, description, capabilities))
+                if "browser_capabilities" in task:
+                    raise ValueError("invalid_arguments: browser automation is permanently disabled")
+                requests.append(TaskRequest(resolved, description))
         elif "tasks" in inputs or not task_ids or len(task_ids) > 128:
             raise ValueError("invalid_arguments: wait/cancel requires task_ids and no tasks")
         timeout = inputs.get("timeout_s")
@@ -192,13 +185,8 @@ class TaskTool(Tool):
     async def _execute_subagent_task(self, execution, query=None):
         request = execution.request
         if execution.subagent is None:
-            extras = (
-                {}
-                if request.browser_capabilities is None
-                else {"browser_capabilities": list(request.browser_capabilities)}
-            )
             execution.subagent = self.parent_agent.create_subagent(
-                request.subagent_type, execution.child_session_id, isolated=True, **extras
+                request.subagent_type, execution.child_session_id, isolated=True
             )
         if not execution.resources_prepared:
             await prepare_subagent_task_resources(execution.subagent)

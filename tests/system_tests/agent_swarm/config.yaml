@@ -98,10 +98,10 @@ x-shared-subagents: &shared_subagents
 #      - type: core.web_fetch
 #        params: { language: cn }
   - agent_card:
-      name: browser_agent
-      description: "浏览器自动化代理，使用浏览器工具完成导航、交互和信息提取。"
-    system_prompt: "你是浏览器自动化代理，负责执行网页任务。请如实、简洁地汇报结果。"
-    factory_name: core.browser_agent
+      name: research_agent
+      description: "研究调查专家，围绕一个主题使用普通网页搜索和 HTTP 抓取开展调研。"
+    system_prompt: "你是研究助理，负责围绕用户输入的主题开展调研，仅需返回最终研究结果。"
+    factory_name: core.subagent.research_agent
     rails:
       - type: core.sys_operation
 

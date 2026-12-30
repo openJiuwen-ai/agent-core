@@ -7,7 +7,7 @@ These scripts drive an Android device or emulator through [uiautomator2](https:/
 | --- | --- |
 | [`run_mobile_gui_agent.py`](run_mobile_gui_agent.py) | Run the mobile GUI agent end-to-end. |
 | [`run_mobile_gui_agent_with_skills.py`](run_mobile_gui_agent_with_skills.py) | Same agent with **skill discovery** enabled; copies bundled skills (`scheduling`, `github-com`) into a temp workspace so the agent can read and follow them via multimodal skill rails. |
-| [`run_mobile_gui_subagent.py`](run_mobile_gui_subagent.py) | Run a **coordinator DeepAgent** with browser, code, and mobile GUI subagents; the parent delegates through `task_tool` when a specialized subagent fits the task. |
+| [`run_mobile_gui_subagent.py`](run_mobile_gui_subagent.py) | Run a **coordinator DeepAgent** with code and mobile GUI subagents; the parent delegates through `task_tool` when a specialized subagent fits the task. |
 
 
 All commands below assume your current working directory is the **repository root** (`agent-core-mobile`).
@@ -114,7 +114,7 @@ uv run python examples/mobile_gui/run_mobile_gui_agent_with_skills.py
 
 ## 6. Run `run_mobile_gui_subagent.py`
 
-Runs a parent DeepAgent that can delegate to **browser**, **code**, and **mobile GUI** subagents. The coordinator handles simple requests itself and calls `task_tool` when a subagent is a better fit. Browser delegation needs Playwright/MCP configured like other browser examples.
+Runs a parent DeepAgent that can delegate to **code** and **mobile GUI** subagents. The coordinator handles simple requests itself and calls `task_tool` when a subagent is a better fit.
 
 Optional coordinator prompt overrides in `examples/mobile_gui/.env`:
 

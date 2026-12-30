@@ -315,21 +315,6 @@ class SessionsSpawnTool(Tool):
                 ),
             )
         subagent_type = resolver_result
-        browser_capabilities: Optional[List[str]] = None
-        if str(subagent_type) == "browser_agent":
-            raw_capabilities = inputs.get("browser_capabilities")
-            if raw_capabilities is None:
-                browser_capabilities = []
-            elif isinstance(raw_capabilities, list) and all(
-                isinstance(capability, str) for capability in raw_capabilities
-            ):
-                browser_capabilities = list(raw_capabilities)
-            else:
-                raise build_error(
-                    StatusCode.TOOL_SESSION_TOOL_INVOKED,
-                    reason="'browser_capabilities' must be a list of strings",
-                )
-
         task_id = uuid.uuid4().hex
         parent_session = kwargs.get("session", None)
         if not isinstance(parent_session, Session):
@@ -346,8 +331,6 @@ class SessionsSpawnTool(Tool):
             "sub_session_id": sub_session_id,
             "parent_session_id": parent_session_id,
         }
-        if browser_capabilities is not None:
-            task_metadata["browser_capabilities"] = browser_capabilities
 
         await tm.add_task(
             CoreTask(

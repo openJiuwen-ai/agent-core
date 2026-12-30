@@ -10,7 +10,7 @@ MCP（Model Context Protocol）是一种用于在AI智能体与外部工具/服�
 | **本地进程对接** | 通过 Stdio 与本地 MCP Server 通信 |
 | **远程服务对接** | 通过 SSE/Streamable-HTTP 对接远程 MCP 服务 |
 | **OpenAPI 转换** | 将 OpenAPI 规范自动转换为 MCP 工具 |
-| **Playwright 支持** | 提供浏览器自动化 MCP 客户端 |
+| **网页自动化限制** | 永久拒绝 Playwright、CDP 及浏览器自动化 MCP 配置和工具 |
 | **认证机制** | 支持 Header/Query 参数认证 |
 | **工具发现** | 自动列出并注册 MCP 服务器提供的所有工具 |
 | **生命周期管理** | MCP 服务器的添加、刷新、移除 |
@@ -128,7 +128,7 @@ McpServerConfig 包含以下核心配置项：
 | `server_id` | str | 服务器唯一标识（默认自动生成） |
 | `server_name` | str | 服务器名称 |
 | `server_path` | str | 服务器路径/地址/文件路径 |
-| `client_type` | str | 传输类型：sse/stdio/streamable-http/openapi/playwright |
+| `client_type` | str | 传输类型：sse/stdio/streamable-http/openapi |
 | `params` | dict | 额外参数（如 StdioServerParameters 的 command/args） |
 | `auth_headers` | dict | HTTP认证Header（仅SSE/StreamableHttp） |
 | `auth_query_params` | dict[str, str] | HTTP认证Query参数 |
@@ -192,19 +192,11 @@ mcp_config = McpServerConfig(
 )
 ```
 
-### 4.5 Playwright 浏览器自动化
+### 4.5 网页自动化限制
 
-Playwright 适用于需要浏览器自动化操作的 MCP 服务，如网页抓取、UI 测试等场景。
+本地网页浏览器自动化已永久禁用。`McpServerConfig` 会在连接前拒绝 Playwright 和 CDP 端点；改名后的服务器如果暴露浏览器自动化工具，会在工具发现后、注册前被拒绝；直接调用 `MCPTool.invoke()` 时还会在执行前再次检查。环境变量、YAML、RPC 和历史持久化任务均不能重新开启这些能力。
 
-```python
-# Playwright 配置示例
-mcp_config = McpServerConfig(
-    server_id="playwright-browser",
-    server_name="browser-automation",
-    server_path="http://localhost:9222",  # Playwright MCP Server 地址
-    client_type="playwright",
-)
-```
+普通 `web_search`、`web_fetch`、`http_request` 和非浏览器 MCP 工具仍然可用。
 
 ---
 

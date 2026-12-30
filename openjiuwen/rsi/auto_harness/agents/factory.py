@@ -7,7 +7,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
-from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.single_agent.schema.agent_card import (
     AgentCard,
@@ -200,9 +199,6 @@ def _build_subagents(
     workspace: Optional[str] = None,
 ) -> list[object]:
     """Build the reusable subagents exposed to auto-harness."""
-    from openjiuwen.harness.subagents.browser_agent import (
-        build_browser_agent_config,
-    )
     from openjiuwen.harness.subagents.explore_agent import (
         DEFAULT_EXPLORE_AGENT_DESCRIPTION,
         build_explore_agent_config,
@@ -225,20 +221,6 @@ def _build_subagents(
             max_iterations=config.resolve_agent_iterations("explore_subagent", 20),
         ),
     ]
-    try:
-        subagents.append(
-            build_browser_agent_config(
-                config.model,
-                workspace=subagent_workspace,
-                language=resolved_language,
-                max_iterations=config.resolve_agent_iterations("browser_subagent", 20),
-            )
-        )
-    except Exception:  # noqa: BLE001
-        logger.debug(
-            "Browser subagent not available for auto-harness",
-            exc_info=True,
-        )
     return subagents
 
 

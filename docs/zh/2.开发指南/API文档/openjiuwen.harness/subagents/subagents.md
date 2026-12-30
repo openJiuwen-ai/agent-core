@@ -4,51 +4,6 @@
 
 ---
 
-## function create_browser_agent
-
-```python
-def create_browser_agent(
-    model: Model,
-    *,
-    card: Optional[AgentCard] = None,
-    system_prompt: Optional[str] = None,
-    tools: Optional[List[Tool | ToolCard]] = None,
-    mcps: Optional[List[McpServerConfig]] = None,
-    subagents: Optional[List[SubAgentConfig | DeepAgent]] = None,
-    rails: Optional[List[AgentRail]] = None,
-    enable_task_loop: bool = False,
-    max_iterations: int = 15,
-    workspace: Optional[str | Workspace] = None,
-    skills: Optional[List[str]] = None,
-    backend: Optional[Any] = None,
-    sys_operation: Optional[SysOperation] = None,
-    language: Optional[str] = None,
-    prompt_mode: Optional[str] = None,
-    settings: Optional[RuntimeSettings] = None,
-    **config_kwargs: Any,
-) -> DeepAgent
-```
-
-创建浏览器子智能体，配备 Playwright 运行时工具。自动注入 `BrowserRuntimeRail` 和浏览器运行时工具。
-
-**参数**:
-
-| 参数 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `model` | `Model` | *(必填)* | 预构建的 Model 实例 |
-| `card` | `Optional[AgentCard]` | `None` | 智能体身份卡。为 None 时创建 `name="browser_agent"` 的默认卡 |
-| `system_prompt` | `Optional[str]` | `None` | 系统提示词。为 None 时使用浏览器专用默认提示词 |
-| `tools` | `Optional[List[Tool \| ToolCard]]` | `None` | 额外工具（追加到浏览器运行时工具之后） |
-| `mcps` | `Optional[List[McpServerConfig]]` | `None` | MCP 服务器配置 |
-| `subagents` | `Optional[List[SubAgentConfig \| DeepAgent]]` | `None` | 子智能体配置 |
-| `rails` | `Optional[List[AgentRail]]` | `None` | 额外 Rails（追加到 BrowserRuntimeRail 之后） |
-| `settings` | `Optional[RuntimeSettings]` | `None` | Playwright 运行时设置。为 None 时从 Model 配置推导 |
-| `**config_kwargs` | `Any` | — | 转发到 `create_deep_agent()` |
-
-**返回值**: `DeepAgent` — 已配置的浏览器智能体实例。
-
----
-
 ## function create_code_agent
 
 ```python

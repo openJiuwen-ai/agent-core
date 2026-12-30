@@ -6,16 +6,16 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
-
 import requests
 from PIL import Image
 
 import common as common
 
+logger = logging.getLogger(__name__)
+
 _fetch_session = requests.Session()
 _fetch_session.headers.update({
-    "User-Agent": common.STEALTH_UA,
+    "User-Agent": common.HTTP_USER_AGENT,
     "Referer": "https://www.google.com/",
 })
 

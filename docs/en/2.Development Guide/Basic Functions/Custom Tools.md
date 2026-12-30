@@ -125,7 +125,7 @@ openJiuwen provides the `MCPTool` class to wrap MCP services. The resulting `MCP
 
 ## Using the MCPTool class to wrap MCP services
 
-After developers implement and deploy custom MCP services, they can use the `MCPTool` class provided by openJiuwen for encapsulation. The `MCPTool` class requires configuration of an `McpCard` to define the input schema, service name, and other information to describe the MCP service, along with an MCP Client. Currently, various MCP clients such as SSE, stdio, and playwright are supported.
+After developers implement and deploy custom MCP services, they can use the `MCPTool` class provided by openJiuwen for encapsulation. The `MCPTool` class requires configuration of an `McpCard` to define the input schema, service name, and other information to describe the MCP service, along with an MCP Client. SSE, stdio, Streamable HTTP, and OpenAPI clients are supported for non-browser services. Playwright, CDP, and browser-automation MCP tools are permanently rejected; ordinary web search, web fetch, and HTTP tools remain available.
 
 ```python
 # Example of encapsulating a weather MCP service

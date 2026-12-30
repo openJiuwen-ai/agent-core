@@ -22,8 +22,8 @@ def test_subagent_type_name_reads_agent_card_or_card() -> None:
     spec = SimpleNamespace(agent_card=SimpleNamespace(name="  research_agent  "))
     assert subagent_type_name(spec) == "research_agent"
 
-    agent = SimpleNamespace(card=SimpleNamespace(name="browser_agent"))
-    assert subagent_type_name(agent) == "browser_agent"
+    agent = SimpleNamespace(card=SimpleNamespace(name="research_agent"))
+    assert subagent_type_name(agent) == "research_agent"
 
     mixed = SimpleNamespace(
         agent_card=SimpleNamespace(name=object()),
@@ -44,6 +44,8 @@ def test_listed_subagent_types_dedupes_and_skips_nameless() -> None:
         SimpleNamespace(card=None),
         SimpleNamespace(agent_card=SimpleNamespace(name="general-purpose")),
         SimpleNamespace(card=SimpleNamespace(name="research_agent")),
+        SimpleNamespace(agent_card=SimpleNamespace(name="browser_agent")),
+        SimpleNamespace(agent_card=SimpleNamespace(name="hidden"), factory_name="browser_runtime"),
     ]
     assert listed_subagent_types(specs) == ["general-purpose", "research_agent"]
 
@@ -56,6 +58,8 @@ def test_resolve_subagent_type_aliases_only_when_registered() -> None:
     assert resolve_subagent_type("research_agent", available) == "research_agent"
     assert resolve_subagent_type("missing", available) is None
     assert resolve_subagent_type("general_agent", ["research_agent"]) is None
+    assert resolve_subagent_type("browser_agent", ["browser_agent"]) is None
+    assert resolve_subagent_type("core.browser_agent", ["core.browser_agent"]) is None
 
 
 def test_apply_subagent_type_enum_writes_and_clears() -> None:
@@ -98,7 +102,9 @@ def test_tool_owner_id_prefers_deep_config() -> None:
 def test_resolved_type_from_parent_skips_mock_and_missing() -> None:
     from unittest.mock import MagicMock
 
-    assert resolved_type_from_parent(SimpleNamespace(), "browser_agent") == "browser_agent"
+    assert resolved_type_from_parent(SimpleNamespace(), "research_agent") == "research_agent"
+    assert resolved_type_from_parent(SimpleNamespace(), "browser_agent") is None
+    assert resolved_type_from_parent(SimpleNamespace(), "core.browser_agent") is None
 
     parent = SimpleNamespace(resolve_subagent_type=lambda name: "general-purpose")
     assert resolved_type_from_parent(parent, "general_agent") == "general-purpose"
@@ -108,7 +114,7 @@ def test_resolved_type_from_parent_skips_mock_and_missing() -> None:
 
     mock_parent = MagicMock()
     mock_parent.resolve_subagent_type.return_value = MagicMock()
-    assert resolved_type_from_parent(mock_parent, "browser_agent") == "browser_agent"
+    assert resolved_type_from_parent(mock_parent, "research_agent") == "research_agent"
 
 
 def test_listed_types_from_parent_ignores_non_strings() -> None:

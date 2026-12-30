@@ -1,14 +1,15 @@
 # MCP Examples
 
-Five end-to-end examples — one per MCP transport type supported by openjiuwen.
+Four end-to-end examples — one per general-purpose MCP transport type supported by openjiuwen.
 
 | Transport | Port | Server tool | Use case |
 |-----------|------|-------------|----------|
 | SSE | 3001 | `fastmcp` | Calculator (add, subtract, multiply, divide, power) |
 | Stdio | — | `fastmcp` | Text processing (word_count, reverse, uppercase …) |
 | Streamable HTTP | 3002 | `fastmcp` | Note-taking CRUD |
-| Playwright | 3003 | `fastmcp` + `playwright` | Browser automation (navigate, text, links, screenshot) |
 | OpenAPI | 3004 | `aiohttp` | Task REST API converted to MCP tools |
+
+Local browser automation through Playwright, CDP, or browser-automation MCP tools is permanently rejected. Ordinary web search, web fetch, HTTP tools, and non-browser MCP servers remain supported.
 
 Each transport type has **four client patterns**, shown in the table below:
 
@@ -79,31 +80,6 @@ python streamable_http/client_as_workflow.py
 python streamable_http/client_as_resources_runner.py
 ```
 
-### Playwright
-
-```bash
-# Install playwright if needed
-pip install playwright && playwright install chromium
-
-# Terminal 1 — server
-python playwright/server.py
-
-# Terminal 2 — direct client
-python playwright/client_direct.py
-
-# Terminal 2 — MCPTool client
-python playwright/client_as_tool.py
-
-# Terminal 2 — Workflow
-python playwright/client_as_workflow.py
-
-# Terminal 2 — Runner / ResourceMgr
-python playwright/client_as_resources_runner.py
-```
-
-> **Tip:** You can also connect to the official Node.js Playwright MCP server via Stdio.
-> See the commented-out section in `playwright/client_direct.py`.
-
 ### OpenAPI
 
 ```bash
@@ -163,14 +139,6 @@ python sse/client_as_resources_runner.py --visualize
 - **client_as_tool.py** — wraps note tools in `MCPTool` and runs the CRUD workflow via `Tool.invoke()`.
 - **client_as_workflow.py** — builds a `Workflow` (`Start → ToolComponent[add_note] → End`), binds the `add_note` MCPTool, and invokes it three times with different note contents.
 - **client_as_resources_runner.py** — registers the Streamable HTTP server via `add_mcp_server()` with `client_type="streamable-http"`, invokes `add_note` directly, then registers and runs the workflow three times.
-
-### Playwright (`playwright/`)
-
-- **server.py** — `FastMCP` SSE server on `http://127.0.0.1:3003/sse` wrapping `playwright-python` to expose browser tools.
-- **client_direct.py** — `PlaywrightClient` connects via SSE and calls `browser_navigate`, `browser_get_text`, `browser_get_links`, and `browser_take_screenshot` directly.
-- **client_as_tool.py** — wraps all four browser tools in `MCPTool` and invokes via `Tool.invoke()`.
-- **client_as_workflow.py** — builds a `Workflow` (`Start → ToolComponent[browser_navigate] → End`), binds the `browser_navigate` MCPTool, and invokes with `{"url": "https://example.com"}`.
-- **client_as_resources_runner.py** — registers the Playwright server via `add_mcp_server()` with `client_type="playwright"`, invokes `browser_navigate` directly, then registers and runs the workflow.
 
 ### OpenAPI (`openapi/`)
 
@@ -300,5 +268,4 @@ await Runner.stop()
 | SSE | `"sse"` | SSE endpoint URL |
 | Stdio | `"stdio"` | `""` (use `params` for subprocess command) |
 | Streamable HTTP | `"streamable-http"` | HTTP endpoint URL |
-| Playwright | `"playwright"` | SSE endpoint URL of the Playwright server |
 | OpenAPI | `"openapi"` | Path to the OpenAPI spec file (`.yaml` / `.json`) |

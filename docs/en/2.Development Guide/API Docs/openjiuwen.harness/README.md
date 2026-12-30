@@ -16,5 +16,5 @@ API documentation for the agent harness framework — built-in planning, context
 | [`rails/evolution/skill_evolution_rail`](./rails/evolution/skill_evolution_rail.md) | Regular skill online evolution (`SkillEvolutionRail`) |
 | [`rails/evolution/team_skill_evolution_rail`](./rails/evolution/team_skill_evolution_rail.md) | Team skill creation and online evolution (`TeamSkillCreateRail`, `TeamSkillEvolutionRail`, `TeamSkillRail`) |
 | [`tools`](./tools/tools.md) | Built-in tools overview (27 tools) |
-| [`subagents`](./subagents/subagents.md) | Sub-agent factory functions (`create_browser_agent`, `create_code_agent`, `create_research_agent`) |
+| [`subagents`](./subagents/subagents.md) | Sub-agent factory functions (`create_code_agent`, `create_research_agent`) |
 | [`prompts`](./prompts/prompts.md) | Prompt assembly (`PromptMode`, `SystemPromptBuilder`, `PromptReport`, sanitizers) |

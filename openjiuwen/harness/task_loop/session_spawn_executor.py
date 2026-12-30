@@ -85,7 +85,6 @@ class SessionSpawnExecutor(TaskExecutor):
             )
             return
         query = meta.get("task_description", "")
-        browser_capabilities = meta.get("browser_capabilities")
         affinity_enabled = kv_cache_hooks.affinity_enabled(self._deep_agent)
         parent_session_id = meta.get("parent_session_id") or session.get_session_id()
         if affinity_enabled:
@@ -104,14 +103,7 @@ class SessionSpawnExecutor(TaskExecutor):
 
         subagent = None
         try:
-            if subagent_type == "browser_agent":
-                subagent = self._deep_agent.create_subagent(
-                    subagent_type,
-                    cid,
-                    browser_capabilities=list(browser_capabilities or []),
-                )
-            else:
-                subagent = self._deep_agent.create_subagent(subagent_type, cid)
+            subagent = self._deep_agent.create_subagent(subagent_type, cid)
             await prepare_subagent_task_resources(subagent)
             subagent_inputs = {
                 "query": query,

@@ -19,8 +19,6 @@ _RAW_HTTP_ALLOWLIST = frozenset({
     # The web tools' transport; every hop goes through outbound.async_client.
     "web/_http.py",
     # Pre-existing modules outside net_guard's tool scope.
-    "browser_move/drivers/managed_browser.py",
-    "browser_move/playwright_runtime/service.py",
     "multimodal/audio.py",
 })
 

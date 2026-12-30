@@ -16,22 +16,22 @@ from openjiuwen.core.single_agent.ability_manager import (
 
 
 def _server(
-    server_id: str = "playwright_official_stdio",
-    server_name: str = "playwright-official",
+    server_id: str = "search_official_stdio",
+    server_name: str = "search-official",
 ) -> McpServerConfig:
     return McpServerConfig(
         server_id=server_id,
         server_name=server_name,
-        server_path="stdio://playwright",
+        server_path="stdio://search",
         client_type="stdio",
     )
 
 
 def _tool_infos() -> list[ToolInfo]:
     return [
-        ToolInfo(name="browser_click", description="click", parameters={}),
-        ToolInfo(name="browser_pdf_save", description="pdf", parameters={}),
-        ToolInfo(name="browser_mouse_click_xy", description="vision", parameters={}),
+        ToolInfo(name="web_search", description="click", parameters={}),
+        ToolInfo(name="web_fetch", description="pdf", parameters={}),
+        ToolInfo(name="http_request", description="vision", parameters={}),
     ]
 
 
@@ -50,30 +50,30 @@ async def test_mcp_allowlist_filters_model_visible_schemas_and_cached_cards() ->
     config = _server()
     manager = AbilityManager()
     manager.add(config)
-    manager.set_mcp_tool_allowlist(config, ["browser_click", "browser_pdf_save"])
+    manager.set_mcp_tool_allowlist(config, ["web_search", "web_fetch"])
 
     visible_names = await _visible_names(manager, _tool_infos())
 
     assert visible_names == {
-        "mcp_playwright-official_browser_click",
-        "mcp_playwright-official_browser_pdf_save",
+        "mcp_search-official_web_search",
+        "mcp_search-official_web_fetch",
     }
-    assert "mcp_playwright-official_browser_mouse_click_xy" not in manager._tools
+    assert "mcp_search-official_http_request" not in manager._tools
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "blocked_name",
     [
-        "mcp_playwright-official_browser_mouse_click_xy",
-        "playwright_official_stdio.playwright-official.browser_mouse_click_xy",
+        "mcp_search-official_http_request",
+        "search_official_stdio.search-official.http_request",
     ],
 )
 async def test_mcp_allowlist_rejects_disallowed_direct_calls(blocked_name: str) -> None:
     config = _server()
     manager = AbilityManager()
     manager.add(config)
-    manager.set_mcp_tool_allowlist(config, ["browser_click"])
+    manager.set_mcp_tool_allowlist(config, ["web_search"])
     tool_call = ToolCall(
         id="blocked-call",
         type="function",
@@ -81,17 +81,17 @@ async def test_mcp_allowlist_rejects_disallowed_direct_calls(blocked_name: str) 
         arguments="{}",
     )
 
-    with pytest.raises(AbilityExecutionError, match="browser_mouse_click_xy.*not allowed"):
+    with pytest.raises(AbilityExecutionError, match="http_request.*not allowed"):
         await manager._execute_single_tool_call(tool_call, MagicMock())
 
 
 @pytest.mark.asyncio
 async def test_allowlist_is_scoped_to_one_mcp_server() -> None:
-    playwright = _server()
+    search_server = _server()
     other = _server(server_id="other-server", server_name="other")
     manager = AbilityManager()
-    manager.add([playwright, other])
-    manager.set_mcp_tool_allowlist(playwright, ["browser_click"])
+    manager.add([search_server, other])
+    manager.set_mcp_tool_allowlist(search_server, ["web_search"])
 
     async def get_infos(*, server_id: str) -> list[ToolInfo]:
         del server_id
@@ -105,11 +105,11 @@ async def test_allowlist_is_scoped_to_one_mcp_server() -> None:
         visible = await manager.list_tool_info()
 
     visible_names = {tool.name for tool in visible}
-    assert "mcp_playwright-official_browser_click" in visible_names
-    assert "mcp_playwright-official_browser_pdf_save" not in visible_names
-    assert "mcp_other_browser_click" in visible_names
-    assert "mcp_other_browser_pdf_save" in visible_names
-    assert "mcp_other_browser_mouse_click_xy" in visible_names
+    assert "mcp_search-official_web_search" in visible_names
+    assert "mcp_search-official_web_fetch" not in visible_names
+    assert "mcp_other_web_search" in visible_names
+    assert "mcp_other_web_fetch" in visible_names
+    assert "mcp_other_http_request" in visible_names
 
 
 @pytest.mark.asyncio
@@ -122,9 +122,9 @@ async def test_none_allowlist_preserves_legacy_unrestricted_visibility() -> None
     visible_names = await _visible_names(manager, _tool_infos())
 
     assert visible_names == {
-        "mcp_playwright-official_browser_click",
-        "mcp_playwright-official_browser_pdf_save",
-        "mcp_playwright-official_browser_mouse_click_xy",
+        "mcp_search-official_web_search",
+        "mcp_search-official_web_fetch",
+        "mcp_search-official_http_request",
     }
 
 
@@ -135,17 +135,17 @@ async def test_two_task_allowlists_share_server_identity_but_expose_different_to
     pdf_task = AbilityManager()
     core_task.add(shared_config)
     pdf_task.add(shared_config)
-    core_task.set_mcp_tool_allowlist(shared_config, ["browser_click"])
-    pdf_task.set_mcp_tool_allowlist(shared_config, ["browser_click", "browser_pdf_save"])
+    core_task.set_mcp_tool_allowlist(shared_config, ["web_search"])
+    pdf_task.set_mcp_tool_allowlist(shared_config, ["web_search", "web_fetch"])
     get_infos = AsyncMock(side_effect=lambda **_: _tool_infos())
 
     with patch.object(Runner.resource_mgr, "get_mcp_tool_infos", new=get_infos):
         core_visible = {tool.name for tool in await core_task.list_tool_info()}
         pdf_visible = {tool.name for tool in await pdf_task.list_tool_info()}
 
-    assert shared_config.server_id == "playwright_official_stdio"
+    assert shared_config.server_id == "search_official_stdio"
     assert {call.kwargs["server_id"] for call in get_infos.await_args_list} == {
         shared_config.server_id
     }
-    assert "mcp_playwright-official_browser_pdf_save" not in core_visible
-    assert "mcp_playwright-official_browser_pdf_save" in pdf_visible
+    assert "mcp_search-official_web_fetch" not in core_visible
+    assert "mcp_search-official_web_fetch" in pdf_visible

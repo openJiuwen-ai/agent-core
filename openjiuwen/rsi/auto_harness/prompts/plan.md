@@ -38,8 +38,7 @@
 - 如果任务需要新增或更新仓库级文档，只能写入 `docs/en/` 和 `docs/zh/` 下的 Markdown 文件；不要在 `docs/` 根目录或其他子目录新增文档
 - `files` 中不要出现 `openjiuwen/rsi/auto_harness/**` 或其他范围外源码路径
 - 如果某个候选任务必须修改范围外目录，直接丢弃，不要输出到计划里
-- 若评估证据不足，可先调用 `browser_agent` 补外部依据，
-  或直接使用内置网页搜索/页面抓取工具，
+- 若评估证据不足，可直接使用内置网页搜索/页面抓取工具，
   或调用 `explore_agent` 继续深挖仓库结构再输出任务
 - 若任务依赖竞品证据，优先通过 bash 工具使用 `gh repo view`、
   `gh api`、`gh issue view`、`gh pr view` 确认官方仓库和能力线索；

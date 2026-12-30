@@ -1344,6 +1344,17 @@ class TeamAgent(BaseAgent):
         spec_data = bucket.get("spec")
         if spec_data is None:
             raise ValueError(f"No leader spec found for team '{team_name}'")
+        from openjiuwen.harness.schema.deep_agent_spec import drop_web_automation_from_spec_data
+
+        spec_data, dropped_browser = drop_web_automation_from_spec_data(spec_data)
+        if dropped_browser["subagents"] or dropped_browser["mcps"]:
+            team_logger.warning(
+                "recover_from_session: removed permanently disabled web automation "
+                "(team={}, subagents={}, mcps={})",
+                team_name,
+                dropped_browser["subagents"],
+                dropped_browser["mcps"],
+            )
         spec = TeamAgentSpec.model_validate(spec_data)
         cls._prune_retired_spec_elements(spec, team_name)
         # build_context is Field(exclude=True) and dropped on the checkpoint
@@ -1398,11 +1409,16 @@ class TeamAgent(BaseAgent):
 
         for role, member_spec in spec.agents.items():
             dropped = drop_unregistered_elements(member_spec)
-            if dropped["tools"] or dropped["rails"]:
+            if any(dropped.values()):
                 team_logger.warning(
                     "recover_from_session: dropped retired element types from persisted spec "
-                    "(team={}, role={}, tools={}, rails={})",
-                    team_name, role, dropped["tools"], dropped["rails"],
+                    "(team={}, role={}, tools={}, rails={}, subagents={}, mcps={})",
+                    team_name,
+                    role,
+                    dropped["tools"],
+                    dropped["rails"],
+                    dropped["subagents"],
+                    dropped["mcps"],
                 )
 
     @classmethod

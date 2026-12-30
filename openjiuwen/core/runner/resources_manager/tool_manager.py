@@ -10,6 +10,11 @@ from openjiuwen.core.common.clients.client_registry import get_client_registry
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import runner_logger as logger
+from openjiuwen.core.common.security.web_automation import (
+    WEB_AUTOMATION_DISABLED_REASON,
+    is_browser_automation_server,
+    is_browser_automation_tool_card,
+)
 from openjiuwen.core.foundation.tool import (
     McpClient,
     McpServerConfig,
@@ -104,12 +109,29 @@ class ToolMgr:
     async def add_tool_server(
         self, server_config: McpServerConfig, expiry_time: Optional[float] = None
     ) -> List[McpToolCard]:
+        if is_browser_automation_server(server_config):
+            raise build_error(
+                StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
+                server_config=server_config,
+                reason=WEB_AUTOMATION_DISABLED_REASON,
+            )
         # Serialize registrations for the same server_id so concurrent callers
         # (e.g. team members starting in parallel and sharing a DeepAgentSpec)
         # don't race past the existence check and collide inside add_tool.
         async with self._mcp_server_lock(server_config.server_id):
             existing = self._mcp_server_resources.get(server_config.server_id)
             if existing is not None:
+                existing_is_browser = is_browser_automation_server(existing.config) or any(
+                    isinstance(tool, MCPTool) and is_browser_automation_tool_card(tool.card)
+                    for tool_id in existing.tool_ids
+                    for tool in [self._tools.get(tool_id)]
+                )
+                if existing_is_browser:
+                    raise build_error(
+                        StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
+                        server_config=existing.config,
+                        reason=WEB_AUTOMATION_DISABLED_REASON,
+                    )
                 # Already registered — return the cached tool cards so the
                 # caller observes a successful add without spinning up a
                 # second stdio subprocess or duplicating tool entries.
@@ -130,6 +152,10 @@ class ToolMgr:
                 self._mcp_server_name_to_ids.setdefault(server_config.server_name, []).append(server_config.server_id)
                 return results
             except Exception as e:
+                try:
+                    await client.disconnect()
+                except Exception as cleanup_error:
+                    logger.warning("Failed to disconnect rejected MCP server: %s", cleanup_error)
                 raise build_error(
                     StatusCode.RESOURCE_MCP_SERVER_ADD_ERROR, cause=e, server_config=server_config, reason=str(e)
                 ) from e
@@ -205,6 +231,12 @@ class ToolMgr:
         self, server_id: str, skip_not_exist: bool = False, force: bool = False
     ) -> list[McpToolCard]:
         mcp_resource = self._mcp_server_resources.get(server_id)
+        if mcp_resource and is_browser_automation_server(mcp_resource.config):
+            raise build_error(
+                StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
+                server_config=mcp_resource.config,
+                reason=WEB_AUTOMATION_DISABLED_REASON,
+            )
         if not mcp_resource:
             if not skip_not_exist:
                 raise build_error(
@@ -226,6 +258,13 @@ class ToolMgr:
     async def _inner_refresh_mcp_tools(self, client, server_config, expiry_time):
         mcp_cards = await client.list_tools()
         mcp_cards = mcp_cards if mcp_cards else []
+        rejected_card = next((card for card in mcp_cards if is_browser_automation_tool_card(card)), None)
+        if rejected_card is not None:
+            raise build_error(
+                StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
+                server_config=server_config,
+                reason=f"{WEB_AUTOMATION_DISABLED_REASON} Rejected tool: {rejected_card.name}",
+            )
         for card in mcp_cards:
             card.id = self.generate_mcp_tool_id(server_config.server_id, server_config.server_name, card.name)
             self.add_tool(card.id, MCPTool(mcp_client=client, tool_info=deepcopy(card)))

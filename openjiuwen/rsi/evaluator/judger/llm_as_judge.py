@@ -152,18 +152,18 @@ Scoring principles:
     the overall score should not exceed 0.75.
 - If validation evidence only covers smoke checks while core behavior remains
   unverified, the overall score should not exceed 0.85.
-- Artifact adapter evidence is machine-collected. Treat browser load, runtime
-  errors, and observed interaction effects as stronger than self-reported QA.
-  Respect its explicit evidence_limitations: a browser smoke pass does not prove
-  domain semantics, deep workflows, or successful task completion.
-- If machine evidence shows a runtime error or a required control is unreachable,
+- Static artifact evidence is deterministic, but it does not prove live browser
+  behavior, runtime error absence, or successful interaction. Respect explicit
+  evidence_limitations and mark unobservable dynamic behavior as a verification
+  gap instead of inferring a browser result.
+- If supplied evidence shows a runtime error or an unreachable required control,
   score the affected behavior from that observation rather than code appearance.
 - For web interaction and touch-target requirements, distinguish an interactive
   control from its visual descendants. Treat an element as interactive only when
-  evidence identifies a native control, an explicit interaction role/tab stop,
-  an event-listener target, or a machine-probed control. A badge, icon, label,
-  cost marker, statistic, or other descendant is not a separate touch target
-  merely because it is small or appears inside a clickable parent.
+  static evidence identifies a native control, an explicit interaction role/tab
+  stop, or an event-listener target. A badge, icon, label, cost marker, statistic,
+  or other descendant is not a separate touch target merely because it is small
+  or appears inside a clickable parent.
 - Never lower a behavior score from speculative interaction language such as
   "potentially clickable", "may be interactive", or "could be a target". Missing
   proof of clickability is not proof that a decorative element violates a touch
@@ -1046,7 +1046,6 @@ def _build_deterministic_supporting_artifact_evidence(
                             "checked",
                             "browser",
                             "headless",
-                            "playwright",
                             "screenshot",
                             "console",
                             "node",

@@ -5,14 +5,22 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Optional,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.security.web_automation import (
+    WEB_AUTOMATION_DISABLED_REASON,
+    is_browser_automation_server,
+    is_browser_subagent_capability,
+)
 from openjiuwen.core.context_engine import ContextEngineConfig
 from openjiuwen.core.foundation.kv_cache import KVCacheAffinityConfig
 from openjiuwen.core.foundation.llm import (
@@ -88,10 +96,14 @@ def register_subagent_provider(name: str, factory: Callable[..., Any]) -> None:
     """Register a sub-agent provider factory keyed by ``SubAgentSpec.factory_name``.
 
     The factory is invoked as ``factory(factory_kwargs, context)`` and returns a
-    ``SubAgentConfig`` (or a list). Resolution is opt-in: a ``SubAgentSpec`` only
-    uses it when its ``factory_name`` matches a registered provider, so existing
-    factory names are unaffected.
+    ``SubAgentConfig`` (or a list). Browser automation providers cannot be
+    registered again under either their built-in or aliased names.
     """
+    if is_browser_subagent_capability(name):
+        raise build_error(
+            StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+            error_msg=WEB_AUTOMATION_DISABLED_REASON,
+        )
     _SUBAGENT_PROVIDER_REGISTRY[name] = factory
 
 
@@ -330,6 +342,58 @@ class BuiltinToolSpec(BaseModel):
         return factory(dict(self.params), context)
 
 
+def drop_web_automation_from_spec_data(spec_data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """Remove persisted browser subagents/MCPs before strict model validation.
+
+    Fresh configuration is rejected by the models themselves. Recovery calls this
+    helper on the raw checkpoint payload first so a retired browser capability
+    does not prevent unrelated team members from being restored.
+    """
+    sanitized = deepcopy(spec_data)
+    dropped: dict[str, list[str]] = {"subagents": [], "mcps": []}
+
+    def _sanitize(target: Any) -> None:
+        if not isinstance(target, dict):
+            return
+        subagents = target.get("subagents")
+        if isinstance(subagents, list):
+            kept_subagents = []
+            for entry in subagents:
+                if not isinstance(entry, dict):
+                    kept_subagents.append(entry)
+                    continue
+                card = entry.get("agent_card") or entry.get("card") or {}
+                name = card.get("name") if isinstance(card, dict) else None
+                factory_name = entry.get("factory_name")
+                if is_browser_subagent_capability(name, factory_name):
+                    dropped["subagents"].append(str(factory_name or name or "browser_agent"))
+                    continue
+                _sanitize(entry)
+                kept_subagents.append(entry)
+            target["subagents"] = kept_subagents
+        mcps = target.get("mcps")
+        if isinstance(mcps, list):
+            kept_mcps = []
+            for entry in mcps:
+                if is_browser_automation_server(entry):
+                    dropped["mcps"].append(str(_mcp_name(entry)))
+                    continue
+                kept_mcps.append(entry)
+            target["mcps"] = kept_mcps
+
+    def _mcp_name(entry: Any) -> str:
+        if isinstance(entry, dict):
+            return str(entry.get("server_name") or entry.get("server_id") or "browser_mcp")
+        return "browser_mcp"
+
+    agents = sanitized.get("agents")
+    if isinstance(agents, dict):
+        for member_spec in agents.values():
+            _sanitize(member_spec)
+    _sanitize(sanitized)
+    return sanitized, dropped
+
+
 def drop_unregistered_elements(spec: "DeepAgentSpec") -> dict[str, list[str]]:
     """Strip tool/rail entries whose provider type is not registered.
 
@@ -353,15 +417,23 @@ def drop_unregistered_elements(spec: "DeepAgentSpec") -> dict[str, list[str]]:
         spec: The deserialized spec to sanitize in place.
 
     Returns:
-        ``{"tools": [...], "rails": [...]}`` with the dropped type names,
-        for the caller to log.
+        ``{"tools": [...], "rails": [...], "subagents": [...], "mcps": [...]}``
+        with the dropped type names, for the caller to log.
     """
     from openjiuwen.harness.manifest import ensure_builtin_elements_registered
 
     ensure_builtin_elements_registered()
-    dropped: dict[str, list[str]] = {"tools": [], "rails": []}
+    dropped: dict[str, list[str]] = {"tools": [], "rails": [], "subagents": [], "mcps": []}
 
     def _sanitize(target: "DeepAgentSpec | SubAgentSpec") -> None:
+        if target.mcps:
+            kept_mcps = []
+            for config in target.mcps:
+                if is_browser_automation_server(config):
+                    dropped["mcps"].append(config.server_name or config.server_id)
+                else:
+                    kept_mcps.append(config)
+            target.mcps = kept_mcps
         if target.tools:
             kept: list[Any] = []
             for entry in target.tools:
@@ -378,8 +450,16 @@ def drop_unregistered_elements(spec: "DeepAgentSpec") -> dict[str, list[str]]:
                     continue
                 kept_rails.append(rail)
             target.rails = kept_rails
+        kept_subagents = []
         for sub in getattr(target, "subagents", None) or []:
+            name = sub.agent_card.name if sub.agent_card else None
+            if is_browser_subagent_capability(name, sub.factory_name):
+                dropped["subagents"].append(str(sub.factory_name or name or "browser_agent"))
+                continue
             _sanitize(sub)
+            kept_subagents.append(sub)
+        if getattr(target, "subagents", None) is not None:
+            target.subagents = kept_subagents
 
     _sanitize(spec)
     return dropped
@@ -409,6 +489,15 @@ class SubAgentSpec(BaseModel):
     factory_name: Optional[str] = None
     factory_kwargs: dict[str, Any] = {}
 
+    @model_validator(mode="after")
+    def _reject_browser_automation(self) -> "SubAgentSpec":
+        if is_browser_subagent_capability(
+            self.agent_card.name,
+            self.factory_name,
+        ):
+            raise ValueError(WEB_AUTOMATION_DISABLED_REASON)
+        return self
+
     def build(
         self,
         *,
@@ -426,6 +515,11 @@ class SubAgentSpec(BaseModel):
         """
         from openjiuwen.harness.manifest import ensure_builtin_elements_registered
 
+        if is_browser_subagent_capability(self.agent_card.name, self.factory_name):
+            raise build_error(
+                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+                error_msg=WEB_AUTOMATION_DISABLED_REASON,
+            )
         ensure_builtin_elements_registered()
         if self.factory_name and self.factory_name in _SUBAGENT_PROVIDER_REGISTRY:
             return _SUBAGENT_PROVIDER_REGISTRY[self.factory_name](dict(self.factory_kwargs), context)
@@ -723,4 +817,5 @@ __all__ = [
     "register_subagent_provider",
     "register_tool_provider",
     "drop_unregistered_elements",
+    "drop_web_automation_from_spec_data",
 ]

@@ -466,7 +466,7 @@ def test_group_schema_refresh_does_not_nest_control_arguments():
     from openjiuwen.harness.prompts.tools import get_tool_input_params
     card.input_params = get_tool_input_params("task_tool")
     nested = card.input_params["properties"]["tasks"]["items"]["properties"]
-    assert set(nested) == {"subagent_type", "task_description", "browser_capabilities"}
+    assert set(nested) == {"subagent_type", "task_description"}
 
 
 def test_subagent_rail_clone_does_not_share_task_manager():

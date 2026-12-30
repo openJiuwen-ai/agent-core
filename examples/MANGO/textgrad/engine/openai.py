@@ -17,8 +17,6 @@ from typing import List, Union
 from .base import EngineLM, CachedEngine
 from .engine_utils import get_image_type_from_bytes
 
-from camel.toolkits.browser_toolkit import BrowserToolkit
-# from owl_async_browser import BrowserToolkit
 from camel.toolkits.image_analysis_toolkit import ImageAnalysisToolkit
 # from document_processing_toolkit import DocumentProcessingToolkit
 from camel.toolkits.search_toolkit import SearchToolkit
@@ -182,10 +180,7 @@ class ChatOpenAI(EngineLM, CachedEngine):
                     args = json.loads(tool_call.function.arguments)
                     print("Use " + fn_name)
                     if fn_name == "browse_url":
-                        # browser_toolkit = BrowserToolkit()
-                        browser_toolkit = BrowserToolkit(headless=True)
-                        print(args["start_url"])
-                        content = browser_toolkit.browse_url(args["task_prompt"], args["start_url"], args["round_limit"])
+                        raise RuntimeError("Local browser automation is permanently disabled")
                     elif fn_name == "ask_question_about_image":
                         image_toolkit = ImageAnalysisToolkit()
                         content = image_toolkit.ask_question_about_image(file_path, args["question"], args["sys_prompt"])
@@ -454,10 +449,7 @@ class ChatAsyncOpenAI(EngineLM, CachedEngine):
                     args = json.loads(tool_call.function.arguments)
                     print("Use " + fn_name)
                     if fn_name == "browse_url":
-                        # browser_toolkit = BrowserToolkit()
-                        browser_toolkit = BrowserToolkit(headless=True)
-                        print(args["start_url"])
-                        content = browser_toolkit.browse_url(args["task_prompt"], args["start_url"], args["round_limit"])
+                        raise RuntimeError("Local browser automation is permanently disabled")
                     elif fn_name == "ask_question_about_image":
                         image_toolkit = ImageAnalysisToolkit()
                         content = image_toolkit.ask_question_about_image(file_path, args["question"], args["sys_prompt"])

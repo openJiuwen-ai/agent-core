@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Callable, List, Optional, TYPE_CHECKING
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.security.web_automation import is_browser_subagent_capability
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
@@ -21,9 +22,6 @@ from openjiuwen.harness.subagent_types import (
     tool_owner_id_of,
 )
 from openjiuwen.harness.tools import SessionToolkit, build_session_tools, create_task_tool
-from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_capabilities import (
-    DEFAULT_BROWSER_CAPABILITIES,
-)
 
 if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
@@ -258,10 +256,6 @@ class SubagentRail(DeepAgentRail):
     _KNOWN_AGENT_TOOLS: dict[str, str] = {
         "explore_agent": "bash, glob, grep, list_files, read_file",
         "plan_agent": "bash, glob, grep, list_files, read_file",
-        "browser_agent": (
-            "browser_probe_cards, browser_probe_interactives, browser_custom_action, "
-            "browser_list_custom_actions, browser_runtime_health"
-        ),
     }
 
     def _build_available_agents_description(self, subagents: List[SubAgentConfig | "DeepAgent"]) -> str:
@@ -278,15 +272,12 @@ class SubagentRail(DeepAgentRail):
 
         for spec in subagents:
             agent_name, agent_desc = self._extract_agent_meta(spec)
-            if not agent_name:
+            if not agent_name or is_browser_subagent_capability(
+                agent_name, getattr(spec, "factory_name", None)
+            ):
                 continue
             tools_str = self._extract_agent_tools(spec, agent_name)
             lines.append(f"- {agent_name}: {agent_desc} (Tools: {tools_str})")
-            if agent_name == "browser_agent":
-                lines.append("  Available Playwright capabilities:")
-                for capability in DEFAULT_BROWSER_CAPABILITIES:
-                    tool_names = ", ".join(capability.tool_names)
-                    lines.append(f"    - {capability.name}: {capability.description} (Tools: {tool_names})")
 
         return "\n".join(lines)
 

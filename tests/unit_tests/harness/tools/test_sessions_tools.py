@@ -157,28 +157,31 @@ class TestSessionsSpawnTool:
         assert rows[0].status == "running"
         assert rows[0].description == "do work"
 
-    async def test_browser_spawn_stores_capabilities_in_task_metadata(self) -> None:
+    async def test_browser_spawn_is_rejected_without_persisting_task(self) -> None:
         tm = MagicMock()
         tm.add_task = AsyncMock()
         agent = SimpleNamespace(
             deep_config=SimpleNamespace(enable_task_loop=True),
             event_handler=SimpleNamespace(task_manager=tm),
         )
-        tool = SessionsSpawnTool(parent_agent=agent, toolkit=SessionToolkit(), language="en")
+        toolkit = SessionToolkit()
+        tool = SessionsSpawnTool(parent_agent=agent, toolkit=toolkit, language="en")
         session = MagicMock(spec=Session)
         session.get_session_id.return_value = "session-1"
 
-        await tool.invoke(
+        result = await tool.invoke(
             {
                 "subagent_type": "browser_agent",
                 "task_description": "save the page",
-                "browser_capabilities": ["pdf"],
+                "browser_capabilities": ["unsafe_dev"],
             },
             session=session,
         )
 
-        task = tm.add_task.await_args.args[0]
-        assert task.metadata["browser_capabilities"] == ["pdf"]
+        assert result.success is False
+        assert "permanently disabled" in result.error
+        tm.add_task.assert_not_called()
+        assert toolkit.list_all() == []
 
 
 def test_build_session_tools_returns_three() -> None:
