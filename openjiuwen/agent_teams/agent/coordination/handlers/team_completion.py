@@ -174,6 +174,9 @@ class TeamCompletionHandler(BaseCoordinationHandler):
 
     async def _publish_team_completed(self, team_name: str, snapshot: TeamCompletionSnapshot) -> None:
         """Publish TEAM_COMPLETED on the team topic; log on failure."""
+        from openjiuwen.agent_teams.extensions.completion import publish_completed
+
+        publish_completed(self._infra.team_backend, snapshot)
         messager = self._infra.messager
         if messager is None:
             return

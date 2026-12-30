@@ -66,6 +66,7 @@ generated: true
 | [subagents](#module-subagents) |
 | [swarmflow](#module-swarmflow) |
 | [symphony](#module-symphony) |
+| [ttse](#module-ttse) |
 
 <a id="module-agent-evolving"></a>
 
@@ -82,6 +83,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261222_1722_swarmflow-expert-catalog-targets](F_20261222_1722_swarmflow-expert-catalog-targets.md) | F | SwarmFlow 运行时专家目录与来源身份 | wangcan103 | [D-20261218-1029-swarmflow-standalone-experts](../designs/active/D-20261218-1029-swarmflow-standalone-experts/design.md) |
+| [F_20261230_1218_team-completed-trajectory](F_20261230_1218_team-completed-trajectory.md) | F | 团队完成事件与授权轨迹读取 | xinyang_bali | [D-20261230-1218-team-completed-trajectory](../designs/active/D-20261230-1218-team-completed-trajectory/design.md) |
 
 <a id="module-agent_evolving-trajectory"></a>
 
@@ -446,6 +448,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261223_1318_extension-skill-register](F_20261223_1318_extension-skill-register.md) | F | 扩展事件 skill.register 与目录组合工具实现归档 | yangzequ | D-20261223-1055-extension-skill-register（非本仓或待定位） |
 | [F_20261223_2119_extension-rail-register](F_20261223_2119_extension-rail-register.md) | F | 扩展事件 rail.register 契约与 DeepAgent 装配拦截实现归档 | yangzequ | D-20261222-1956-extension-rail-register（非本仓或待定位） |
+| [F_20261230_1218_team-completed-trajectory](F_20261230_1218_team-completed-trajectory.md) | F | 团队完成事件与授权轨迹读取 | xinyang_bali | [D-20261230-1218-team-completed-trajectory](../designs/active/D-20261230-1218-team-completed-trajectory/design.md) |
 
 <a id="module-extension-management"></a>
 
@@ -454,6 +457,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin-system-plugins.md) | F | 系统插件开关与只读安装目录 | lizhiyuan | 无独立 D：依据已确认的仓外《内置系统插件设计》，本仓没有单独的设计编号。 |
+| [F_20261230_1218_team-completed-trajectory](F_20261230_1218_team-completed-trajectory.md) | F | 团队完成事件与授权轨迹读取 | xinyang_bali | [D-20261230-1218-team-completed-trajectory](../designs/active/D-20261230-1218-team-completed-trajectory/design.md) |
 
 <a id="module-extensions-tracer_otel"></a>
 
@@ -536,6 +540,7 @@ generated: true
 | [F_20261223_1318_extension-skill-register](F_20261223_1318_extension-skill-register.md) | F | 扩展事件 skill.register 与目录组合工具实现归档 | yangzequ | D-20261223-1055-extension-skill-register（非本仓或待定位） |
 | [F_20261223_2119_extension-rail-register](F_20261223_2119_extension-rail-register.md) | F | 扩展事件 rail.register 契约与 DeepAgent 装配拦截实现归档 | yangzequ | D-20261222-1956-extension-rail-register（非本仓或待定位） |
 | [F_20261229_1732_subagent-execution-environment](F_20261229_1732_subagent-execution-environment.md) | F | Work 和 Code 子 Agent 继承主 Agent 的执行环境 | 聪 | [D-20261229-1608-subagent-execution-environment](../designs/active/D-20261229-1608-subagent-execution-environment/design.md) |
+| [F_20261230_1218_team-completed-trajectory](F_20261230_1218_team-completed-trajectory.md) | F | 团队完成事件与授权轨迹读取 | xinyang_bali | [D-20261230-1218-team-completed-trajectory](../designs/active/D-20261230-1218-team-completed-trajectory/design.md) |
 | [F_20_react-iteration-limit](F_20261011_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
 | [F_21_browser-decision-observation-handoff](F_20261013_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
 | [F_21_cua-desktop-subagent](F_20261014_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |
@@ -732,3 +737,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_1520_compose-experience](F_20261221_1520_compose-experience.md) | F | 编排经验与普通策略共用一次路由 | lin-xiaoyu | [D-20261221-1454-compose-experience](../designs/active/D-20261221-1454-compose-experience/design.md) |
+
+<a id="module-ttse"></a>
+
+## ttse
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261230_1218_team-completed-trajectory](F_20261230_1218_team-completed-trajectory.md) | F | 团队完成事件与授权轨迹读取 | xinyang_bali | [D-20261230-1218-team-completed-trajectory](../designs/active/D-20261230-1218-team-completed-trajectory/design.md) |

@@ -14,6 +14,7 @@ generated: true
 
 | 模块 |
 |---|
+| [agent-teams](#module-agent-teams) |
 | [agent_evolving/ttse](#module-agent_evolving-ttse) |
 | [agent_teams](#module-agent_teams) |
 | [core/context_engine](#module-core-context_engine) |
@@ -22,12 +23,23 @@ generated: true
 | [core/session](#module-core-session) |
 | [core/session/checkpointer](#module-core-session-checkpointer) |
 | [core/single_agent/agents](#module-core-single_agent-agents) |
+| [events](#module-events) |
+| [extension-management](#module-extension-management) |
 | [extensions/a2a](#module-extensions-a2a) |
 | [harness](#module-harness) |
 | [harness/rails](#module-harness-rails) |
 | [llm](#module-llm) |
 | [sandbox](#module-sandbox) |
 | [symphony](#module-symphony) |
+| [ttse](#module-ttse) |
+
+<a id="module-agent-teams"></a>
+
+## agent-teams
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_30_team-completed-trajectory](agent_teams/S_30_team-completed-trajectory.md) | S | 团队完成事件与授权轨迹读取 | xinyang_bali | — |
 
 <a id="module-agent_evolving-ttse"></a>
 
@@ -124,6 +136,22 @@ generated: true
 |---|---|---|---|---|
 | [S_02_session-step-checkpoints](core_runtime/S_02_session-step-checkpoints.md) | S | S_02 单 Agent 按 Step 断点续跑 | n993577028 | — |
 
+<a id="module-events"></a>
+
+## events
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_30_team-completed-trajectory](agent_teams/S_30_team-completed-trajectory.md) | S | 团队完成事件与授权轨迹读取 | xinyang_bali | — |
+
+<a id="module-extension-management"></a>
+
+## extension-management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_30_team-completed-trajectory](agent_teams/S_30_team-completed-trajectory.md) | S | 团队完成事件与授权轨迹读取 | xinyang_bali | — |
+
 <a id="module-extensions-a2a"></a>
 
 ## extensions/a2a
@@ -158,6 +186,7 @@ generated: true
 | [S_18_subagents-and-lifecycle](harness/S_18_subagents-and-lifecycle.md) | S | S_18 SubAgent 预设与生命周期 | yangzequ | — |
 | [S_19_harness-providers](harness/S_19_harness-providers.md) | S | S_19 Harness Providers（协议实现、IO Adapter 与 Manifest 工厂） | alan_cheng | — |
 | [S_20_tool-undo](harness/S_20_tool-undo.md) | S | S_20 工具操作撤销（记录、撤销单与确认后执行） | Song Haoran | — |
+| [S_30_team-completed-trajectory](agent_teams/S_30_team-completed-trajectory.md) | S | 团队完成事件与授权轨迹读取 | xinyang_bali | — |
 
 <a id="module-harness-rails"></a>
 
@@ -191,3 +220,11 @@ generated: true
 |---|---|---|---|---|
 | [S_01_taxonomy-build-budget](symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
 | [S_02_compose-experience](symphony/S_02_compose-experience.md) | S | 自动路由中的编排经验与请求内续规划 | lin-xiaoyu | — |
+
+<a id="module-ttse"></a>
+
+## ttse
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_30_team-completed-trajectory](agent_teams/S_30_team-completed-trajectory.md) | S | 团队完成事件与授权轨迹读取 | xinyang_bali | — |

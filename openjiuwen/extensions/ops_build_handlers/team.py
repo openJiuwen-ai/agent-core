@@ -445,7 +445,10 @@ def _build_team_methods(resolver: TeamResourceResolver) -> dict[str, Any]:
         """
         return list(await resolver.list_teams())
 
+    from openjiuwen.agent_teams.extensions.completion import trajectory
+
     return {
+        "trajectory": trajectory,
         "info": info,
         "members": members,
         "member": member,
