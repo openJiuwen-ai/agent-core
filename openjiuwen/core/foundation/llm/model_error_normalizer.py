@@ -355,20 +355,16 @@ def _collect_object_facts(obj: BaseException, facts: ModelErrorFacts) -> None:
         if isinstance(value, str) and value.strip():
             facts.texts.append(value)
 
-    details = getattr(obj, "details", None)
-    if isinstance(details, Mapping):
-        for key in ("code", "error_code"):
-            value = details.get(key)
-            if isinstance(value, str) and value.strip().lower() not in _PLACEHOLDER_CODES:
-                facts.explicit_code = value.strip()
-                break
-        if not facts.explicit_code:
-            stage = details.get("stage")
-            if isinstance(stage, str) and stage in _TIMEOUT_STAGES:
-                facts.explicit_code = f"llm_{stage}_timeout"
-
     if _is_model_call_base_error(obj):
         facts.provider_failure = True
+
+
+def _explicit_details_code(details: Mapping) -> Optional[str]:
+    for key in ("code", "error_code"):
+        value = details.get(key)
+        if isinstance(value, str) and value.strip().lower() not in _PLACEHOLDER_CODES:
+            return value.strip()
+    return None
 
 
 def _parse_text_facts(facts: ModelErrorFacts) -> None:
@@ -391,8 +387,23 @@ def _parse_text_facts(facts: ModelErrorFacts) -> None:
 
 def _extract_facts(chain: list[BaseException]) -> ModelErrorFacts:
     facts = ModelErrorFacts()
+    has_model_boundary = any(_is_model_call_base_error(obj) for obj in chain)
     for obj in chain:
         _collect_object_facts(obj, facts)
+        # Keep collecting provider facts, but only model boundaries can supply
+        # a code in a model chain. The first explicit or derived code wins.
+        if has_model_boundary and (facts.explicit_code or not _is_model_call_base_error(obj)):
+            continue
+        details = getattr(obj, "details", None)
+        if not isinstance(details, Mapping):
+            continue
+        code = _explicit_details_code(details)
+        if code:
+            facts.explicit_code = code
+        elif not facts.explicit_code:
+            stage = details.get("stage")
+            if isinstance(stage, str) and stage in _TIMEOUT_STAGES:
+                facts.explicit_code = f"llm_{stage}_timeout"
     _parse_text_facts(facts)
     return facts
 
