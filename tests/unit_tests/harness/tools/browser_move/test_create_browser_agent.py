@@ -501,6 +501,7 @@ def test_settings_forwarded_to_runtime_constructor() -> None:
         guardrails=settings.guardrails,
         instance=settings.instance,
         allowed_tool_names=CORE_BROWSER_TOOL_NAMES,
+        api_mode=settings.api_mode,
     )
 
 

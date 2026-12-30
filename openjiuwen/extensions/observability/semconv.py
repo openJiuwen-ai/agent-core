@@ -46,8 +46,15 @@ OJ_SPAN_FORCED_CLOSE_REASON = "openjiuwen.span.forced_close.reason"
 OJ_SPAN_INPUT = "openjiuwen.span.input"
 OJ_SPAN_OUTPUT = "openjiuwen.span.output"
 OJ_REQUEST_ID = "openjiuwen.request.id"
+# The host request a run/Team turn serves. Kept apart from
+# ``openjiuwen.request.id`` because an LLM call states its own call id there.
+OJ_GATEWAY_REQUEST_ID = "openjiuwen.gateway.request_id"
+# Identity of one physical model call inside the serving request.
+OJ_LLM_REQUEST_ID = "openjiuwen.llm.request.id"
 OJ_REQUEST_MESSAGE_COUNT = "openjiuwen.request.message_count"
 OJ_RUN_ID = "openjiuwen.run.id"
+# Stable end-user identity forwarded by the host request context.
+ENDUSER_ID = "enduser.id"
 OJ_TURN_ID = "openjiuwen.turn.id"
 OJ_TURN_NUMBER = "openjiuwen.turn.number"
 OJ_STEP_ID = "openjiuwen.step.id"

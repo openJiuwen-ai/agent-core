@@ -123,7 +123,7 @@ def _impact(op: str, control: dict[str, Any]) -> str:
     if op in _READ_OPS or op.startswith("wait"):
         return "read"
     details = control.get("decision_state") or {}
-    if op in {"hover", "navigate", "navigate_back", "scroll", "select_tab"}:
+    if op in {"hover", "navigate", "navigate_back", "scroll", "select_tab", "tabs"}:
         return "local_ui"  # Reveals UI; never certifies a business effect.
     if _is_dismiss_click(op, control, details):
         return "local_ui"

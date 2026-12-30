@@ -1,13 +1,18 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""init_model must forward reasoning / extra_body into ModelRequestConfig."""
+"""init_model must forward reasoning / extra_body into ModelRequestConfig, and api_mode into the client config."""
 
 from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
 
 from openjiuwen.core.foundation.llm import init_model
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
-from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     build_request_body,
     expand_nested_extra_body,
@@ -143,3 +148,54 @@ def test_chat_params_from_init_model_keep_enable_thinking_in_extra_body() -> Non
     assert "enable_thinking" not in params
     assert params["extra_body"]["enable_thinking"] is True
     assert params["extra_body"]["thinking"] == {"type": "enabled"}
+
+
+_RESPONSES_SSE = (
+    "event: response.completed\n"
+    'data: {"response":{"id":"resp-1","status":"completed","output":[]}}\n\n'
+).encode()
+
+
+@pytest.mark.asyncio
+async def test_init_model_api_mode_sends_to_responses_without_a_stray_field() -> None:
+    """``api_mode`` chooses the client: it used to land in the request extras and reach the provider."""
+    model = init_model(
+        provider="OpenRouter",
+        model_name="test-model",
+        api_key="sk-test",
+        api_base="https://openrouter.example/api/v1",
+        api_mode="responses",
+    )
+    assert model.model_client_config.api_mode == LLMApiMode.Responses
+    assert "api_mode" not in (model.model_config.model_extra or {})
+    assert isinstance(model._client, ResponsesModelClient)
+
+    sent: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, content=_RESPONSES_SSE, headers={"content-type": "text/event-stream"})
+
+    build_transport = model._client._make_responses_transport
+
+    def make_transport(*, timeout):
+        transport = build_transport(timeout=timeout)
+        transport._transport = httpx.MockTransport(handler)
+        return transport
+
+    model._client._make_responses_transport = make_transport
+    await model.invoke("hello")
+
+    assert [str(request.url) for request in sent] == ["https://openrouter.example/api/v1/responses"]
+    assert "api_mode" not in json.loads(sent[0].content)
+
+
+def test_init_model_without_api_mode_stays_on_chat() -> None:
+    model = init_model(
+        provider="OpenAI",
+        model_name="test-model",
+        api_key="sk-test",
+        api_base="https://example.invalid/v1",
+    )
+    assert model.model_client_config.api_mode is None
+    assert type(model._client) is OpenAIModelClient

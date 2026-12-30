@@ -44,7 +44,7 @@ migration_sha256: d7aca89a55c7baf50c42c1529a8679e1c9cd272fbdfa4688b5c7c8c9d42116
 
 ## 关联依据
 
-- 设计：`D-20261110-1839-leader-external-harness`。
+- 设计：[D-20261110-1839-leader-external-harness](../designs/active/D_20261110_1839_leader-external-harness/design.md)。
 - spec：`specs/agent_teams/S_27_external-harness-member-runtime.md` 不变量 16–19 与接口契约。
 - 日期：2026-11-10。
 - 实际实施范围：Leader 可经 `LeaderSpec.cli_agent` 跑在 claude / codex SDK harness 上，拥有 leader 团队

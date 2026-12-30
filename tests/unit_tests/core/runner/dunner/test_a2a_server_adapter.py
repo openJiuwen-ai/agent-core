@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 
 import pytest
+from pydantic import ValidationError
 
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.runner.drunner import server_adapter as server_adapter_module
@@ -109,7 +110,7 @@ class TestA2AServerAdapter:
             fake_create_server_adapter,
         )
 
-        set_runner_config(RunnerConfig(enable_a2a=True))
+        set_runner_config(RunnerConfig(enable_a2a=True, distributed_mode=True))
         adapter = AgentAdapter(agent_id="agent-1", agent_card=AgentCard(id="agent-1"))
         adapter.start()
 
@@ -121,7 +122,7 @@ class TestA2AServerAdapter:
         assert created["a2a_started"] is True
 
     def test_agent_adapter_should_require_agent_card_when_a2a_enabled(self):
-        set_runner_config(RunnerConfig(enable_a2a=True))
+        set_runner_config(RunnerConfig(enable_a2a=True, distributed_mode=True))
         with pytest.raises(ValueError, match="agent_card is required when enable_a2a is True"):
             AgentAdapter(agent_id="agent-a2a")
 
@@ -161,7 +162,7 @@ class TestA2AServerAdapter:
             fake_create_server_adapter,
         )
 
-        set_runner_config(RunnerConfig(enable_a2a=True))
+        set_runner_config(RunnerConfig(enable_a2a=True, distributed_mode=True))
         url = "http://127.0.0.1:8000/a2a/jsonrpc"
         adapter = AgentAdapter(
             agent_id="agent-1",
@@ -211,7 +212,7 @@ class TestA2AServerAdapter:
             fake_create_server_adapter,
         )
 
-        set_runner_config(RunnerConfig(enable_a2a=True))
+        set_runner_config(RunnerConfig(enable_a2a=True, distributed_mode=True))
         url = "http://127.0.0.1:8010/a2a/jsonrpc/"
         adapter = AgentAdapter(
             agent_id="agent-1",
@@ -328,7 +329,7 @@ class TestA2AServerAdapter:
             fake_create_server_adapter,
         )
 
-        set_runner_config(RunnerConfig(enable_a2a=True))
+        set_runner_config(RunnerConfig(enable_a2a=True, distributed_mode=True))
         adapter = AgentAdapter(agent_id="agent-2", agent_card=AgentCard(id="agent-2"))
         adapter.start()
         await adapter.stop()
@@ -345,8 +346,8 @@ async def test_reset_runner_config_restores_original_config_after_teardown():
     set_runner_config(baseline_config)
     try:
         with TestA2AServerAdapter._isolated_runner_config():
-            assert get_runner_config().distributed_mode is True
-            set_runner_config(RunnerConfig(enable_a2a=True))
+            assert get_runner_config().distributed_mode is False
+            set_runner_config(RunnerConfig(enable_a2a=True, distributed_mode=True))
 
         restored = get_runner_config()
         assert restored is baseline_config
@@ -359,3 +360,9 @@ async def test_reset_runner_config_restores_original_config_after_teardown():
             await Runner.stop()
     finally:
         set_runner_config(previous_config)
+
+
+def test_enable_a2a_without_distributed_mode_is_rejected():
+    """A2A server is only created in distributed mode, so a standalone config must not silently ignore it."""
+    with pytest.raises(ValidationError, match="distributed_mode"):
+        RunnerConfig(enable_a2a=True)

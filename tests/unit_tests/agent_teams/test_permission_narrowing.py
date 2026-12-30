@@ -8,7 +8,10 @@ import copy
 
 import pytest
 
-from openjiuwen.agent_teams.security.narrowing import narrow_permissions
+from openjiuwen.agent_teams.security.narrowing import (
+    format_base_permissions_for_desc,
+    narrow_permissions,
+)
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 
@@ -109,3 +112,65 @@ def test_override_rejects_undetermined_three_value_surface(base):
     with pytest.raises(BaseError) as raised:
         narrow_permissions(base, {"write_file": "undetermined"})
     assert raised.value.status == StatusCode.AGENT_TEAM_CONFIG_INVALID
+
+
+@pytest.mark.parametrize(
+    ("base_config", "override", "expected_tools"),
+    [
+        ({"tools": None, "defaults": {"*": "allow"}}, {"bash": "ask"}, {"bash": "ask"}),
+        ({"tools": None, "defaults": {"*": "deny"}}, {"bash": "allow"}, {"bash": "deny"}),
+        ({"tools": {"read_file": "allow"}, "defaults": None}, {"bash": "allow"}, {"read_file": "allow", "bash": "ask"}),
+        ({"tools": None, "defaults": None}, {"bash": "allow"}, {"bash": "ask"}),
+        ({"tools": None, "defaults": {"*": "allow"}}, {}, {}),
+    ],
+)
+def test_narrow_permissions_handles_null_tools_and_defaults(base_config, override, expected_tools):
+    """YAML empty mappings (null) for tools/defaults fall back to empty dicts without AttributeError."""
+    result = narrow_permissions(base_config, override)
+    assert result["tools"] == expected_tools
+
+
+def test_format_base_permissions_handles_null_tools_and_defaults():
+    """format_base_permissions_for_desc treats None tools/defaults identically to empty dicts."""
+    desc_null_tools = format_base_permissions_for_desc(
+        {"tools": None, "defaults": {"*": "ask"}},
+        lang="en",
+    )
+    assert desc_null_tools == format_base_permissions_for_desc(
+        {"tools": {}, "defaults": {"*": "ask"}},
+        lang="en",
+    )
+    assert "Other tools not listed above: ask" in desc_null_tools
+
+    desc_null_defaults = format_base_permissions_for_desc(
+        {"tools": {"read_file": "allow"}, "defaults": None},
+        lang="en",
+    )
+    assert desc_null_defaults == format_base_permissions_for_desc(
+        {"tools": {"read_file": "allow"}, "defaults": {}},
+        lang="en",
+    )
+    assert "- read_file: allow" in desc_null_defaults
+
+    assert format_base_permissions_for_desc({"tools": None, "defaults": None}, lang="en") == ""
+    assert format_base_permissions_for_desc({"tools": None, "defaults": None}, lang="cn") == ""
+
+
+def test_format_base_permissions_lists_per_tool_defaults_before_wildcard():
+    config = {"tools": {"read_file": "allow"}, "defaults": {"*": "ask", "grep": "deny"}}
+    desc = format_base_permissions_for_desc(config, lang="en")
+
+    assert "- grep: deny (defaults fallback)" in desc
+    assert "- Other tools not listed above: ask (defaults fallback)" in desc
+    assert desc.index("- grep: deny") < desc.index("- Other tools not listed above")
+    assert narrow_permissions(config, {"grep": "allow"})["tools"]["grep"] == "deny"
+
+
+def test_format_base_permissions_shows_defaults_only_tool_in_cn():
+    desc = format_base_permissions_for_desc(
+        {"tools": {"read_file": "allow"}, "defaults": {"grep": "deny"}},
+        lang="cn",
+    )
+
+    assert "- grep: deny (defaults 兜底)" in desc
+    assert "其他未列出的工具" not in desc

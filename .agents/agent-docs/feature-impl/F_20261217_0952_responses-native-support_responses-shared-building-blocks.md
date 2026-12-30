@@ -62,7 +62,7 @@ migration_sha256: 3decfae90d1db7b05f3647c622ff9ee2aba07bf32ca1732cca122219f7486b
 
 ## Basis
 
-- Design: `D-20261127-1102-responses-native-support` (native Responses API support, issue #2898). The phase-2 rows of the roadmap in section 6.1 ("Shared building blocks", items 5 to 7), with:
+- Design: [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) (native Responses API support, issue #2898). The phase-2 rows of the roadmap in section 6.1 ("Shared building blocks", items 5 to 7), with:
   - section 5.7 (F5) and the 6.2 table for stream reading;
   - section 5.2 (D-06, D-07) for the saved reply items, the rules table, the options block and the request plan;
   - sections 5.3 (D-03, D-04, D-05) and 5.9 for provider settings.

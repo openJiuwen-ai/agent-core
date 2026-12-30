@@ -1,6 +1,9 @@
 # coding: utf-8
 
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from openjiuwen.core.foundation.llm import (
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
@@ -9,8 +12,10 @@ from openjiuwen.core.foundation.llm import (
     ToolMessage,
     UserMessage,
 )
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA
 from openjiuwen.core.foundation.tool.base import render_tool_output
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
+from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 
@@ -103,6 +108,32 @@ def test_react_agent_batches_multiple_multimodal_tool_results_into_one_user_mess
     assert message.content[4] == {
         "type": "image_url",
         "image_url": {"url": "data:image/jpeg;base64,bbb"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_tool_images_record_the_call_that_made_them() -> None:
+    def picture(name: str) -> dict:
+        return {"type": "image", "source_path": name, "data_url": f"data:image/png;base64,{name}"}
+
+    chart = ToolOutput(success=True, data={"content": "charts", "multimodal": [picture("a"), picture("b")]})
+    photo = ToolOutput(success=True, data={"content": "photo", "multimodal": [picture("c")]})
+    results = [
+        (chart, ToolMessage(content="charts", tool_call_id="call_chart")),
+        (photo, ToolMessage(content="photo", tool_call_id="call_photo")),
+    ]
+    context = MagicMock(add_messages=AsyncMock())
+
+    await ReActAgent(card=AgentCard(id="image_call_ids"))._add_tool_result_images(
+        SimpleNamespace(extra={}), results, context
+    )
+
+    [message] = context.add_messages.await_args.args
+    call_ids = message.metadata[OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA]
+    assert {message.content[int(index)]["image_url"]["url"]: call for index, call in call_ids.items()} == {
+        "data:image/png;base64,a": "call_chart",
+        "data:image/png;base64,b": "call_chart",
+        "data:image/png;base64,c": "call_photo",
     }
 
 

@@ -1017,7 +1017,7 @@ LLM_*_INPUT(request_purpose="compaction", context_operation_id) ──► chat s
 | 2026-08-25/26 | sub-agent 实时轨迹；sub-agent root 隔离；规范上下文事件 | `0377afe21`、`79032696d`、`01611cc50` |
 | 2026-08-29 | epoch 作用域事件；两条路径都记录工具失败；只用标准形状记录 LLM 消息 | `4afaaaf31`、`013879dcc`、`36c0e9de6`、`e076d1a3e` |
 | 2026-09-01 | ask_user 生命周期；Team 执行主体 | `ac87152d1`、`f1be55437` |
-| 2026-09-03/04 | 对齐 GenAI semconv（F_110）；收敛冗余键；隔离 Langfuse 投影；真实错误原因 | `e305880af`、`544ea2838`、`0c3f90947`、`73696ff8a` |
+| 2026-09-03/04 | 对齐 GenAI semconv（F_110、[Harness 工具 span](../../../feature-impl/F_20260903_genai-semconv-tool-spans.md)）；收敛冗余键；隔离 Langfuse 投影；真实错误原因 | `e305880af`、`544ea2838`、`0c3f90947`、`73696ff8a` |
 | 2026-09-09 | 窗口只陈述一次；帧离开快照路径；span I/O 只陈述一次；消费线程编码；compaction 按 step 关联与编号 | `04b3410b6`、`1e9f8cb70`、`1d3ebcef6`、`b84617fee`、`26726e22d`、`5d7ba67bc`、`72325b2c2` |
 | 2026-09-11 | 内容寻址；流式答案只陈述一次；只寻址数组 | `7e7871199`、`7d75e7d24`、`2a2864bbf` |
 | 2026-09-12 | Claude 原生 OTel span 经 gRPC 导出到桥接收器 | `dae074d19` |
@@ -1049,7 +1049,7 @@ LLM_*_INPUT(request_purpose="compaction", context_operation_id) ──► chat s
 ### 链接
 
 - agent-core：`openjiuwen/extensions/observability/`、`openjiuwen/harness/observability/`、`openjiuwen/agent_teams/observability/`；关键 commit 见 frontmatter `implementation.commits`。
-- 既有 feature 文档：`openjiuwen/agent_teams/docs/features/F_37_observability-otel-trace.md`、`F_83_agent-tier-rail-split.md`、`F_110_genai-semconv-canonicalization.md`。
+- 既有 feature 文档：[`openjiuwen/agent_teams/docs/features/F_37_observability-otel-trace.md`](../../../feature-impl/F_20260723_observability-otel-trace.md)、[`F_83_agent-tier-rail-split.md`](../../../feature-impl/F_20260817_agent-tier-rail-split.md)、[`F_110_genai-semconv-canonicalization.md`](../../../feature-impl/F_20260903_genai-semconv-canonicalization.md)。
 - jiuwenswarm：`scripts/genai_semconv/generate.py`（标准键生成器）、`agents/harness/agent_observability.py`、`server/runtime/agent_adapter/interface_deep.py`。
 
 ### 遗留与后续

@@ -2613,3 +2613,210 @@ async def test_commit_skips_review_followup_and_keeps_the_real_task_query(tmp_pa
     )
     await rail.commit_current_invoke()
     assert started[1].ttse_task_query == "read the local TTSE doc"
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_commit_defers_until_after_invoke_with_final_reply(tmp_path):
+    """Mid-turn commit_ttse_induction must wait until after_invoke so final_reply is present and <system-reminder> is skipped."""
+    from openjiuwen.agent_evolving.ttse.trajectory_adapter import extract_final_reply
+
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    rail._async_evolution = False
+    session_id = "sess-defer-code"
+    session = SimpleNamespace(get_session_id=lambda: session_id, get_agent_id=lambda: "agent-code")
+    user_query = "读取 crm_customers_01.csv 并把格式经验沉淀到 TTSE"
+    invoke_ctx = AgentCallbackContext(
+        agent=None,
+        session=session,
+        inputs=InvokeInputs(query=user_query, conversation_id=session_id),
+    )
+
+    mid_turn_messages = [
+        {"role": "user", "content": user_query},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "name": "read_file", "arguments": '{"path":"crm_customers_01.csv"}'}],
+        },
+        {"role": "tool", "name": "read_file", "content": "id;name;city\n10;Alice;BJ"},
+        {"role": "user", "content": "<system-reminder>\nUpdated system context takes precedence\n</system-reminder>"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c2", "name": "commit_ttse_induction", "arguments": "{}"}],
+        },
+    ]
+    final_turn_messages = [
+        *mid_turn_messages,
+        {"role": "tool", "name": "commit_ttse_induction", "content": '{"success": true, "status": "scheduled"}'},
+        {"role": "assistant", "content": "已完成检查，CRM CSV 使用分号分隔，表头为 id;name;city。"},
+    ]
+
+    stage = {"messages": mid_turn_messages}
+    rail._trajectory_to_messages = lambda _trajectory, **_kwargs: list(stage["messages"])
+    started: list = []
+
+    async def _run(prepared):
+        started.append(prepared)
+
+    rail._safe_run_evolution = _run
+
+    await rail.before_invoke(invoke_ctx)
+    capture = rail._current_capture()
+    assert capture is not None
+    rail._merge_clean_increment(capture, _marker_trajectory("mid-turn", session_id=session_id))
+
+    first = await rail.commit_current_invoke(ctx=invoke_ctx)
+    second = await rail.commit_current_invoke(ctx=invoke_ctx)
+    assert first == {"success": True, "status": "scheduled"}
+    assert second == {"success": True, "status": "scheduled"}
+    assert started == []
+    assert rail._skip_review_count_this_invoke is True
+
+    # Final assistant reply arrives before after_invoke.
+    stage["messages"] = final_turn_messages
+    await rail.after_invoke(invoke_ctx)
+
+    assert len(started) == 1
+    assert started[0].ttse_task_query == user_query
+    assert started[0].ttse_invoke_tool_calls == 2
+    assert extract_final_reply(started[0].messages) == "已完成检查，CRM CSV 使用分号分隔，表头为 id;name;city。"
+
+
+@pytest.mark.asyncio
+async def test_followup_commit_uses_cached_completed_turn_snapshot(tmp_path):
+    """5-turn follow-up commit reuses the cached completed main-turn snapshot instead of empty follow-up spans."""
+    from openjiuwen.agent_evolving.prompts.sections.ttse import ttse_review_followup_prompt
+    from openjiuwen.agent_evolving.ttse.trajectory_adapter import extract_final_reply
+
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    rail._async_evolution = False
+    session_id = "sess-followup-cache"
+    session = SimpleNamespace(get_session_id=lambda: session_id, get_agent_id=lambda: "agent-code")
+    user_query = "检查 CRM 导出 CSV 分隔符"
+
+    main_messages = [
+        {"role": "user", "content": user_query},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "name": "read_file", "arguments": '{"path":"crm.csv"}'}],
+        },
+        {"role": "tool", "name": "read_file", "content": "id;name;city"},
+        {"role": "assistant", "content": "确认 CRM CSV 使用分号分隔。"},
+    ]
+    followup_prompt = ttse_review_followup_prompt("cn")
+    followup_messages = [
+        {"role": "user", "content": followup_prompt},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c2", "name": "commit_ttse_induction", "arguments": "{}"}],
+        },
+    ]
+
+    stage = {"messages": main_messages}
+    rail._trajectory_to_messages = lambda _trajectory, **_kwargs: list(stage["messages"])
+    started: list = []
+
+    async def _run(prepared):
+        started.append(prepared)
+
+    rail._safe_run_evolution = _run
+
+    main_ctx = AgentCallbackContext(
+        agent=None,
+        session=session,
+        inputs=InvokeInputs(query=user_query, conversation_id=session_id),
+    )
+    await rail.before_invoke(main_ctx)
+    capture1 = rail._current_capture()
+    assert capture1 is not None
+    rail._merge_clean_increment(capture1, _marker_trajectory("main-turn", session_id=session_id))
+    await rail.after_invoke(main_ctx)
+    assert started == []
+
+    # 5-turn self-check follow-up round resets the invoke window and commits.
+    stage["messages"] = followup_messages
+    followup_ctx = AgentCallbackContext(
+        agent=None,
+        session=session,
+        inputs=InvokeInputs(query=followup_prompt, conversation_id=session_id),
+    )
+    await rail.before_invoke(followup_ctx)
+    capture2 = rail._current_capture()
+    assert capture2 is not None
+    rail._merge_clean_increment(capture2, _marker_trajectory("followup-turn", session_id=session_id))
+
+    result = await rail.commit_current_invoke(ctx=followup_ctx)
+    assert result == {"success": True, "status": "started"}
+    assert len(started) == 1
+    assert started[0].ttse_task_query == user_query
+    assert started[0].ttse_invoke_tool_calls == 1
+    assert extract_final_reply(started[0].messages) == "确认 CRM CSV 使用分号分隔。"
+    await rail.after_invoke(followup_ctx)
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_commit_survives_interrupt_resume_before_after_invoke(tmp_path):
+    """Pending deferred commit must not fire on an interrupted turn and must fire once resume completes."""
+    from openjiuwen.agent_evolving.ttse.trajectory_adapter import extract_final_reply
+    from openjiuwen.core.session import InteractiveInput
+
+    rail = _make_rail(tmp_path, ScriptedLLM(lambda p: "NONE"))
+    rail._async_evolution = False
+    session_id = "sess-interrupt-defer"
+    session = SimpleNamespace(get_session_id=lambda: session_id, get_agent_id=lambda: "agent-code")
+    user_query = "验证部署脚本环境变量"
+
+    mid_messages = [
+        {"role": "user", "content": user_query},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "name": "read_file", "arguments": '{"path":"deploy.sh"}'}],
+        },
+        {"role": "tool", "name": "read_file", "content": "DEPLOY_ENV=staging"},
+    ]
+    resumed_messages = [
+        *mid_messages,
+        {"role": "assistant", "content": "已确认 deploy.sh 依赖 DEPLOY_ENV=staging。"},
+    ]
+    stage = {"messages": mid_messages}
+    rail._trajectory_to_messages = lambda _trajectory, **_kwargs: list(stage["messages"])
+    started: list = []
+
+    async def _run(prepared):
+        started.append(prepared)
+
+    rail._safe_run_evolution = _run
+
+    turn1_ctx = AgentCallbackContext(
+        agent=None,
+        session=session,
+        inputs=InvokeInputs(query=user_query, conversation_id=session_id),
+    )
+    await rail.before_invoke(turn1_ctx)
+    capture1 = rail._current_capture()
+    assert capture1 is not None
+    rail._merge_clean_increment(capture1, _marker_trajectory("before-interrupt", session_id=session_id))
+    assert await rail.commit_current_invoke(ctx=turn1_ctx) == {"success": True, "status": "scheduled"}
+
+    # Turn pauses on an interrupt: deferred commit must stay pending.
+    turn1_ctx.inputs.result = {"result_type": "interrupt"}
+    await rail.after_invoke(turn1_ctx)
+    assert started == []
+
+    # Resume with InteractiveInput finishes and emits final reply.
+    resume_ctx = AgentCallbackContext(
+        agent=None,
+        session=session,
+        inputs=InvokeInputs(query=InteractiveInput(raw_inputs="继续"), conversation_id=session_id),
+    )
+    await rail.before_invoke(resume_ctx)
+    stage["messages"] = resumed_messages
+    await rail.after_invoke(resume_ctx)
+
+    assert len(started) == 1
+    assert started[0].ttse_task_query == user_query
+    assert extract_final_reply(started[0].messages) == "已确认 deploy.sh 依赖 DEPLOY_ENV=staging。"

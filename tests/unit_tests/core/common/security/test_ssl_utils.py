@@ -57,3 +57,34 @@ def test_secure_load_cert_without_posix_flags(tmp_path, monkeypatch):
     monkeypatch.setenv("SAFE_CERT_DIR", str(tmp_path))
     ctx = SslUtils.create_strict_ssl_context(_write_cert(tmp_path))
     assert isinstance(ctx, ssl.SSLContext)
+
+
+@pytest.mark.level0
+def test_secure_load_cert_empty_read_no_double_close(tmp_path, monkeypatch):
+    """Regression #4357: empty read after fdopen must not close fd twice."""
+    from openjiuwen.core.common.exception.errors import FrameworkError
+
+    cert_path = _write_cert(tmp_path)
+    monkeypatch.setenv("SAFE_CERT_DIR", str(tmp_path))
+    real_fdopen = os.fdopen
+
+    class EmptyReader:
+        def __init__(self, fd):
+            self._file = real_fdopen(fd, "rb")
+
+        def __enter__(self):
+            return self
+
+        def read(self):
+            return b""
+
+        def __exit__(self, *exc):
+            self._file.close()
+            return False
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode: EmptyReader(fd))
+
+    with pytest.raises(FrameworkError) as exc_info:
+        SslUtils._secure_load_cert(ssl.SSLContext(), cert_path)
+
+    assert "failed to read certificate file" in str(exc_info.value)

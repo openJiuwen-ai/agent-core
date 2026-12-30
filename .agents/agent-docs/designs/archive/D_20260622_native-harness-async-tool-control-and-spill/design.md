@@ -318,7 +318,7 @@ leader-only 始终注入、不 gate）；磁盘溢写默认开 32KB，写盘走 
   后者）；写盘用 `to_thread` 而非 aiofiles；`cancel_all` 取消的任务不注入完成文本。
 
 ### 链接
-- 原始特性记录：`agent-core` 仓 `F_41_async-tool-control-and-spill.md`，规约
+- 原始特性记录：`agent-core` 仓 [`F_41_async-tool-control-and-spill.md`](../../../feature-impl/F_20260622_async-tool-control-and-spill.md)，规约
   `S_20_native-harness-async-tool-framework.md`。本特性 footer 用 `Refs: #1047`。
 - 关键代码：`harness/async_tools.py`（runtime/record/spill）、`id_generator.py`、`tools/tool_async.py`
   （三管控工具）、`rails/team_tool_rail.py`（`_wire_async_spill` 闭包）。

@@ -120,7 +120,8 @@ class PlaywrightClient(McpClient):
             raise RuntimeError("Not connected to Playwright server")
 
         try:
-            tools_response = await self._session.list_tools()
+            async with asyncio.timeout(self._resolve_call_bound(timeout)):
+                tools = await self._list_all_tools(self._session)
             tools_list = [
                 McpToolCard(
                     name=tool.name,
@@ -129,7 +130,7 @@ class PlaywrightClient(McpClient):
                     input_params=getattr(tool, "inputSchema", {}),
                     annotations=mcp_tool_annotations(tool),
                 )
-                for tool in tools_response.tools
+                for tool in tools
             ]
             logger.info(f"Retrieved {len(tools_list)} browser tools from Playwright server")
             return tools_list

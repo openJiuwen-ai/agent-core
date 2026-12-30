@@ -61,6 +61,8 @@ class NativeTokenizerCounter(TokenCounter):
                     model=model,
                     **kwargs,
                 )
+            if isinstance(message, AssistantMessage):
+                total += self.count_saved_reasoning(message, model=model, **kwargs)
         return total + 3
 
     def count_tools(self, tools: List[ToolInfo], *, model: str = "", **kwargs) -> int:

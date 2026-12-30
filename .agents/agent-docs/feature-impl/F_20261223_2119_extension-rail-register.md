@@ -23,6 +23,7 @@ design_note: 跨仓设计方案位于仓外 Obsidian（D:\wiki\extension\Term-2-
 
 ## 关联依据
 
+- rail.register 的宿主接入见 [jiuwenswarm 实施记录](https://gitcode.com/openJiuwen/jiuwenswarm/blob/e5fd048e9ad0b3abe9ecca8b37e8fbc839a49ff3/.agents/agent-docs/feature-impl/F_20261223_2119_extension-rail-register.md)。
 - 设计：`D-20261222-1956-extension-rail-register`（仓外 Obsidian：`D:\wiki\extension\Term-2-feature-skill-and-rail\D-20261222-1956-extension-rail-register.md`）。
 - 分支：`feat/extension-core-rail-v2`（基于 `origin/develop` `86cec350a`）。
 - 日期：2026-12-23。

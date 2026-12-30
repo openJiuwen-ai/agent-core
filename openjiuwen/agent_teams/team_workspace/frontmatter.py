@@ -19,11 +19,38 @@ default / DB value, the write side rebuilds the baseline.
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
+import sys
+import time
+import uuid
 from pathlib import Path
 
 import yaml
 
 from openjiuwen.core.common.logging import team_logger
+
+# Bounded retry for transient Windows sharing violations during replace/unlink.
+_WIN_REPLACE_RETRY_SECONDS = 0.5
+_WIN_RETRY_INTERVAL_SECONDS = 0.005
+
+
+def _cleanup_tmp(tmp: Path) -> None:
+    """Remove a staged temp file, retrying brief Windows sharing violations.
+
+    Never masks the caller's original exception with a cleanup OSError.
+    """
+    deadline = time.monotonic() + _WIN_REPLACE_RETRY_SECONDS if sys.platform == "win32" else 0.0
+    while True:
+        try:
+            tmp.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() >= deadline:
+                return
+            time.sleep(_WIN_RETRY_INTERVAL_SECONDS)
+        except OSError:
+            return
 
 _FRONTMATTER_DELIM = "---"
 
@@ -104,12 +131,62 @@ def write_frontmatter(meta: dict, body: str) -> str:
 
 
 def atomic_write(path: Path, text: str) -> None:
-    """Atomically write ``text`` to ``path`` (tmp + rename)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    """Atomically write ``text`` to ``path`` with a unique per-writer temp file.
 
+    A fixed ``<name>.tmp`` name is shared by concurrent writers to the same
+    target: one writer's ``replace()`` can consume another's temp file
+    (``FileNotFoundError``) or publish another writer's content, and readers
+    can observe a truncated/empty target.  A unique temp name in the same
+    directory keeps each writer's publish atomic across threads and processes,
+    while ``os.replace`` stays on the same filesystem.
+
+    ``os.open(..., 0o666)`` lets the process umask apply naturally (exactly as
+    ``Path.write_text`` does), avoiding ``mkstemp``'s fixed 0600 mode and any
+    process-global umask read/write at import time.  Existing target mode is
+    preserved explicitly.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the temp name short: embedding path.name can exceed NAME_MAX/MAX_PATH
+    # for long member names, while the pid + uuid4 suffix already makes it unique.
+    tmp = path.parent / f".{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd = None
+    try:
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o666,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as staged:
+            fd = None  # ownership transferred to staged
+            staged.write(text)
+            staged.flush()
+            os.fsync(staged.fileno())
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            pass  # new file: os.open already applied the process umask
+        else:
+            os.chmod(tmp, mode)
+        # On Windows a concurrent reader holding an open handle to path
+        # raises a transient PermissionError (WinError 5) on replace; retry
+        # briefly instead of failing the writer for a sharing violation.
+        deadline = time.monotonic() + _WIN_REPLACE_RETRY_SECONDS if sys.platform == "win32" else 0.0
+        while True:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if sys.platform != "win32" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(_WIN_RETRY_INTERVAL_SECONDS)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _cleanup_tmp(tmp)
+        raise
 
 __all__ = [
     "atomic_write",

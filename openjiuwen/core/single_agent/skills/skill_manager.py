@@ -185,15 +185,60 @@ class SkillManager:
             raise ValueError(f"Skill already exists: {skill.name}")
         self._registry[skill.name] = skill
 
-    async def _register_skill_from_md(self, skill_md_path: Optional[str], session_id: str, overwrite: bool) -> None:
+    @staticmethod
+    def _local_scan_root(root: Path, local_cwd: Path) -> Path:
+        """Match LocalFsOperation's lexical normalization before it follows symlinks."""
+        import os
+
+        joined = root if root.is_absolute() else local_cwd / root
+        return Path(os.path.normpath(str(joined))) if joined.is_absolute() else root
+
+    def _resolve_logical_skill_dir(self, dir_path: str, fallback_dir: Path, local_cwd: Optional[Path]) -> Path:
+        """Keep the registration path even when the filesystem lists a resolved SKILL.md."""
+        import os
+        from pathlib import PurePosixPath, PureWindowsPath
+
+        if local_cwd is not None:
+            logical_dir = self._local_scan_root(Path(dir_path), local_cwd)
+            valid = logical_dir.is_absolute() and logical_dir.name not in ("", ".", "..")
+            return logical_dir if valid else fallback_dir
+
+        # Only the gateway can resolve parent traversal across remote symlinks.
+        slash_path = dir_path.replace("\\", "/")
+        win_path = PureWindowsPath(dir_path)
+        if win_path.drive:
+            leaf = win_path.name
+            is_abs = bool(win_path.root)
+        else:
+            leaf = PurePosixPath(slash_path).name
+            is_abs = slash_path.startswith("/")
+        has_unresolved_parent = ".." in slash_path.split("/") or leaf in ("", ".")
+        matches_relative_fallback = not is_abs and fallback_dir.name == leaf
+        if has_unresolved_parent or matches_relative_fallback:
+            return fallback_dir
+        normalized = slash_path if "\\" in dir_path and os.name != "nt" else dir_path
+        return Path(normalized.rstrip("/\\") or normalized)
+
+    async def _register_skill_from_md(
+            self, skill_md_path: Optional[str], session_id: str, overwrite: bool,
+            dir_path: str, local_cwd: Optional[Path]
+    ) -> None:
         """Register a skill from a skill.md path; no-op if path is falsy or skill cannot be loaded."""
         if not skill_md_path:
             return
         skill = await self._create_skill_from_path(Path(str(skill_md_path)), session_id)
         if skill is not None:
+            logical_dir = self._resolve_logical_skill_dir(dir_path, skill.directory, local_cwd)
+            logical_name = logical_dir.name if logical_dir is not None else ""
+            has_valid_name = logical_name not in ("", ".", "..")
+            identity_changed = skill.name != logical_name or skill.directory != logical_dir
+            if has_valid_name and identity_changed:
+                skill = skill.model_copy(update={"name": logical_name, "directory": logical_dir})
             await self._add_to_registry(skill, overwrite)
 
-    async def _try_register_dir_as_skill(self, fs, dir_path: str, session_id: str, overwrite: bool) -> bool:
+    async def _try_register_dir_as_skill(
+            self, fs, dir_path: str, session_id: str, overwrite: bool, local_cwd: Optional[Path] = None
+    ) -> bool:
         """Attempt to register dir as a skill directory.
 
         Returns True if a skill.md file was found (registration may still be skipped
@@ -208,7 +253,7 @@ class SkillManager:
         found, skill_md_path = self._find_skill_md(file_items)
         if not found:
             return False
-        await self._register_skill_from_md(skill_md_path, session_id, overwrite)
+        await self._register_skill_from_md(skill_md_path, session_id, overwrite, dir_path, local_cwd)
         return True
 
     async def register(
@@ -230,11 +275,17 @@ class SkillManager:
             ValueError: If skill already exists and overwrite is False.
         """
         from openjiuwen.core.runner.runner import Runner
+        from openjiuwen.core.sys_operation import OperationMode
+        from openjiuwen.core.sys_operation.cwd import get_cwd
+
         sys_operation = Runner.resource_mgr.get_sys_operation(self._sys_operation_id)
         fs = sys_operation.fs()
+        is_local = getattr(sys_operation, "mode", None) == OperationMode.LOCAL
+        local_cwd = Path(get_cwd()) if is_local else None
 
         async def _register_root(root: Path):
-            dirs_res = await fs.list_directories(str(root), recursive=False)
+            scan_root = self._local_scan_root(root, local_cwd) if local_cwd is not None else root
+            dirs_res = await fs.list_directories(str(scan_root), recursive=False)
             if dirs_res.code != 0:
                 # root is not a directory — treat it as a direct skill.md file path
                 skill = await self._create_skill_from_path(root, session_id)
@@ -246,14 +297,14 @@ class SkillManager:
 
             # Check if root itself is a skill directory (directly contains skill.md).
             # This supports passing the skill directory instead of its parent.
-            if await self._try_register_dir_as_skill(fs, str(root), session_id, overwrite):
+            if await self._try_register_dir_as_skill(fs, str(scan_root), session_id, overwrite, local_cwd):
                 return
 
             # root is a parent directory — iterate subdirectories for multiple skills
             if not dir_items:
                 return
             register_tasks = [
-                self._try_register_dir_as_skill(fs, str(d.path), session_id, overwrite)
+                self._try_register_dir_as_skill(fs, str(d.path), session_id, overwrite, local_cwd)
                 for d in dir_items
                 if d.path and d.name
             ]

@@ -77,7 +77,11 @@ class OptionalSchemaExtractor(TypeSchemaExtractor):
             schema = extractor.get_type_schema(non_none_types[0])
             schema["nullable"] = True
             return schema
-        return {"type": "object"}
+        # An Optional union with more than one non-None branch (e.g. int | str | None)
+        # must not collapse to {"type": "object"}: JSON Schema then rejects every
+        # valid scalar value as a non-dict. Emit an anyOf over all branches,
+        # including null, consistent with UnionSchemaExtractor.
+        return {"anyOf": [extractor.get_type_schema(arg) for arg in args]}
 
 
 class UnionSchemaExtractor(TypeSchemaExtractor):

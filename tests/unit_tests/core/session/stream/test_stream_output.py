@@ -165,3 +165,11 @@ class TestStreamOutput:
                 print(f"Received data: {data}")
 
         await asyncio.gather(write_data(), read_data())
+
+    async def test_write_reports_a_discarded_chunk(self):
+        custom_writer = self.manager.get_custom_writer()
+        assert await custom_writer.write({"name": "Alice"}) is True
+
+        await self.emitter.close()
+
+        assert await custom_writer.write({"name": "Bob"}) is False

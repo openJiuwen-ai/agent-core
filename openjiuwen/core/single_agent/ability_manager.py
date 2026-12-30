@@ -843,6 +843,10 @@ class AbilityManager:
         """Parse tool-call arguments and return any repaired JSON string."""
         if not isinstance(arguments, str):
             return arguments, None
+        # Zero-argument tool calls from OpenAI-compatible providers commonly
+        # arrive as empty/whitespace arguments (or omitted and normalized to "").
+        if not arguments.strip():
+            return {}, None
         try:
             return json.loads(arguments), None
         except (json.JSONDecodeError, AttributeError, TypeError) as exc:
@@ -1451,6 +1455,26 @@ class AbilityManager:
             if name not in reordered:
                 reordered[name] = card
         self._tools = reordered
+
+    def remove_agent_card(self, name: str) -> Optional[AgentCard]:
+        """Remove only an AgentCard ability by name.
+
+        Unlike :meth:`remove`, same-named ToolCard, WorkflowCard and MCP server
+        abilities are left untouched.  Team coordination code uses this when it
+        reconciles a supervisor's sub-agent surface without disturbing other
+        abilities that happen to share a name.
+
+        Args:
+            name: AgentCard name to remove.
+
+        Returns:
+            Removed AgentCard, or None if no AgentCard with that name exists.
+        """
+        card = self._agents.pop(name, None)
+        if card is not None:
+            self._hidden_agent_names.discard(name)
+            self._mark_registry_changed()
+        return card
 
     def get(self, name: str) -> Optional[Ability]:
         """Get an ability Card by name

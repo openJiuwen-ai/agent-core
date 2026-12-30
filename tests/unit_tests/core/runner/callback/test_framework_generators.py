@@ -9,6 +9,11 @@ Tests for callback framework async generator support.
 
 import pytest
 
+from openjiuwen.core.runner.callback import (
+    EventFilter,
+    HookType,
+)
+
 
 @pytest.mark.asyncio
 async def test_trigger_stream_basic(framework):
@@ -579,3 +584,25 @@ async def test_generator_skip_filter_logging(framework_with_logging, caplog):
 
     # Should have logged skip message
     assert any("skipped callback" in record.message.lower() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_generator_filter_error_does_not_break_trigger(framework):
+    """A filter that raises must not turn the error path into an UnboundLocalError."""
+
+    class BrokenFilter(EventFilter):
+
+        async def filter(self, event, callback, *args, **kwargs):
+            raise RuntimeError("filter boom")
+
+    errors = []
+    framework.add_hook("stream", HookType.ERROR, errors.append)
+
+    @framework.on("stream", filters=[BrokenFilter()])
+    async def callback():
+        yield "item"
+
+    results = [item async for item in framework.trigger_generator("stream")]
+
+    assert results == []
+    assert isinstance(errors[0], RuntimeError)
