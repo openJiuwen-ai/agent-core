@@ -20,7 +20,9 @@ MIXED_LITERALS = [
 @pytest.mark.parametrize("literal_type", MIXED_LITERALS)
 def test_mixed_literal_schema_accepts_declared_values(literal_type: object) -> None:
     schema = CallableSchemaExtractor.get_type_schema(literal_type)
-    assert "type" not in schema
+    # Mixed-type literals emit a ``type`` array (not a single scalar type) so
+    # the pydantic fallback in SchemaUtils builds a Union instead of Any.
+    assert isinstance(schema.get("type"), list)
     assert schema["enum"] == list(get_args(literal_type))
 
     Draft202012Validator.check_schema(schema)
@@ -50,6 +52,20 @@ def test_tool_card_mixed_literal_keeps_declared_values(literal_type: object) -> 
     assert not validator.is_valid({})
 
 
+@pytest.mark.parametrize("literal_type", MIXED_LITERALS)
+def test_tool_invoke_rejects_invalid_enum_value(literal_type: object) -> None:
+    """Invalid enum values must be rejected by invoke, not silently accepted."""
+
+    def choose(mode: literal_type):
+        return mode
+
+    decorated = tool(choose)
+    with pytest.raises(Exception):
+        asyncio.run(decorated.invoke({"mode": 3}))
+    with pytest.raises(Exception):
+        asyncio.run(decorated.invoke({"mode": "manual"}))
+
+
 @pytest.mark.parametrize(("literal_type", "expected_type"), [
     (Literal["text", "bytes"], "string"),
     (Literal[1, 2], "integer"),
@@ -57,7 +73,7 @@ def test_tool_card_mixed_literal_keeps_declared_values(literal_type: object) -> 
     (Literal[1, 2.5], "number"),
     (Literal[True, False], "boolean"),
     (Literal[None], "null"),
-    (Literal["auto", None], None),
+    (Literal["auto", None], ["string", "null"]),
 ])
 def test_literal_schema_keeps_single_type_and_accepts_declared_values(
         literal_type: object, expected_type: str | None) -> None:

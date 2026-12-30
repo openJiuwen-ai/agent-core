@@ -243,9 +243,13 @@ class LiteralSchemaExtractor(TypeSchemaExtractor):
             return {"type": "string"}
         json_type = self._infer_json_type(args)
         if json_type is None:
-            # Mixed-type literals cannot be covered by one JSON type; keep only
-            # the enum constraint so every declared value stays accepted.
-            return {"enum": list(args)}
+            # Mixed-type literals: emit a ``type`` array listing every JSON type
+            # present so jsonschema accepts all declared values while the
+            # pydantic fallback in SchemaUtils builds a Union (not Any).
+            return {
+                "type": self._json_type_array(args),
+                "enum": list(args),
+            }
         return {
             "type": json_type,
             "enum": list(args),
@@ -260,6 +264,16 @@ class LiteralSchemaExtractor(TypeSchemaExtractor):
         if len(value_types) == 1:
             return cls._json_type_by_value_type.get(next(iter(value_types)))
         return None
+
+    @classmethod
+    def _json_type_array(cls, values: tuple) -> list:
+        """Build a JSON Schema ``type`` array covering all literal value types."""
+        seen: list = []
+        for v in values:
+            jt = cls._json_type_by_value_type.get(type(v))
+            if jt and jt not in seen:
+                seen.append(jt)
+        return seen or ["string"]
 
 
 class TypeSchemaExtractorRegistry:
