@@ -76,6 +76,7 @@ class DreamState:
     # Non-follow-up task iterations since the last scheduled dream. Lives on
     # disk so a remounted TTSERail does not restart the interval at 0.
     non_followup_count: int = 0
+    counted_rounds: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -86,6 +87,7 @@ class DreamState:
             "last_merged_clusters": self.last_merged_clusters,
             "last_purged_tips": self.last_purged_tips,
             "non_followup_count": self.non_followup_count,
+            **({"counted_rounds": self.counted_rounds} if self.counted_rounds else {}),
         }
 
     @classmethod
@@ -104,6 +106,7 @@ class DreamState:
             last_merged_clusters=int(data.get("last_merged_clusters") or 0),
             last_purged_tips=int(data.get("last_purged_tips") or 0),
             non_followup_count=int(data.get("non_followup_count") or 0),
+            counted_rounds=list(data.get("counted_rounds") or []),
         )
 
 
@@ -264,7 +267,7 @@ def save_dream_state(path: str, state: DreamState) -> None:
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    tmp = f"{path}.tmp"
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state.to_dict(), f, ensure_ascii=False, indent=1)
@@ -336,7 +339,7 @@ def reconcile_dream_clusters(
     return out
 
 
-def bump_dream_session_count(path: str, interval: int) -> Tuple[int, bool]:
+def bump_dream_session_count(path: str, interval: int, *, round_id: str = "") -> Tuple[int, bool]:
     """Persist +1 non-follow-up iteration toward ``dream_interval``.
 
     Returns ``(count_after_increment, interval_reached)``. Reaching the interval
@@ -344,12 +347,21 @@ def bump_dream_session_count(path: str, interval: int) -> Tuple[int, bool]:
     A completed pass resets it after the bank has been persisted.
     """
     interval = max(1, int(interval))
-    state = load_dream_state(path)
-    state.non_followup_count = max(0, int(state.non_followup_count or 0)) + 1
-    count = state.non_followup_count
-    reached = count >= interval
-    save_dream_state(path, state)
-    return count, reached
+    if not path:
+        return 1, interval == 1
+    from filelock import FileLock
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with FileLock(path + ".lock", timeout=5):
+        state = load_dream_state(path)
+        if round_id:
+            if round_id in state.counted_rounds:
+                return state.non_followup_count, False
+            state.counted_rounds = [*state.counted_rounds[-511:], round_id]
+        state.non_followup_count = max(0, int(state.non_followup_count or 0)) + 1
+        count = state.non_followup_count
+        save_dream_state(path, state)
+        return count, count >= interval
 
 
 def should_run_dream(

@@ -288,6 +288,21 @@ def reset_shared_stores() -> None:
         store.cancel_inject_persist()
 
 
+def _bank_snapshot(store: TTSERecordStore) -> Dict[str, List[Dict[str, Any]]]:
+    """Copy bank lists before ``json.dump`` runs in a worker thread.
+
+    ``save`` holds ``_persist_lock``, but mutations (``add_fact`` / prune /
+    retire) take ``_lock``. ``asyncio.to_thread`` yields the event loop, so
+    another coroutine can append/sort/delete the live lists while CPython
+    iterates them in ``json.dump``. Snapshot on the event loop first.
+    """
+    return {
+        "facts": [dict(record) for record in store.facts],
+        "tips": [dict(record) for record in store.tips],
+        "retired": [dict(record) for record in store.retired],
+    }
+
+
 class TTSERecordStore:
     """In-memory FACT/TIP bank with JSON persistence and semantic dedup."""
 
@@ -296,6 +311,7 @@ class TTSERecordStore:
         config: TTSEConfig,
         *,
         embedding: Optional[EmbeddingProvider] = None,
+        staging: bool = False,
     ) -> None:
         self._config = config
         self._embedding: Optional[EmbeddingProvider] = embedding or config.embedding
@@ -321,7 +337,11 @@ class TTSERecordStore:
         self._last_persist_mono: float = time.monotonic()
         self._inject_save_task: Optional[asyncio.Task] = None
         self._inject_save_handle: Optional[asyncio.TimerHandle] = None
+        self._baseline = _bank_snapshot(self)
         self._load_sync()
+        # Staged mutations must never publish indexes or relative-path artifacts.
+        if staging:
+            return
         from .index import TTSEIndex
 
         TTSEIndex.bind(self)
@@ -378,6 +398,7 @@ class TTSERecordStore:
             self.facts = [_migrate_record(dict(r), default_ts) for r in data.get("facts", [])]
             self.tips = [_migrate_record(dict(r), default_ts) for r in data.get("tips", [])]
             self.retired = list(data.get("retired", []))
+            self._baseline = _bank_snapshot(self)
             self._loaded_mtime = default_ts
             self._drop_stale_embeddings()
         except (OSError, ValueError) as exc:
@@ -405,25 +426,11 @@ class TTSERecordStore:
             self._inject_dirty = True
         return True
 
-    def _bank_snapshot(self) -> Dict[str, List[Dict[str, Any]]]:
-        """Copy bank lists before ``json.dump`` runs in a worker thread.
-
-        ``save`` holds ``_persist_lock``, but mutations (``add_fact`` / prune /
-        retire) take ``_lock``. ``asyncio.to_thread`` yields the event loop, so
-        another coroutine can append/sort/delete the live lists while CPython
-        iterates them in ``json.dump``. Snapshot on the event loop first.
-        """
-        return {
-            "facts": [dict(record) for record in self.facts],
-            "tips": [dict(record) for record in self.tips],
-            "retired": [dict(record) for record in self.retired],
-        }
-
     async def save(self, *, strict: bool = False) -> None:
         """Persist atomically; strict callers require a successful write."""
         async with self._persist_lock:
             self._cancel_inject_timer()
-            payload = self._bank_snapshot()
+            payload = _bank_snapshot(self)
             await asyncio.to_thread(self._save_blocking, payload, strict=strict)
 
     async def flush_inject_metadata(self) -> bool:
@@ -449,7 +456,7 @@ class TTSERecordStore:
                 )
                 self.reload()
                 self._overlay_inject_clocks(clocks)
-            payload = self._bank_snapshot()
+            payload = _bank_snapshot(self)
             await asyncio.to_thread(self._save_blocking, payload)
             return True
 
@@ -469,33 +476,152 @@ class TTSERecordStore:
             pass
 
     def _save_blocking(self, data: Optional[Dict[str, Any]] = None, *, strict: bool = False) -> None:
-        path = self._config.store_path
-        if not path:
+        if not self._config.store_path:
             return
-        if data is None:
-            data = self._bank_snapshot()
-        tmp = f"{path}.tmp"
         try:
-            directory = os.path.dirname(path)
-            if directory:
-                os.makedirs(directory, exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, path)
-            self._loaded_mtime = self._disk_mtime()
+            local = data if data is not None else _bank_snapshot(self)
+            self._commit_delta(self._baseline, local)
+            self._baseline = local
             self._inject_dirty = False
             self._inject_unsaved_hits = 0
             self._last_persist_mono = time.monotonic()
         except (OSError, TypeError, ValueError) as exc:
-            # Ordinary writes remain best-effort. Dream must not acknowledge
-            # an uncommitted bank, including serialization failures.
-            logger.warning("[TTSERail] bank save failed at %s: %s", path, exc)
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+            logger.warning("[TTSERail] bank save failed: %s", exc)
             if strict:
                 raise
+
+    @staticmethod
+    def _merge_records(base: list, local: list, remote: list) -> list:
+        """Apply only local changes to disk, preserving concurrent edits."""
+        if base == remote:
+            return local
+
+        def index(records: list) -> dict:
+            # Dream can retain multiple occurrences of the same text.
+            entries = {}
+            counts = {}
+            for record in records:
+                key = record.get("rtype"), record.get("id"), record["text"]
+                counts[key] = counts.get(key, 0) + 1
+                entries[key, counts[key]] = record
+            return entries
+
+        old, new, merged = index(base), index(local), index(remote)
+        for key in old.keys() - new.keys():
+            merged.pop(key, None)
+        for key, record in new.items():
+            before = old.get(key, {})
+            if key not in merged:
+                if not before:
+                    merged[key] = record
+                continue
+            target = merged[key]
+            for name in before.keys() - record.keys():
+                target.pop(name, None)
+            for name, value in record.items():
+                if value == before.get(name):
+                    continue
+                if name in ("count", "inject_hits") and isinstance(value, int):
+                    value = max(0, target.get(name, 0) + value - before.get(name, 0))
+                elif name == "last_injected_at":
+                    value = _later_ts(target.get(name), value)
+                target[name] = value
+        return list(merged.values())
+
+    def _commit_delta(
+        self, baseline: dict, local: dict, receipt: str = "", active: Any = None,
+    ) -> bool:
+        import tempfile
+        from filelock import FileLock
+
+        path = self._config.store_path
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        with FileLock(path + ".lock", timeout=15):
+            disk = {}
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as src:
+                    disk = json.load(src)
+            if receipt and receipt in disk.get("receipts", {}):
+                return False
+            additions = {}
+            for name, records in local.items():
+                remote = disk.get(name, [])
+                if receipt:
+                    known = {item["text"] for item in remote}
+                disk[name] = self._merge_records(baseline[name], records, remote)
+                if receipt and name != "retired":
+                    additions[name] = [r["text"] for r in disk[name] if r["text"] not in known]
+            if receipt:
+                disk.setdefault("receipts", {})[receipt] = {"time": _now(), **additions}
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=directory, delete=False, encoding="utf-8",
+            ) as stream:
+                tmp = stream.name
+                try:
+                    json.dump(disk, stream, ensure_ascii=False, indent=1)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                except BaseException:
+                    stream.close()
+                    os.unlink(tmp)
+                    raise
+            try:
+                if active is not None and not active():
+                    return False
+                os.replace(tmp, path)
+                # Force a refresh if disk also contains updates from another writer.
+                self._loaded_mtime = (
+                    self._disk_mtime() if not receipt and all(disk[k] == v for k, v in local.items()) else 0
+                )
+                return True
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+
+    async def induce_once(self, receipt: str, run: Any, active: Any = None) -> bool:
+        """Stage a complete induction off-bank. Publish its rules and receipt together."""
+        import hashlib
+        from copy import copy
+        from filelock import FileLock, Timeout
+
+        path = self._config.store_path
+        if not path or not receipt:
+            raise ValueError("Durable induction requires a bank and receipt key")
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        digest = hashlib.sha256(receipt.encode()).hexdigest()
+        claim = FileLock(path + "." + digest + ".lock", timeout=0)
+        try:
+            claim.acquire()
+        except Timeout:
+            return False
+        try:
+            def load() -> dict:
+                if not os.path.exists(path):
+                    return {}
+                with open(path, encoding="utf-8") as src:
+                    return json.load(src)
+
+            disk = await asyncio.to_thread(load)
+            if receipt in disk.get("receipts", {}):
+                return False
+            config = copy(self._config)
+            config.store_path = ""
+            stage = TTSERecordStore(config, embedding=self._embedding, staging=True)
+            stage.facts = disk.get("facts", [])
+            stage.tips = disk.get("tips", [])
+            stage.retired = disk.get("retired", [])
+            baseline = _bank_snapshot(stage)
+            await run(stage)
+            async with self.evolution_lock, self._persist_lock:
+                committed = await asyncio.to_thread(
+                    self._commit_delta, baseline, _bank_snapshot(stage), receipt, active,
+                )
+                if committed:
+                    self.reload_if_disk_newer()
+                return committed
+        finally:
+            claim.release()
 
     def _capture_inject_clocks(self) -> Dict[Tuple[str, str], Tuple[Any, int]]:
         """Map ``(rtype, normalized text)`` to ``(last_injected_at, inject_hits)``."""

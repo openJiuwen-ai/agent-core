@@ -316,6 +316,44 @@ async def test_ttse_commit_skips_background_heartbeat_runs(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_receipted_induction_keeps_the_live_bank_isolated_until_commit(tmp_path, monkeypatch):
+    bank = tmp_path / "bank.json"
+    module = TTSEEvolutionModule(
+        llm=MagicMock(),
+        model="mock-model",
+        ttse_config=TTSEConfig(store_path=str(bank), evolve_enabled=True, batch_size=1),
+        success_detector=_StaticDetector("success", 1.0),
+    )
+    live = module.ttse_store
+    tip = "Check the delimiter before parsing."
+    induce = AsyncMock(return_value=([], [tip]))
+    monkeypatch.setattr(ttse_module_impl, "induce", induce)
+    monkeypatch.setattr(ttse_module_impl, "classify_rules", AsyncMock(return_value={tip: "tooling"}))
+    snapshot = {
+        "messages": [
+            {"role": "user", "content": "Parse the CSV"},
+            {"role": "tool", "name": "read_file", "content": "a,b"},
+            {"role": "assistant", "content": "Found two fields."},
+        ],
+        "ttse_receipt": "team/round/analyst",
+        "ttse_role_note": "Member evidence only",
+        "ttse_capabilities": "read_file",
+    }
+    await module.induce_from_external_snapshot({**snapshot, "ttse_active": lambda: False})
+    assert module.ttse_store is live and not live.tips_texts()
+    assert not bank.exists()
+    await module.induce_from_external_snapshot(snapshot)
+    await module.induce_from_external_snapshot(snapshot)
+    assert module.ttse_store is live
+    assert live.tips_texts() == [tip]
+    assert induce.await_count == 2
+    assert induce.await_args.kwargs["capabilities"] == "Member evidence only\nread_file"
+    receipts = json.loads(bank.read_text(encoding="utf-8"))["receipts"]
+    assert receipts["team/round/analyst"]["tips"] == [tip]
+    await module.aclose()
+
+
+@pytest.mark.asyncio
 async def test_ttse_fail_path_blames_consulted_rule_and_retires_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

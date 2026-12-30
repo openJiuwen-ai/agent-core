@@ -114,7 +114,8 @@ async def runtime(tmp_path, monkeypatch, *, parallel=False, mixed=False, role=Te
     try:
         await harness.start(team_session=None)
         await harness.send("edit")
-        assert await wait_for_state(harness, HarnessState.IDLE)
+        # The first real permission check can exceed the fake harness's 3 s timeout on busy CI workers.
+        assert await wait_for_state(harness, HarnessState.IDLE, timeout=10.0)
         assert agent.has_pending_interrupt(), "the real permission rail must suspend the fake edit"
         assert edit.calls == 0
         yield NS(agent=agent, native=native, harness=harness, handler=handler, mailbox=mailbox,

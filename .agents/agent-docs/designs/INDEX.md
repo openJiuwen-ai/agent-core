@@ -27,6 +27,8 @@ generated: true
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/session](#module-core-session) |
 | [core/single_agent](#module-core-single_agent) |
+| [events](#module-events) |
+| [extension-management](#module-extension-management) |
 | [extensions/observability](#module-extensions-observability) |
 | [external-harness](#module-external-harness) |
 | [harness](#module-harness) |
@@ -65,6 +67,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261218-1029-swarmflow-standalone-experts](active/D-20261218-1029-swarmflow-standalone-experts/design.md) | SwarmFlow 独立专家与第三方 Harness 接入方案 | in-development | wangcan103 | core | 2026-12-25 |
+| [D-20261230-1218-team-completed-trajectory](active/D-20261230-1218-team-completed-trajectory/design.md) | 团队完成事件与授权轨迹读取 | in-development | xinyang_bali | core | 2026-12-30 |
 
 ### 开发后 (archive)
 
@@ -272,6 +275,26 @@ generated: true
 | [D-20261125-1725-team-prompt-event-identity](active/D_20261125_1725_team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
 | [D-20261127-1102-responses-native-support](active/D_20261127_1102_responses-native-support/design.md) | Native Responses API support in agent-core (issue 2898) | in-development | AlbertYulius | core | 2026-12-09 |
 
+<a id="module-events"></a>
+
+## events
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1218-team-completed-trajectory](active/D-20261230-1218-team-completed-trajectory/design.md) | 团队完成事件与授权轨迹读取 | in-development | xinyang_bali | core | 2026-12-30 |
+
+<a id="module-extension-management"></a>
+
+## extension-management
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1218-team-completed-trajectory](active/D-20261230-1218-team-completed-trajectory/design.md) | 团队完成事件与授权轨迹读取 | in-development | xinyang_bali | core | 2026-12-30 |
+
 <a id="module-extensions-observability"></a>
 
 ## extensions/observability
@@ -323,6 +346,7 @@ generated: true
 | [D-20261129-1937-tool-undo](active/D-20261129-1937-tool-undo/design.md) | 工具操作撤销清单设计方案 | in-development | Song Haoran | harness | 2026-12-09 |
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
 | [D-20261229-1608-subagent-execution-environment](active/D-20261229-1608-subagent-execution-environment/design.md) | Swarm 子 Agent 的工具执行环境继承 | in-development | 聪 | harness | 2026-12-29 |
+| [D-20261230-1218-team-completed-trajectory](active/D-20261230-1218-team-completed-trajectory/design.md) | 团队完成事件与授权轨迹读取 | in-development | xinyang_bali | core | 2026-12-30 |
 | [D-20261110-1903-team-goal-mode](active/D_20261110_1903_team-goal-mode/design.md) | Team Leader 与成员 Goal 模式设计方案 | in-development | alan_cheng | harness | 2026-11-10 |
 | [D-20261112-1120-goal-assessment-isolation](active/D_20261112_1120_goal-assessment-isolation/design.md) | Goal 独立评估的轨迹与执行上下文隔离 | in-development | alan_cheng | observability | 2026-11-12 |
 | [D-20261125-1725-team-prompt-event-identity](active/D_20261125_1725_team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
@@ -503,6 +527,12 @@ generated: true
 <a id="module-ttse"></a>
 
 ## ttse
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261230-1218-team-completed-trajectory](active/D-20261230-1218-team-completed-trajectory/design.md) | 团队完成事件与授权轨迹读取 | in-development | xinyang_bali | core | 2026-12-30 |
 
 ### 开发后 (archive)
 

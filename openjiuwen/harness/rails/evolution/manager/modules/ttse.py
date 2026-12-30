@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from copy import copy, deepcopy
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ from openjiuwen.agent_evolving.ttse.render import (
     DISK_CATALOG_GUIDANCE_EN,
     rules_numbered,
 )
-from openjiuwen.agent_evolving.ttse.stores import _norm, shared_store
+from openjiuwen.agent_evolving.ttse.stores import TTSERecordStore, _norm, shared_store
 from openjiuwen.agent_evolving.ttse.success import (
     SignalBasedSuccessDetector,
     SuccessDetector,
@@ -1030,11 +1031,25 @@ class TTSEEvolutionModule(EvolutionModule):
 
     # ---- Public external snapshot & explicit triggers ----
 
+    async def _induce_staged(self, payload: dict[str, Any], stage: TTSERecordStore) -> None:
+        """Run on a private copy so the live module keeps its agent, store and lock."""
+        self._ttse_store = stage
+        self._evolution_lock = stage.evolution_lock
+        self._agent = None
+        await self._run_ttse_induction(payload.get("trajectory"), snapshot=payload)
+
     async def induce_from_external_snapshot(self, snapshot: Mapping[str, Any] | None) -> None:
         """Induce from a caller-built snapshot, skipping the review cadence."""
         if self._closing or not self._ttse_config.evolve_enabled:
             return
         payload = dict(snapshot or {})
+        receipt = payload.get("ttse_receipt")
+        if receipt:
+            run = partial(TTSEEvolutionModule._induce_staged, copy(self), payload)
+            committed = await self._ttse_store.induce_once(receipt, run, payload.get("ttse_active"))
+            if committed:
+                await self._maybe_project_catalog()
+            return
         await self._run_ttse_induction(payload.get("trajectory"), snapshot=payload)
 
     async def on_explicit_trigger(
@@ -1125,6 +1140,8 @@ class TTSEEvolutionModule(EvolutionModule):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[TTSEEvolutionModule] capability enumeration failed: %s", exc)
                 capabilities = ""
+        if payload.get("ttse_role_note"):
+            capabilities = f"{payload['ttse_role_note']}\n{capabilities}"
         self._last_capabilities = capabilities
 
         task_query = str(payload.get("ttse_task_query") or "")
@@ -1196,7 +1213,8 @@ class TTSEEvolutionModule(EvolutionModule):
                         outcome,
                         self._ttse_store.stats(),
                     )
-                await self._maybe_project_catalog()
+                if not payload.get("ttse_receipt"):
+                    await self._maybe_project_catalog()
                 return
 
             buffered_evidence = evidence_text
