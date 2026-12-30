@@ -9,6 +9,10 @@ class DeepAgent(BaseAgent):
 
 高层智能体，委托内部 `ReActAgent` 执行。支持单轮调用和外层任务循环两种模式。Rails 在首次 `invoke()` 时延迟异步注册。
 
+启用 `enable_task_loop` 时，同一实例的 `invoke()`、`stream()` 和交互轮次 `run_one_round()` 互斥，即使会话不同。重叠调用抛出 `BaseError`（`DEEPAGENT_RUNTIME_ERROR`）。并行执行请使用不同实例。
+
+流从首次迭代开始占用实例。提前结束消费时建议调用 `aclose()`。如果流暂停在输出分片处，同一个 asyncio 任务再次执行 `invoke()` 或迭代新流，会先关闭旧流，之后无法继续读取旧流。其他任务不能接管该流。
+
 **属性**:
 
 | 属性 | 类型 | 说明 |

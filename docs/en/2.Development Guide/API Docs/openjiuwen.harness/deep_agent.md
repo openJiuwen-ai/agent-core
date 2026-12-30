@@ -8,6 +8,10 @@ class DeepAgent(BaseAgent)
 
 The primary agent harness runtime. Wraps a `ReActAgent` with a task loop, workspace, sub-agents, rails, and prompt assembly to form a fully-featured autonomous agent capable of handling complex, multi-step tasks.
 
+With `enable_task_loop` enabled, each instance can run only one `invoke()`, `stream()`, or interactive round (`run_one_round()`) at a time, even across sessions. Overlapping calls raise `BaseError` (`DEEPAGENT_RUNTIME_ERROR`). Use separate instances for parallel execution.
+
+A stream claims the instance on first iteration. Call `aclose()` when you stop reading early. If a stream is paused at a yielded chunk and the same asyncio task calls `invoke()` or starts iterating another stream, the agent closes the previous stream first. You cannot resume it afterward. Other tasks cannot take over the stream.
+
 Use the [`create_deep_agent`](./factory.md#function-openjiuwenharnesscreate_deep_agent) factory for convenient construction, or instantiate directly and call `configure()`.
 
 **Attributes**:
