@@ -31,6 +31,8 @@ migration_sha256: 5b20693bdb0ce45e0898a996934781a8f49b11628eee8840dc5ec962a75dc0
 
 # Swarmflow 工具对齐 Claude Code:提示词集中化 + 接口扩展
 
+后续归档的 [SDD-0005](../designs/archive/D_20260622_swarmflow-script-enhancement-and-cc-alignment/design.md) 将本文列为原始特性记录。
+
 ## 元信息
 
 | 项 | 值 |

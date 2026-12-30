@@ -11,8 +11,10 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
+from openjiuwen.agent_teams.context import reset_session_id, set_session_id
 from openjiuwen.agent_teams.messager.base import MessagerTransportConfig
 from openjiuwen.agent_teams.messager.inprocess import InProcessMessager
 from openjiuwen.agent_teams.organization.db import OrgSessionConflictError
@@ -34,6 +36,7 @@ from openjiuwen.agent_teams.organization.events import (
 from openjiuwen.agent_teams.organization.expert_adapters import (
     ExpertTeamLauncher,
 )
+from openjiuwen.agent_teams.organization.placements import list_team_placements
 from openjiuwen.agent_teams.organization.pool import (
     get_process_org_manager,
     remove_process_org_manager,
@@ -45,12 +48,16 @@ from openjiuwen.agent_teams.organization.schema import (
     OrgAssignmentType,
     OrgSummaryExecutionStatus,
     OrgSummaryTeamStatus,
+    OrgTask,
     OrgTaskAggregationMode,
     OrgTaskFailureCode,
     OrgTaskReviewStatus,
     OrgTaskStatus,
+    OrgTeamPlacementSource,
+    OrgTeamPlacementState,
     OrgUnclaimedTaskPolicy,
 )
+from openjiuwen.agent_teams.organization.notifications import OrganizationSubscriptions, resolve_process_org_messager
 from openjiuwen.agent_teams.organization.summary_team import SummaryTeamLauncher
 from openjiuwen.agent_teams.organization.task_pool import (
     OrgTaskManager,
@@ -301,16 +308,25 @@ class OrganizationWakeRejected(Exception):
     """An organization wake cannot be delivered in this session mode."""
 
 
+@dataclass
+class _TeamNotificationState:
+    capabilities: set[str]
+    task_versions: dict[str, tuple[OrgTaskStatus, int]] = field(default_factory=dict)
+
+
 class OrganizationRuntimeManager:
     """Create organizations and bind active leaders without restarting teams."""
 
     def __init__(self, team_runtime_manager: "TeamRuntimeManager") -> None:
         self._team_runtime_manager = team_runtime_manager
+        self._node_id: str | None = None
         self._membership_lock = asyncio.Lock()
         self._unclaimed_services: dict[tuple[str, str], OrgUnclaimedTaskService] = {}
         self._subscribed_topics: set[tuple[str, str, str, OrgTopic, int]] = set()
         self._org_subscribers: dict[tuple[str, str, str], Any] = {}
         self._org_subscriber_sources: dict[tuple[str, str, str], int] = {}
+        self._shared_org_subscriptions = OrganizationSubscriptions()
+        self._distributed_org_teams: dict[tuple[str, str, str], _TeamNotificationState] = {}
         self._team_organizations: dict[tuple[str, str], str] = {}
         self._leader_turn_queues: dict[tuple[str, str], deque[object]] = {}
         self._leader_turn_workers: dict[tuple[str, str], asyncio.Task[Any]] = {}
@@ -329,6 +345,18 @@ class OrganizationRuntimeManager:
         self._summary_adapter_installer: Callable[["OrganizationRuntimeManager"], None] | None = None
         self._organization_progress_publisher: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None
         self._summary_team_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def set_local_node_id(self, node_id: str) -> None:
+        """Set the node identity used by shared organization bindings."""
+        normalized = node_id.strip()
+        if not normalized or self._node_id not in (None, normalized):
+            raise ValueError("organization node identity must be non-empty and stable")
+        self._node_id = normalized
+
+    def _local_node_id(self) -> str:
+        if self._node_id is None:
+            raise ValueError("shared organization requires a local node identity")
+        return self._node_id
 
     def set_leader_turn_runner(self, runner: Callable[[str, str, object], Awaitable[bool]]) -> None:
         """Set the host-owned path used to run an autonomous leader turn."""
@@ -583,6 +611,7 @@ class OrganizationRuntimeManager:
             was_new = existing is None
             owner_leader_id = self._leader_id(owner_agent, owner_backend)
             spec = await manager.initialize(
+                owner_node_id=self._local_node_id() if manager.placements is not None else None,
                 unclaimed_task_policy=unclaimed_task_policy,
                 display_name=display_name,
                 description=description,
@@ -686,16 +715,6 @@ class OrganizationRuntimeManager:
 
         async with self._membership_lock:
             inviter_agent, inviter_backend = await self._resolve_leader(inviter_team_id, session_id)
-            try:
-                target_agent, target_backend = await self._resolve_leader(target_team_id, session_id)
-            except ValueError as exc:
-                if self._team_activator is None:
-                    raise
-                activated_team_id = await self._team_activator(target_team_id, session_id)
-                if not activated_team_id:
-                    raise ValueError(f"configured team could not be activated: {target_team_id}") from exc
-                target_team_id = activated_team_id
-                target_agent, target_backend = await self._resolve_leader(target_team_id, session_id)
             manager = get_process_org_manager(
                 organization_id=organization_id,
                 db=inviter_backend.db,
@@ -707,12 +726,34 @@ class OrganizationRuntimeManager:
                 raise ValueError(f"organization not found: {organization_id}")
             if organization.owner_team_id != inviter_team_id:
                 raise ValueError("only the organization owner team can invite members")
-            if target_backend.db is not inviter_backend.db:
+            source = OrgTeamPlacementSource.EXISTING
+            try:
+                target_agent, target_backend = await self._resolve_leader(target_team_id, session_id)
+            except ValueError as exc:
+                if self._team_activator is None:
+                    raise
+                activated_team_id = await self._team_activator(target_team_id, session_id)
+                if not activated_team_id:
+                    raise ValueError(f"configured team could not be activated: {target_team_id}") from exc
+                target_team_id = activated_team_id
+                source = OrgTeamPlacementSource.PROFILE
+                target_agent, target_backend = await self._resolve_leader(target_team_id, session_id)
+            if manager.placements is None and target_backend.db is not inviter_backend.db:
                 raise ValueError("invited team must use the owner's shared TeamDatabase instance")
 
             current_manager = getattr(target_backend, "org_task_manager", None)
             if current_manager is not None and current_manager.organization_id != organization_id:
                 raise ValueError(f"team already belongs to organization: {current_manager.organization_id}")
+
+            if manager.placements is not None:
+                node_id = self._local_node_id()
+                placement = await manager.placements.get(target_team_id)
+                if placement is None:
+                    await manager.placements.reserve(team_id=target_team_id, node_id=node_id, source=source)
+                elif placement.node_id != node_id or placement.state == OrgTeamPlacementState.PENDING_DETACH:
+                    raise ValueError(f"team is not available for binding on this node: {target_team_id}")
+                elif placement.state == OrgTeamPlacementState.READY and current_manager is manager.task_pool:
+                    return organization
 
             await manager.publish_event(
                 OrgTeamInvitedEvent(
@@ -780,12 +821,15 @@ class OrganizationRuntimeManager:
                 raise ValueError("only the organization owner team can dissolve an organization")
             summary_team = await manager.task_pool.get_summary_team()
 
+            member_team_ids = {leader.team_id for leader in organization.leaders}
+            member_team_ids.add(owner_team_id)
+            if manager.placements is not None:
+                member_team_ids = await self._begin_local_detachment(manager)
+
             service = self._unclaimed_services.pop((session_id, organization_id), None)
             if service is not None:
                 await service.stop()
 
-            member_team_ids = {leader.team_id for leader in organization.leaders}
-            member_team_ids.add(owner_team_id)
             expert_team_ids: set[str] = set()
             for team_id in member_team_ids:
                 key = (session_id, team_id)
@@ -814,34 +858,18 @@ class OrganizationRuntimeManager:
                 metadata = getattr(entry.agent.spec, "metadata", None) or {}
                 if team_id != owner_team_id and metadata.get("expert_team"):
                     expert_team_ids.add(team_id)
-                backend.org_task_manager = None
-                backend.org_message_service = None
-                self._unbind_organization_workspace(entry.agent, backend)
-                spawn_manager = getattr(entry.agent, "spawn_manager", None)
-                for handle in getattr(spawn_manager, "spawned_handles", {}).values():
-                    teammate = getattr(handle, "agent_ref", None)
-                    teammate_backend = getattr(teammate, "team_backend", None)
-                    if teammate is not None and teammate_backend is not None:
-                        self._unbind_organization_workspace(teammate, teammate_backend)
-                self._set_owner_lifecycle_prompt(entry.agent, is_owner=False)
-                harness = getattr(entry.agent, "harness", None)
-                remove_tool = getattr(harness, "remove_tool", None)
-                if callable(remove_tool):
-                    from openjiuwen.agent_teams.organization.tools import ORG_LEADER_TOOL_NAMES
-
-                    for tool_name in ORG_LEADER_TOOL_NAMES:
-                        remove_tool(tool_name)
+                await self._clear_team_binding(entry.agent, backend)
                 self._team_organizations.pop(key, None)
 
-            deleted = await manager.dissolve_organization()
-            if self._expert_team_launcher is not None:
-                for team_id in sorted(expert_team_ids):
-                    await self._expert_team_launcher.stop(team_id=team_id, session_id=session_id)
-            if self._summary_team_launcher is not None and summary_team is not None and summary_team.summary_team_id:
-                await self._summary_team_launcher.stop(
-                    team_id=summary_team.summary_team_id,
-                    session_id=session_id,
+            summary_team_id = summary_team.summary_team_id if summary_team is not None else None
+            if manager.placements is not None:
+                await self._stop_detached_teams(
+                    expert_team_ids, summary_team_id if summary_team_id in member_team_ids else None, session_id,
                 )
+                await self._complete_local_detachment(manager, member_team_ids)
+            deleted = await manager.dissolve_organization()
+            if manager.placements is None:
+                await self._stop_detached_teams(expert_team_ids, summary_team_id, session_id)
             self._summary_team_locks.pop((session_id, organization_id), None)
             remove_process_org_manager(
                 organization_id=organization_id,
@@ -866,6 +894,24 @@ class OrganizationRuntimeManager:
                 deleted,
             )
             return result
+
+    async def _begin_local_detachment(self, manager: Any) -> set[str]:
+        placements = await manager.placements.begin_detach(local_node_id=self._local_node_id())
+        return {row.team_id for row in placements}
+
+    async def _complete_local_detachment(self, manager: Any, team_ids: set[str]) -> None:
+        node_id = self._local_node_id()
+        for team_id in sorted(team_ids):
+            await manager.placements.complete_detach(team_id=team_id, node_id=node_id)
+
+    async def _stop_detached_teams(
+        self, expert_team_ids: set[str], summary_team_id: str | None, session_id: str,
+    ) -> None:
+        if self._expert_team_launcher is not None:
+            for team_id in sorted(expert_team_ids):
+                await self._expert_team_launcher.stop(team_id=team_id, session_id=session_id)
+        if self._summary_team_launcher is not None and summary_team_id is not None:
+            await self._summary_team_launcher.stop(team_id=summary_team_id, session_id=session_id)
 
     async def release_membership(
         self,
@@ -899,14 +945,15 @@ class OrganizationRuntimeManager:
             )
             organization = await manager.get_organization()
             summary_team = await manager.task_pool.get_summary_team()
-            service = self._unclaimed_services.pop((session_id, organization_id), None)
-            if service is not None:
-                await service.stop()
-
             member_team_ids = {leader.team_id for leader in organization.leaders} if organization is not None else set()
             member_team_ids.add(owner_team_id)
             if summary_team is not None and summary_team.summary_team_id:
                 member_team_ids.add(summary_team.summary_team_id)
+            if manager.placements is not None:
+                member_team_ids = await self._begin_local_detachment(manager)
+            service = self._unclaimed_services.pop((session_id, organization_id), None)
+            if service is not None:
+                await service.stop()
             for team_id in member_team_ids:
                 key = (session_id, team_id)
                 worker = self._leader_turn_workers.pop(key, None)
@@ -929,25 +976,11 @@ class OrganizationRuntimeManager:
                 backend = getattr(entry.agent, "team_backend", None)
                 if backend is None:
                     continue
-                backend.org_task_manager = None
-                backend.org_message_service = None
-                self._unbind_organization_workspace(entry.agent, backend)
-                spawn_manager = getattr(entry.agent, "spawn_manager", None)
-                for handle in getattr(spawn_manager, "spawned_handles", {}).values():
-                    teammate = getattr(handle, "agent_ref", None)
-                    teammate_backend = getattr(teammate, "team_backend", None)
-                    if teammate is not None and teammate_backend is not None:
-                        self._unbind_organization_workspace(teammate, teammate_backend)
-                self._set_owner_lifecycle_prompt(entry.agent, is_owner=False)
-                harness = getattr(entry.agent, "harness", None)
-                remove_tool = getattr(harness, "remove_tool", None)
-                if callable(remove_tool):
-                    from openjiuwen.agent_teams.organization.tools import ORG_LEADER_TOOL_NAMES
-
-                    for tool_name in ORG_LEADER_TOOL_NAMES:
-                        remove_tool(tool_name)
+                await self._clear_team_binding(entry.agent, backend)
                 self._team_organizations.pop(key, None)
 
+            if manager.placements is not None:
+                await self._complete_local_detachment(manager, member_team_ids)
             await manager.task_pool.release_membership()
             self._summary_team_locks.pop((session_id, organization_id), None)
             remove_process_org_manager(
@@ -987,11 +1020,20 @@ class OrganizationRuntimeManager:
     async def list_available_teams(self, *, session_id: str) -> list[dict[str, Any]]:
         """Return active same-session teams that can be invited by an owner leader."""
 
+        storage = resolve_process_org_db_context(session_id)
+        placements = {}
+        if storage is not None:
+            placements = {row.team_id: row for row in await list_team_placements(storage, session_id=session_id)}
         teams = await self._team_runtime_manager.pool.teams_for_session(session_id)
         available: list[dict[str, Any]] = []
         for entry in teams:
             backend = getattr(entry.agent, "team_backend", None)
             if backend is None or not getattr(backend, "is_leader", False):
+                continue
+            placement = placements.get(backend.team_name)
+            if placement is not None and (
+                placement.node_id != self._node_id or placement.state != OrgTeamPlacementState.READY
+            ):
                 continue
             available.append(
                 {
@@ -1076,9 +1118,94 @@ class OrganizationRuntimeManager:
             "agent_group_name": launched.agent_group_name or group_name,
         }
 
+    async def bind_placed_team(self, *, organization_id: str, team_id: str, session_id: str) -> OrganizationSpec:
+        """Bind a reserved team on its assigned node."""
+        async with self._membership_lock:
+            agent, backend = await self._resolve_leader(team_id, session_id)
+            manager = get_process_org_manager(
+                organization_id=organization_id, db=backend.db, messager=backend.messager, session_id=session_id,
+            )
+            if manager.placements is None:
+                raise ValueError("team placement requires shared organization storage")
+            await self._bind_team(agent=agent, backend=backend, manager=manager, session_id=session_id)
+            await self._resume_assignable_tasks(
+                manager=manager, team_id=team_id, session_id=session_id, capabilities=set(self._capabilities(agent)),
+            )
+            organization = await manager.get_organization()
+            if organization is None or all(leader.team_id != team_id for leader in organization.leaders):
+                raise ValueError(f"team placement is no longer ready: {team_id}")
+            return organization
+
+    async def detach_placed_team(self, *, organization_id: str, team_id: str, session_id: str) -> None:
+        """Release a local binding while leaving the shared detachment record for acknowledgement."""
+        async with self._membership_lock:
+            mapped = self._team_organizations.get((session_id, team_id))
+            if mapped is not None and mapped != organization_id:
+                return
+            entry = await self._team_runtime_manager.pool.get(team_id)
+            if entry is None or entry.current_session_id != session_id:
+                if mapped == organization_id:
+                    await self.release_team(team_id=team_id, session_id=session_id)
+                return
+            backend = entry.agent.team_backend
+            bindings = {
+                mapped,
+                getattr(getattr(backend, "org_task_manager", None), "organization_id", None),
+                getattr(getattr(backend, "org_message_service", None), "organization_id", None),
+            }
+            if bindings - {None} != {organization_id}:
+                return
+            await self.release_team(team_id=team_id, session_id=session_id)
+            await self._clear_team_binding(entry.agent, backend)
+
+    async def _clear_team_binding(self, agent: "TeamAgent", backend: TeamBackend) -> None:
+        from openjiuwen.agent_teams.organization.tools import ORG_LEADER_TOOL_NAMES
+
+        backend.org_task_manager = None
+        backend.org_message_service = None
+        self._set_owner_lifecycle_prompt(agent, is_owner=False)
+        harness = getattr(agent, "harness", None)
+        builder = getattr(harness, "system_prompt_builder", None)
+        if builder is not None:
+            builder.remove_section(_ORG_COLLABORATION_SECTION)
+            builder.remove_section(_ORG_SUMMARY_TEAM_SECTION)
+        remove_tool = getattr(harness, "remove_tool", None)
+        if callable(remove_tool):
+            for tool_name in ORG_LEADER_TOOL_NAMES:
+                remove_tool(tool_name)
+        await self._unbind_organization_workspace(agent, backend)
+        for handle in getattr(getattr(agent, "spawn_manager", None), "spawned_handles", {}).values():
+            teammate = getattr(handle, "agent_ref", None)
+            teammate_backend = getattr(teammate, "team_backend", None)
+            if teammate_backend is not None:
+                await self._unbind_organization_workspace(teammate, teammate_backend)
+
     async def _bind_team(self, *, agent: "TeamAgent", backend: TeamBackend, manager: Any, session_id: str) -> None:
-        backend.org_task_manager = manager.task_pool
-        backend.org_message_service = manager.message_service
+        rollback = False
+        if manager.placements is not None:
+            current_manager = getattr(backend, "org_task_manager", None)
+            if current_manager is not None and current_manager.organization_id != manager.organization_id:
+                raise ValueError(f"team already belongs to organization: {current_manager.organization_id}")
+            placement = await manager.placements.get(backend.team_name)
+            if (
+                placement is None or placement.node_id != self._local_node_id()
+                or placement.state == OrgTeamPlacementState.PENDING_DETACH
+            ):
+                raise ValueError(f"team has no active placement on this node: {backend.team_name}")
+            rollback = current_manager is None or placement.state != OrgTeamPlacementState.READY
+        try:
+            await self._install_team_binding(agent, backend, manager, session_id)
+        except BaseException:
+            if rollback and backend.org_task_manager is manager.task_pool:
+                try:
+                    await self.release_team(team_id=backend.team_name, session_id=session_id)
+                finally:
+                    await self._clear_team_binding(agent, backend)
+            raise
+
+    async def _install_team_binding(
+        self, agent: "TeamAgent", backend: TeamBackend, manager: Any, session_id: str,
+    ) -> None:
         from openjiuwen.agent_teams.organization.workspace import (
             get_organization_workspace_manager,
         )
@@ -1086,6 +1213,8 @@ class OrganizationRuntimeManager:
         workspace_manager = get_organization_workspace_manager(manager.organization_id, session_id)
         await workspace_manager.initialize()
         workspace_manager.ensure_team_directory(backend.team_name)
+        backend.org_task_manager = manager.task_pool
+        backend.org_message_service = manager.message_service
         self._bind_organization_workspace(
             agent=agent,
             backend=backend,
@@ -1170,6 +1299,8 @@ class OrganizationRuntimeManager:
             capabilities=set(self._capabilities(agent)),
         )
         await self._ensure_unclaimed_service(manager, session_id)
+        if manager.placements is not None:
+            await manager.placements.mark_ready(team_id=backend.team_name, node_id=self._local_node_id())
 
     def _bind_organization_workspace(
         self,
@@ -1216,11 +1347,25 @@ class OrganizationRuntimeManager:
             backend.organization_workspace_rail_key = mounted_key
 
     @staticmethod
-    def _unbind_organization_workspace(agent: "TeamAgent", backend: TeamBackend) -> None:
+    async def _unbind_organization_workspace(agent: "TeamAgent", backend: TeamBackend) -> None:
         """Unmount the shared workspace from one local Team member."""
+        from openjiuwen.agent_teams.organization.workspace_rail import OrganizationWorkspaceRail
 
         workspace_manager = getattr(backend, "organization_workspace_manager", None)
+        backend.organization_workspace_rail_key = None
         harness = getattr(agent, "harness", None)
+        rail_types = (OrganizationWorkspaceRail, _SummaryCloseoutRail)
+        find_rails = getattr(harness, "find_rails", None)
+        unregister = getattr(harness, "unregister_rail", None)
+        if callable(find_rails) and callable(unregister):
+            # Unregister immediately so uninit removes the old workspace prompt before rebind.
+            for rail_type in rail_types:
+                for rail in find_rails(rail_type):
+                    await unregister(rail)
+        else:
+            strip_rails = getattr(harness, "strip_rails_by_type", None)
+            if callable(strip_rails):
+                strip_rails(rail_types)
         member_workspace = getattr(harness, "workspace", None)
         workspace_root = getattr(member_workspace, "root_path", None)
         if workspace_manager is not None and workspace_root:
@@ -1263,6 +1408,8 @@ class OrganizationRuntimeManager:
                 manager,
                 notify,
                 organization.unclaimed_task_policy.scan_interval_seconds,
+                reconcile=(lambda: self._reconcile_org_notifications(manager, session_id))
+                if resolve_process_org_messager(session_id) is not None else None,
             )
             self._unclaimed_services[key] = service
         service.start()
@@ -1406,14 +1553,17 @@ class OrganizationRuntimeManager:
         if not getattr(agent.spec, "enable_organization", True):
             return False
 
-        organization_id = self._team_organizations.get((session_id, team_id))
+        storage = resolve_process_org_db_context(session_id)
+        if storage is not None and self._node_id is None:
+            return False
+        organization_id = None if storage is not None else self._team_organizations.get((session_id, team_id))
         if not organization_id:
             # ``_team_organizations`` disappears on a host restart while the
             # organization tables remain durable.  Rebuild the binding from
             # the leader membership record instead of silently falling back to
             # ordinary team-only tools.
             organization_ids = await OrgTaskManager.find_organization_ids_for_team(
-                backend.db, team_id, db_context=resolve_process_org_db_context(session_id), session_id=session_id,
+                backend.db, team_id, db_context=storage, session_id=session_id, node_id=self._node_id,
             )
             if len(organization_ids) != 1:
                 logger.warning(
@@ -1463,7 +1613,9 @@ class OrganizationRuntimeManager:
         relying only on past events.
         """
 
-        await self._resume_claimed_tasks(manager=manager, team_id=team_id, session_id=session_id)
+        distributed = (session_id, manager.organization_id, team_id) in self._distributed_org_teams
+        if not distributed:
+            await self._resume_claimed_tasks(manager=manager, team_id=team_id, session_id=session_id)
         await self._resume_summary_executions(manager=manager, team_id=team_id, session_id=session_id)
         for notice in await manager.task_pool.ensure_root_completion_notices(team_id=team_id):
             self._schedule_root_completion_delivery_turn(
@@ -1474,36 +1626,19 @@ class OrganizationRuntimeManager:
             team_id=team_id,
             unread_only=True,
         ):
-            if message["from_team_id"] == "__organization__":
-                # The deadline scanner replays these with phase-aware prompts.
-                continue
             metadata = message.get("metadata") or {}
             if metadata.get("kind") == "root_completed":
                 # All pending root notices, including those beyond this inbox page, are scheduled above.
                 continue
-            if metadata.get("kind") == "summary_completed":
-                self._schedule_summary_completion_delivery_turn(
-                    team_id=team_id,
-                    session_id=session_id,
-                    message_id=message["message_id"],
-                    organization_id=manager.organization_id,
-                    metadata=metadata,
-                )
-                continue
-            self._schedule_leader_message_turn(
+            self._schedule_persisted_inbox(manager.organization_id, session_id, team_id, message)
+        if not distributed:
+            await self._schedule_matching_open_claims(
+                manager=manager,
                 team_id=team_id,
                 session_id=session_id,
-                message_id=message["message_id"],
-                from_team_id=message["from_team_id"],
-                organization_id=manager.organization_id,
+                capabilities=capabilities,
+                completed_task_id=None,
             )
-        await self._schedule_matching_open_claims(
-            manager=manager,
-            team_id=team_id,
-            session_id=session_id,
-            capabilities=capabilities,
-            completed_task_id=None,
-        )
         await self._resume_parent_followups(
             manager=manager,
             team_id=team_id,
@@ -1698,6 +1833,16 @@ class OrganizationRuntimeManager:
             if is_root and is_summary_aggregation and aggregation.summary_task_id:
                 # A Summary Execution already owns final delivery for this root.
                 continue
+            # A distributed scan can run between root creation and delegation.
+            # A standalone root may complete, but has no child acceptance to announce.
+            if (
+                is_root
+                and (session_id, organization_id, team_id) in self._distributed_org_teams
+                and not await manager.task_pool.list_child_tasks(
+                    parent_task_id=parent_task_id, creator_team_id=team_id,
+                )
+            ):
+                continue
             if not await manager.task_pool.can_complete_parent_task(
                 parent_task_id=parent_task_id,
                 team_id=team_id,
@@ -1710,6 +1855,92 @@ class OrganizationRuntimeManager:
                 organization_id=organization_id,
             )
 
+    async def _reconcile_org_notifications(self, manager: Any, session_id: str) -> None:
+        """Recover committed task assignments and unread mail even if the broker missed their events."""
+        organization_id = manager.organization_id
+        for key, state in tuple(self._distributed_org_teams.items()):
+            bound_session, bound_org, team_id = key
+            if (bound_session, bound_org) != (session_id, organization_id):
+                continue
+            if self._team_organizations.get((session_id, team_id)) != organization_id:
+                continue
+            entry = await self._team_runtime_manager.pool.get(team_id)
+            if entry is None or entry.current_session_id != session_id:
+                continue
+            old_versions = dict(state.task_versions)
+            observed = set()
+            after_id = ""
+            while True:
+                tasks = await manager.task_pool.list_notification_tasks(team_id, after_id=after_id)
+                if not tasks:
+                    break
+                for task in tasks:
+                    observed.add(task.task_id)
+                    await self._schedule_distributed_task(manager, key, task)
+                after_id = tasks[-1].task_id
+            for task_id in old_versions.keys() - observed:
+                if state.task_versions.get(task_id) == old_versions[task_id]:
+                    del state.task_versions[task_id]
+
+            after_id = ""
+            while True:
+                messages = await manager.message_service.list_leader_messages(
+                    team_id=team_id, unread_only=True, after_id=after_id,
+                )
+                if not messages or self._distributed_org_teams.get(key) is not state:
+                    break
+                for message in messages:
+                    try:
+                        self._schedule_persisted_inbox(organization_id, session_id, team_id, message)
+                    except Exception:
+                        # Leave this receipt unread for retry without starving the rest of the scan.
+                        logger.exception(
+                            "Failed to schedule organization message {} for team {}", message["message_id"], team_id,
+                        )
+                after_id = messages[-1]["message_id"]
+            if self._distributed_org_teams.get(key) is state:
+                turn_key = (session_id, team_id)
+                if not self._leader_turn_queues.get(turn_key) and turn_key not in self._leader_turn_workers:
+                    await self._resume_parent_followups(manager=manager, team_id=team_id, session_id=session_id)
+                self._ensure_leader_turn_worker(team_id, session_id)
+
+    async def _schedule_distributed_task(self, manager: Any, key: tuple[str, str, str], task: OrgTask | None) -> None:
+        state = self._distributed_org_teams.get(key)
+        if state is None or task is None:
+            return
+        session_id, organization_id, team_id = key
+        version = (task.status, task.updated_at)
+        if state.task_versions.get(task.task_id) == version:
+            return
+        execution = None
+        if self._is_unassigned_open_task(task):
+            if task.created_by.team_id == team_id or task.task_type == "organization.summary":
+                return
+            required = set(task.required_capabilities)
+            if not required or not required.issubset(state.capabilities):
+                return
+            schedule = self._schedule_claim_turn
+        elif task.assignment.team_id == team_id and task.status is OrgTaskStatus.CLAIMED:
+            schedule = self._schedule_claimed_task_execution_turn
+        elif task.assignment.team_id == team_id and task.status is OrgTaskStatus.DELEGATED:
+            schedule = self._schedule_delegated_turn
+            if task.task_type == "organization.summary":
+                execution = await manager.task_pool.get_summary_execution(summary_task_id=task.task_id)
+                if execution is None or execution.status != OrgSummaryExecutionStatus.RUNNING.value:
+                    return
+        else:
+            return
+        if self._distributed_org_teams.get(key) is not state or state.task_versions.get(task.task_id) == version:
+            return
+        state.task_versions[task.task_id] = version
+        target = dict(team_id=team_id, session_id=session_id, task_id=task.task_id, organization_id=organization_id)
+        if execution is not None:
+            self.schedule_summary_execution(
+                **target, execution_id=execution.execution_id, root_task_id=execution.root_task_id,
+            )
+        else:
+            schedule(**target)
+
     async def _subscribe_team_events(
         self,
         backend: TeamBackend,
@@ -1718,7 +1949,8 @@ class OrganizationRuntimeManager:
         *,
         capabilities: set[str],
     ) -> None:
-        backend_messager = backend.messager
+        shared_messager = resolve_process_org_messager(session_id)
+        backend_messager = shared_messager if shared_messager is not None else backend.messager
         if backend_messager is None:
             return
         subscriber_key = (session_id, manager.organization_id, backend.team_name)
@@ -1743,6 +1975,13 @@ class OrganizationRuntimeManager:
 
         async def _on_task_event(message: Any) -> None:
             event = OrgEventMessage.model_validate(message.model_dump()).get_payload()
+            if shared_messager is not None and isinstance(
+                event, (OrgTaskCreatedEvent, OrgTaskDescriptionRevisedEvent, OrgTaskClaimedEvent),
+            ):
+                await self._schedule_distributed_task(
+                    manager, subscriber_key, await manager.task_pool.get_task(event.task_id),
+                )
+                return
             if isinstance(event, (OrgTaskCreatedEvent, OrgTaskDescriptionRevisedEvent)):
                 if event.team_id == backend.team_name:
                     return
@@ -1773,13 +2012,14 @@ class OrganizationRuntimeManager:
                 # Completion is a second durable opportunity to claim matching
                 # OPEN tasks and wake a parent review if its separate review
                 # event was not delivered.
-                await self._schedule_matching_open_claims(
-                    manager=manager,
-                    team_id=backend.team_name,
-                    session_id=session_id,
-                    capabilities=capabilities,
-                    completed_task_id=event.task_id,
-                )
+                if shared_messager is None:
+                    await self._schedule_matching_open_claims(
+                        manager=manager,
+                        team_id=backend.team_name,
+                        session_id=session_id,
+                        capabilities=capabilities,
+                        completed_task_id=event.task_id,
+                    )
                 task = await manager.task_pool.get_task(event.task_id)
                 if task is None:
                     return
@@ -1880,6 +2120,9 @@ class OrganizationRuntimeManager:
                 if not isinstance(event, OrgTaskDelegatedEvent):
                     return
                 task = await manager.task_pool.get_task(event.task_id)
+                if shared_messager is not None:
+                    await self._schedule_distributed_task(manager, subscriber_key, task)
+                    return
                 if task is not None and task.task_type == "organization.summary":
                     execution = await manager.task_pool.get_summary_execution(summary_task_id=event.task_id)
                     if execution is None:
@@ -1914,75 +2157,76 @@ class OrganizationRuntimeManager:
                 )
                 if persisted is None or persisted["handled_at"] is not None:
                     return
-                metadata = persisted.get("metadata") or {}
-                if metadata.get("kind") == "root_completed":
-                    self._schedule_root_completion_delivery_turn(
-                        team_id=backend.team_name, session_id=session_id,
-                        task_id=metadata["root_task_id"], organization_id=manager.organization_id,
-                        message_id=message_id,
-                    )
-                    return
-                if metadata.get("kind") == "summary_submission_blocked":
-                    message_key = (session_id, backend.team_name, message_id)
-                    self._scheduled_leader_messages.add(message_key)
-                    self._schedule_leader_turn(
-                        team_id=backend.team_name,
-                        session_id=session_id,
-                        prompt=(f"Summary submission blocker notice {message_id} arrived. "
-                                "Read it with org_get_leader_message, acknowledge it with org_ack_leader_message, "
-                                "and report the concrete blocker to the user now. Do not claim completion, "
-                                "poll, restart the Summary Team or launch new research."),
-                        message_key=message_key,
-                        relay_source="org_root_delivery",
-                    )
-                    return
-                if metadata.get("kind") == "summary_completed":
-                    self._schedule_summary_completion_delivery_turn(
-                        team_id=backend.team_name,
-                        session_id=session_id,
-                        message_id=message_id,
-                        organization_id=manager.organization_id,
-                        metadata=metadata,
-                    )
-                    return
-                self._schedule_leader_message_turn(
-                    team_id=backend.team_name,
-                    session_id=session_id,
-                    message_id=message_id,
-                    from_team_id=str(payload.get("from_team_id") or message.sender_id or ""),
-                    organization_id=manager.organization_id,
-                )
+                self._schedule_persisted_inbox(manager.organization_id, session_id, backend.team_name, persisted)
 
-        await self._subscribe_once(
-            messager=messager,
-            topic=OrgTopic.TASK,
-            session_id=session_id,
-            organization_id=manager.organization_id,
-            team_id=backend.team_name,
-            handler=_on_task_event,
-        )
-        await self._subscribe_once(
-            messager=messager,
-            topic=OrgTopic.TEAM_INBOX,
-            session_id=session_id,
-            organization_id=manager.organization_id,
-            team_id=backend.team_name,
-            handler=_on_inbox_event,
-        )
+        if shared_messager is not None:
+            state = self._distributed_org_teams.setdefault(subscriber_key, _TeamNotificationState(capabilities))
+            state.capabilities = capabilities
+        try:
+            for topic, handler in ((OrgTopic.TASK, _on_task_event), (OrgTopic.TEAM_INBOX, _on_inbox_event)):
+                await self._subscribe_once(
+                    messager=messager,
+                    topic=topic,
+                    session_id=session_id,
+                    organization_id=manager.organization_id,
+                    team_id=backend.team_name,
+                    handler=handler,
+                    shared=shared_messager is not None,
+                )
+        except BaseException:
+            await self._release_org_subscriber(manager.organization_id, session_id, backend.team_name)
+            raise
+
+    def _schedule_persisted_inbox(
+        self, organization_id: str, session_id: str, team_id: str, message: dict[str, Any],
+    ) -> None:
+        if OrgUnclaimedTaskService.handles(message):
+            return
+        metadata = message.get("metadata") or {}
+        message_id = message["message_id"]
+        message_key = (session_id, team_id, message_id)
+        if message_key in self._scheduled_leader_messages:
+            self._ensure_leader_turn_worker(team_id, session_id)
+            return
+        target = dict(team_id=team_id, session_id=session_id, organization_id=organization_id, message_id=message_id)
+        # Leader tools accept arbitrary metadata. An incomplete notice is still a readable message.
+        root_id = metadata.get("root_task_id")
+        if metadata.get("kind") == "root_completed" and isinstance(root_id, str) and root_id.strip():
+            self._schedule_root_completion_delivery_turn(**target, task_id=root_id)
+        elif metadata.get("kind") == "summary_submission_blocked":
+            self._scheduled_leader_messages.add(message_key)
+            self._schedule_leader_turn(
+                team_id=team_id,
+                session_id=session_id,
+                prompt=(f"Summary submission blocker notice {message_id} arrived. "
+                        "Read it with org_get_leader_message, acknowledge it with org_ack_leader_message, "
+                        "and report the concrete blocker to the user now. Do not claim completion, "
+                        "poll, restart the Summary Team or launch new research."),
+                message_key=message_key,
+                relay_source="org_root_delivery",
+            )
+        elif metadata.get("kind") == "summary_completed":
+            self._schedule_summary_completion_delivery_turn(**target, metadata=metadata)
+        else:
+            self._schedule_leader_message_turn(**target, from_team_id=message["from_team_id"])
 
     async def _release_org_subscriber(self, organization_id: str, session_id: str, team_id: str) -> None:
         """Unsubscribe one team's organization-only listener without touching its Team transport."""
-        messager = self._org_subscribers.pop((session_id, organization_id, team_id), None)
-        self._org_subscriber_sources.pop((session_id, organization_id, team_id), None)
+        subscriber_key = (session_id, organization_id, team_id)
+        messager = self._org_subscribers.pop(subscriber_key, None)
+        self._org_subscriber_sources.pop(subscriber_key, None)
+        shared = self._distributed_org_teams.pop(subscriber_key, None) is not None
         for subscribed in tuple(self._subscribed_topics):
             subscribed_org, subscribed_session, subscribed_team, topic, messager_id = subscribed
             if (subscribed_org, subscribed_session, subscribed_team) != (organization_id, session_id, team_id):
                 continue
             unsubscribe = getattr(messager, "unsubscribe", None)
             if callable(unsubscribe) and messager_id == id(messager):
-                await unsubscribe(
-                    topic.build(session_id, organization_id, team_id if topic is OrgTopic.TEAM_INBOX else None)
-                )
+                topic_id = topic.build(session_id, organization_id, team_id if topic is OrgTopic.TEAM_INBOX else None)
+                if shared:
+                    await self._shared_org_subscriptions.unsubscribe(messager, topic_id, team_id)
+                else:
+                    await unsubscribe(topic_id)
             self._subscribed_topics.discard(subscribed)
 
     @staticmethod
@@ -2005,12 +2249,14 @@ class OrganizationRuntimeManager:
         organization_id: str,
         team_id: str,
         handler: Any,
+        shared: bool = False,
     ) -> None:
         key = (organization_id, session_id, team_id, topic, id(messager))
-        if key in self._subscribed_topics:
-            return
         topic_id = topic.build(session_id, organization_id, team_id if topic is OrgTopic.TEAM_INBOX else None)
-        await messager.subscribe(topic_id, handler)
+        if shared:
+            await self._shared_org_subscriptions.subscribe(messager, topic_id, team_id, handler)
+        elif key not in self._subscribed_topics:
+            await messager.subscribe(topic_id, handler)
         self._subscribed_topics.add(key)
 
     async def _schedule_matching_open_claims(
@@ -2549,6 +2795,12 @@ class OrganizationRuntimeManager:
         """
 
         key = (session_id, team_id)
+        # Shared notifications and reconciliation can start this worker outside the
+        # team's session. The idle probe selects its local task table from context.
+        organization_id = self._team_organizations.get(key)
+        token = None
+        if organization_id is not None and (session_id, organization_id, team_id) in self._distributed_org_teams:
+            token = set_session_id(session_id)
         try:
             queue = self._leader_turn_queues.setdefault(key, deque())
             while queue:
@@ -2563,6 +2815,14 @@ class OrganizationRuntimeManager:
                 else:
                     await asyncio.sleep(_LEADER_TURN_PAUSE_POLL_INTERVAL_SECONDS)
                     continue
+                storage = resolve_process_org_db_context(session_id)
+                if storage is not None:
+                    organizations = await OrgTaskManager.find_organization_ids_for_team(
+                        None, team_id, db_context=storage, session_id=session_id, node_id=self._node_id,
+                    ) if self._node_id is not None else []
+                    if self._team_organizations.get(key) not in organizations:
+                        self._clear_leader_turn_queue(queue)
+                        return
                 inputs = queue.popleft()
                 original_inputs = dict(inputs) if isinstance(inputs, dict) else inputs
                 message_key = None
@@ -2732,6 +2992,8 @@ class OrganizationRuntimeManager:
                     if not turn_failed and not summary_requeued and summary_key is not None:
                         self._scheduled_summary_executions.discard(summary_key)
         finally:
+            if token is not None:
+                reset_session_id(token)
             self._leader_turn_workers.pop(key, None)
             if not self._leader_turn_queues.get(key):
                 self._leader_turn_queues.pop(key, None)

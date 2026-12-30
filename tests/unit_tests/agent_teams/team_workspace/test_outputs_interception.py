@@ -147,3 +147,28 @@ async def test_write_to_outputs_commits_when_tool_args_is_json_string(tmp_path):
     assert manager.committed, (
         "auto_commit must run when tool_args is a JSON string with a deliverable path"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_relative_lock_blocks_absolute_deliverable_write(tmp_path):
+    from openjiuwen.agent_teams.team_workspace.manager import TeamWorkspaceManager
+    from openjiuwen.agent_teams.team_workspace.models import TeamWorkspaceConfig
+
+    workspace_path = str(tmp_path / "team-workspace")
+    outputs = os.path.join(workspace_path, "artifacts", "2026-09-01", "chat-1", "outputs")
+    os.makedirs(outputs, exist_ok=True)
+    manager = TeamWorkspaceManager(
+        config=TeamWorkspaceConfig(),
+        workspace_path=workspace_path,
+        team_name="beta",
+    )
+    relative = "artifacts/2026-09-01/chat-1/outputs/report.md"
+    assert await manager.acquire_lock(relative, "alice", "Alice") is True
+
+    rail = TeamWorkspaceRail(manager, "bob", outputs_dir=outputs)
+    ctx = _ctx("write_file", os.path.join(outputs, "report.md"))
+
+    await rail.before_tool_call(ctx)
+
+    assert "workspace_lock_rejected" in ctx.extra

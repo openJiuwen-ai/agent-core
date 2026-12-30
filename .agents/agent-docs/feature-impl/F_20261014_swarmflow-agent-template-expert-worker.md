@@ -31,6 +31,8 @@ migration_sha256: a4108d49b1667f9d805ab63a28584d15121524247c50bd56f6afb80174ce12
 
 # Swarmflow 专家 worker：`agent_template` 复用专家团成员
 
+[SDD-0030](../designs/proposals/D_20261014_swarmflow-agent-group-expert-worker/design.md) 在实现记录中引用了本文，涉及专家 worker 路由与身份锁定。
+
 ## 元信息
 
 | 项 | 值 |

@@ -4,7 +4,6 @@
 """Invocation-local ownership and output for a runtime-managed shell command."""
 
 import asyncio
-import codecs
 import time
 from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import contextmanager
@@ -13,6 +12,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 import anyio
 
+from openjiuwen.core.sys_operation._output_decoder import create_output_decoder
 from openjiuwen.core.sys_operation._process_owner import ProcessOwner
 
 if TYPE_CHECKING:
@@ -60,6 +60,8 @@ class ManagedShellRun:
             {"stdout": [], "stderr": []} if keep_foreground_output else None
         )
         self.owner: ProcessOwner | None = None
+        # Encoding for output lines that are not valid UTF-8; set by the shell before collect().
+        self.fallback_encoding: str | None = None
         self.exit_code: int | None = None
         self.stdout = ""
         self.stderr = ""
@@ -69,7 +71,7 @@ class ManagedShellRun:
     async def _drain(self, stream: asyncio.StreamReader | None, channel: str, encoding: str) -> None:
         if stream is None:
             return
-        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        decoder = create_output_decoder(encoding, self.fallback_encoding)
         while True:
             chunk = await stream.read(65536)
             decoded = decoder.decode(chunk, final=not chunk)

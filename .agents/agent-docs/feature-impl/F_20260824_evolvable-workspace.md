@@ -31,6 +31,8 @@ migration_sha256: cac2f21c3b1710730c44efeed8e64d29ffedc45be1c5895b56db1de800405d
 
 # 可演进 workspace（A 提示词 / B DB 值 / C tool 描述 三类文本演进）
 
+工作区设计 [SDD-0011](../designs/archive/D_20260812_evolvable-team-workspace/design.md) 的参考资料列出了本记录。
+
 ## 元信息
 
 | 项 | 值 |

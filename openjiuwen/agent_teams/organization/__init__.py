@@ -7,11 +7,14 @@ from openjiuwen.agent_teams.organization.db import PostgresOrgDbContext
 from openjiuwen.agent_teams.organization.expert_adapters import (
     LaunchedExpertTeam,
 )
+from openjiuwen.agent_teams.organization.notifications import set_process_org_messager_resolver
 from openjiuwen.agent_teams.organization.manager import TeamOrganizationManager
 from openjiuwen.agent_teams.organization.message_service import (
     OrgMessageOpResult,
     OrgMessageService,
 )
+from openjiuwen.agent_teams.organization.placements import list_team_placements
+from openjiuwen.agent_teams.organization.turn_routes import OrgTurnRoutes
 from openjiuwen.agent_teams.organization.pool import set_process_org_db_context_resolver
 from openjiuwen.agent_teams.organization.runtime import OrganizationRuntimeManager
 from openjiuwen.agent_teams.organization.schema import (
@@ -28,6 +31,10 @@ from openjiuwen.agent_teams.organization.schema import (
     OrgTaskReviewStatus,
     OrgTaskSource,
     OrgTaskStatus,
+    OrgTeamPlacement,
+    OrgTeamPlacementSource,
+    OrgTeamPlacementState,
+    OrgTurnRoute,
     OrgUnclaimedPhase,
     OrgUnclaimedTaskPolicy,
     OrgUnclaimedTaskState,
@@ -51,6 +58,7 @@ __all__ = [
     "OrgUnclaimedPhase",
     "OrgUnclaimedTaskPolicy",
     "OrgUnclaimedTaskState",
+    "set_process_org_messager_resolver",
     "LaunchedExpertTeam",
     "LaunchedSummaryTeam",
     "NegotiationRequest",
@@ -77,9 +85,15 @@ __all__ = [
     "OrgTaskReviewStatus",
     "OrgTaskSource",
     "OrgTaskStatus",
+    "OrgTeamPlacement",
+    "OrgTeamPlacementSource",
+    "OrgTeamPlacementState",
+    "OrgTurnRoute",
+    "OrgTurnRoutes",
     "TeamOrganizationManager",
     "SummaryTeamLauncher",
     "TransportAPI",
     "TransportResult",
+    "list_team_placements",
     "set_process_org_db_context_resolver",
 ]

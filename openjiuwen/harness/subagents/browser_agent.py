@@ -297,6 +297,7 @@ def _resolve_runtime_settings(
             mcp_cfg=build_playwright_mcp_config(instance),
             guardrails=build_browser_guardrails(),
             instance=instance,
+            api_mode=cc.api_mode,
         )
     return build_runtime_settings(instance)
 
@@ -528,6 +529,7 @@ def create_browser_agent(
         "guardrails": resolved_settings.guardrails,
         "instance": resolved_settings.instance,
         "allowed_tool_names": resolved_capabilities.allowed_tool_names,
+        "api_mode": resolved_settings.api_mode,
     }
     browser_backend = BrowserAgentRuntime(**runtime_kwargs)
     browser_backend.llm_model = browser_model

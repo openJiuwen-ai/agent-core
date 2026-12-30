@@ -41,6 +41,7 @@ from openjiuwen.agent_teams.organization.events import (
     OrgTopic,
 )
 from openjiuwen.agent_teams.organization.message_service import OrgMessageService
+from openjiuwen.agent_teams.organization.placements import DISSOLVING, filter_ready_leaders, reserve_placement
 from openjiuwen.agent_teams.organization.schema import (
     ORG_TASK_LEGACY_STATUS_FAILURE_CODES,
     ORG_TASK_REPAIRS_TASK_ID_KEY,
@@ -50,6 +51,7 @@ from openjiuwen.agent_teams.organization.schema import (
     OrganizationSpec,
     OrgAssignment,
     OrgAssignmentType,
+    OrgCreatorType,
     OrgInfoRecord,
     OrgLeaderHandle,
     OrgLeaderMessageReceiptRecord,
@@ -74,6 +76,10 @@ from openjiuwen.agent_teams.organization.schema import (
     OrgTaskSource,
     OrgTaskSourceRecord,
     OrgTaskStatus,
+    OrgTeamPlacement,
+    OrgTeamPlacementRecord,
+    OrgTeamPlacementSource,
+    OrgTeamPlacementState,
     OrgUnclaimedPhase,
     OrgUnclaimedTaskPolicy,
     OrgUnclaimedTaskState,
@@ -221,6 +227,7 @@ class OrgTaskManager:
         description: str | None = None,
         metadata: dict[str, Any] | None = None,
         unclaimed_task_policy: OrgUnclaimedTaskPolicy | None = None,
+        owner_node_id: str | None = None,
     ) -> OrganizationSpec:
         await self.initialize()
         now = get_current_time()
@@ -238,11 +245,13 @@ class OrgTaskManager:
                 )
                 session.add(row)
             else:
-                if metadata is not None and isinstance(self.db_context, PostgresOrgDbContext):
-                    # A different node may have claimed the organization since the runtime's preflight read.
+                if isinstance(self.db_context, PostgresOrgDbContext):
                     existing = _json_loads(row.metadata_json, {})
+                    if existing.get(DISSOLVING):
+                        raise ValueError("organization membership is being detached")
+                    # A different node may have claimed the organization since the runtime's preflight read.
                     owner = existing.get("owner_team_id")
-                    if owner:
+                    if owner and metadata is not None:
                         if metadata.get("owner_team_id", owner) != owner:
                             raise ValueError(f"organization already belongs to team: {owner}")
                         identity = {k: existing[k] for k in ("owner_team_id", "owner_leader_id") if k in existing}
@@ -254,6 +263,18 @@ class OrgTaskManager:
                 row.updated_at = now
             if unclaimed_task_policy is not None:
                 row.unclaimed_task_policy_json = _json_dumps(unclaimed_task_policy.model_dump())
+            if owner_node_id is not None:
+                owner_id = (metadata or {}).get("owner_team_id")
+                if not isinstance(self.db_context, PostgresOrgDbContext) or not self.session_id:
+                    raise ValueError("owner placement requires a shared organization session")
+                if not owner_node_id.strip() or not isinstance(owner_id, str) or not owner_id.strip():
+                    raise ValueError("owner_team_id and owner_node_id are required")
+                # Flush the parent for the foreign key, but commit only after the reservation succeeds.
+                await session.flush()
+                await reserve_placement(session, OrgTeamPlacement(
+                    organization_id=self.organization_id, session_id=self.session_id,
+                    team_id=owner_id, node_id=owner_node_id, source=OrgTeamPlacementSource.OWNER,
+                ))
             await session.commit()
             return OrganizationSpec(
                 unclaimed_task_policy=OrgUnclaimedTaskPolicy.model_validate(
@@ -276,6 +297,7 @@ class OrgTaskManager:
             if row is None:
                 return None
             stmt = select(OrgLeaderRecord).where(col(OrgLeaderRecord.organization_id) == self.organization_id)
+            stmt = filter_ready_leaders(stmt, self.db_context, self.session_id)
             leaders = (await session.execute(stmt)).scalars().all()
             metadata = _json_loads(row.metadata_json, {})
             return OrganizationSpec(
@@ -308,6 +330,7 @@ class OrgTaskManager:
         *,
         db_context: OrgStorage | None = None,
         session_id: str | None = None,
+        node_id: str | None = None,
     ) -> list[str]:
         """Return persisted organizations that contain ``team_id``.
 
@@ -325,7 +348,8 @@ class OrgTaskManager:
                     raise ValueError("shared organization storage requires a session_id")
                 stmt = stmt.join(
                     OrgInfoRecord, col(OrgInfoRecord.organization_id) == col(OrgLeaderRecord.organization_id)
-                ).where(col(OrgInfoRecord.session_id) == session_id)
+                ).where(col(OrgInfoRecord.session_id) == session_id).distinct()
+                stmt = filter_ready_leaders(stmt, context, session_id, node_id=node_id)
             return list((await session.execute(stmt)).scalars().all())
 
     @staticmethod
@@ -348,6 +372,7 @@ class OrgTaskManager:
             counts = self.empty_deletion_counts()
             if session is None:
                 return counts
+            await self._ensure_members_detached(session)
             task_ids = list(
                 (
                     await session.execute(
@@ -408,6 +433,14 @@ class OrgTaskManager:
                 await session.commit()
             return counts
 
+    async def _ensure_members_detached(self, session: AsyncSession) -> None:
+        if isinstance(self.db_context, PostgresOrgDbContext):
+            team_id = await session.scalar(select(col(OrgTeamPlacementRecord.team_id)).where(
+                col(OrgTeamPlacementRecord.organization_id) == self.organization_id,
+            ).limit(1))
+            if team_id is not None:
+                raise ValueError("organization still has teams awaiting detachment")
+
     async def release_membership(self) -> None:
         """Drop leader registration and the owner identity.
 
@@ -420,6 +453,7 @@ class OrgTaskManager:
         async with organization_cleanup_session(self.db_context, self.organization_id, self.session_id) as session:
             if session is None:
                 return
+            await self._ensure_members_detached(session)
             await session.execute(
                 delete(OrgLeaderRecord).where(col(OrgLeaderRecord.organization_id) == self.organization_id)
             )
@@ -428,6 +462,7 @@ class OrgTaskManager:
                 metadata = _json_loads(row.metadata_json, {})
                 metadata.pop("owner_team_id", None)
                 metadata.pop("owner_leader_id", None)
+                metadata.pop(DISSOLVING, None)
                 row.metadata_json = _json_dumps(metadata)
                 row.updated_at = now
             await session.commit()
@@ -447,6 +482,10 @@ class OrgTaskManager:
         now = get_current_time()
         key = (self.organization_id, team_id, leader_id)
         async with self._write() as session:
+            if isinstance(self.db_context, PostgresOrgDbContext):
+                placement = await session.get(OrgTeamPlacementRecord, (self.organization_id, team_id))
+                if placement is None or placement.state == OrgTeamPlacementState.PENDING_DETACH:
+                    raise ValueError(f"team must have an active placement before registering its leader: {team_id}")
             row = await session.get(OrgLeaderRecord, key)
             if row is None:
                 row = OrgLeaderRecord(
@@ -547,6 +586,9 @@ class OrgTaskManager:
         assignment_type = OrgAssignmentType.DELEGATED if delegated_to_team_id else OrgAssignmentType.UNASSIGNED
         status = OrgTaskStatus.DELEGATED if delegated_to_team_id else OrgTaskStatus.OPEN
         async with self._write() as session:
+            team_is_required = created_by.team_id is not None or created_by.creator_type == OrgCreatorType.TEAM_LEADER
+            if team_is_required and not await self._can_accept_work(session, created_by.team_id or ""):
+                return OrgTaskOpResult(ok=False, reason="task creator is not a ready organization team")
             if delegated_to_team_id is not None and not await self._is_org_member_team(
                 delegated_to_team_id, session=session,
             ):
@@ -1128,17 +1170,9 @@ class OrgTaskManager:
             if result.rowcount != 1:
                 return OrgTaskOpResult(ok=False, reason="task changed while supplementing description")
             await session.refresh(row)
-            leaders = (
-                (
-                    await session.execute(
-                        select(OrgLeaderRecord).where(
-                            col(OrgLeaderRecord.organization_id) == self.organization_id,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
+            stmt = select(OrgLeaderRecord).where(col(OrgLeaderRecord.organization_id) == self.organization_id)
+            stmt = filter_ready_leaders(stmt, self.db_context, self.session_id)
+            leaders = (await session.scalars(stmt)).all()
             required = set(_json_loads(row.required_capabilities_json, []))
             notified = set()
             for leader in leaders:
@@ -1205,6 +1239,28 @@ class OrgTaskManager:
     async def list_open_tasks(self, *, limit: int = 50) -> list[OrgTask]:
         return await self.list_tasks(status=OrgTaskStatus.OPEN, limit=limit)
 
+    async def list_notification_tasks(self, team_id: str, *, after_id: str = "", limit: int = 100) -> list[OrgTask]:
+        """Read eligible tasks for a notification scan without skipping older rows."""
+        await self.initialize()
+        stmt = (
+            select(OrgTaskRecord)
+            .where(
+                col(OrgTaskRecord.organization_id) == self.organization_id,
+                col(OrgTaskRecord.task_id) > after_id,
+                or_(
+                    (col(OrgTaskRecord.status) == OrgTaskStatus.OPEN.value)
+                    & (col(OrgTaskRecord.assignment_type) == OrgAssignmentType.UNASSIGNED.value)
+                    & self._unclaimed_assignment_allowed(get_current_time()),
+                    (col(OrgTaskRecord.assigned_team_id) == team_id)
+                    & col(OrgTaskRecord.status).in_((OrgTaskStatus.DELEGATED.value, OrgTaskStatus.CLAIMED.value)),
+                ),
+            )
+            .order_by(col(OrgTaskRecord.task_id))
+            .limit(limit)
+        )
+        async with self._read() as session:
+            return [self._to_task(row) for row in (await session.execute(stmt)).scalars().all()]
+
     async def list_tasks_for_team(self, team_id: str, *, include_open: bool = True, limit: int = 50) -> list[OrgTask]:
         await self.initialize()
         stmt = select(OrgTaskRecord).where(col(OrgTaskRecord.organization_id) == self.organization_id)
@@ -1263,6 +1319,8 @@ class OrgTaskManager:
         """Claim an open task while preserving each summary mode's ownership boundary."""
         await self.initialize()
         async with self._write() as session:
+            if not await self._can_accept_work(session, team_id):
+                return OrgTaskOpResult(ok=False, reason="claiming team is not a ready organization team")
             row = await session.get(OrgTaskRecord, task_id)
             if row is None or row.organization_id != self.organization_id:
                 return OrgTaskOpResult(ok=False, reason=f"org task not found: {task_id}")
@@ -1340,11 +1398,17 @@ class OrgTaskManager:
             )
             .limit(1)
         )
+        stmt = filter_ready_leaders(stmt, self.db_context, self.session_id)
         if session is not None:
             return (await session.execute(stmt)).scalar_one_or_none() is not None
         await self.initialize()
         async with self._read() as read_session:
             return (await read_session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def _can_accept_work(self, session: AsyncSession, team_id: str) -> bool:
+        if isinstance(self.db_context, PostgresOrgDbContext):
+            return await self._is_org_member_team(team_id, session=session)
+        return True
 
     @staticmethod
     def _non_member_team_reason(team_id: str, *, action: str) -> str:
@@ -1367,6 +1431,8 @@ class OrgTaskManager:
         if not to_team_id:
             return OrgTaskOpResult(ok=False, reason="to_team_id is required")
         async with self._write() as session:
+            if not await self._can_accept_work(session, from_team_id):
+                return OrgTaskOpResult(ok=False, reason="delegating team is not a ready organization team")
             row = await session.get(OrgTaskRecord, task_id)
             if row is None or row.organization_id != self.organization_id:
                 return OrgTaskOpResult(ok=False, reason=f"org task not found: {task_id}")
@@ -1452,6 +1518,8 @@ class OrgTaskManager:
         await self.initialize()
         now = get_current_time()
         async with self._write() as session:
+            if not await self._can_accept_work(session, team_id):
+                return OrgTaskOpResult(ok=False, reason="assigned team is not a ready organization team")
             row = await session.get(OrgTaskRecord, task_id)
             if row is None or row.organization_id != self.organization_id:
                 return OrgTaskOpResult(ok=False, reason=f"org task not found: {task_id}")
@@ -1479,6 +1547,8 @@ class OrgTaskManager:
             return None
         aggregation = OrgTaskAggregationConfig.model_validate(_json_loads(row.aggregation_json, {}))
         if aggregation.mode is not OrgTaskAggregationMode.HIERARCHICAL:
+            return None
+        if not await self._can_accept_work(session, row.creator_team_id):
             return None
         recipient = await session.get(
             OrgLeaderRecord, (self.organization_id, row.creator_team_id, row.creator_id),
@@ -2507,6 +2577,8 @@ class OrgTaskManager:
         """Persist the launched singleton team identity after it has joined the organization."""
         await self.initialize()
         async with self._write() as session:
+            if not await self._can_accept_work(session, team_id):
+                raise ValueError("summary team placement is not ready")
             row = await session.get(OrgSummaryTeamRecord, self.organization_id)
             if row is None:
                 raise ValueError("summary team was not reserved")
@@ -2559,6 +2631,8 @@ class OrgTaskManager:
                 .all()
             )
             for execution in executions:
+                if not await self._can_accept_work(session, execution.summary_team_id or ""):
+                    continue
                 sources = (
                     (
                         await session.execute(
@@ -2643,6 +2717,8 @@ class OrgTaskManager:
         """Return bound source outputs only to the Summary Team assigned to this execution."""
         await self.initialize()
         async with self._read() as session:
+            if not await self._can_accept_work(session, requester_team_id):
+                return None
             summary = await session.get(OrgTaskRecord, summary_task_id)
             if (
                 summary is None

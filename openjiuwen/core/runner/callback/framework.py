@@ -348,14 +348,14 @@ class AsyncCallbackFramework:
         return self._callback_filters
 
     def has_subscribers(self, event: str) -> bool:
-        """Return True if anything would observe *event* when triggered."""
+        """Return True if anything would observe *event* when triggered.
+
+        Filters are not observers: they only run inside the per-callback loop,
+        so an event without callbacks never reaches a filter.
+        """
         if self._enable_history:
             return True
-        if self._global_filters:
-            return True
         if event in self._callbacks and self._callbacks[event]:
-            return True
-        if event in self._filters and self._filters[event]:
             return True
         if event in self._hooks and self._hooks[event]:
             return True
@@ -1182,6 +1182,10 @@ class AsyncCallbackFramework:
 
             callback = callback_info.callback
 
+            # Start the clock before the filters: every path below subtracts
+            # start_time, and a filter can raise before the callback runs.
+            start_time = time.time()
+
             try:
                 # Apply filters
                 filter_result = await self._apply_filters(
@@ -1204,9 +1208,6 @@ class AsyncCallbackFramework:
                     filter_result.modified_args, args,
                     filter_result.modified_kwargs, kwargs,
                 )
-
-                # Execute callback with metrics
-                start_time = time.time()
 
                 # Call callback (might return coroutine or async generator)
                 narrowed_args, narrowed_kwargs = _narrow_call(callback, final_args, final_kwargs)
@@ -1693,6 +1694,10 @@ class AsyncCallbackFramework:
 
                 callback = callback_info.callback
 
+                # Same as trigger(): the error path below subtracts start_time,
+                # and a filter can raise before the callback runs.
+                start_time = time.time()
+
                 try:
                     # Apply filters
                     filter_result = await self._apply_filters(
@@ -1717,7 +1722,6 @@ class AsyncCallbackFramework:
                     )
 
                     # Execute callback
-                    start_time = time.time()
                     narrowed_args, narrowed_kwargs = _narrow_call(callback, final_args, final_kwargs)
                     _inject_session_if_needed(callback, narrowed_args, narrowed_kwargs)
                     result = callback(*narrowed_args, **narrowed_kwargs)

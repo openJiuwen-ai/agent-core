@@ -154,3 +154,23 @@ def test_format_base_permissions_handles_null_tools_and_defaults():
 
     assert format_base_permissions_for_desc({"tools": None, "defaults": None}, lang="en") == ""
     assert format_base_permissions_for_desc({"tools": None, "defaults": None}, lang="cn") == ""
+
+
+def test_format_base_permissions_lists_per_tool_defaults_before_wildcard():
+    config = {"tools": {"read_file": "allow"}, "defaults": {"*": "ask", "grep": "deny"}}
+    desc = format_base_permissions_for_desc(config, lang="en")
+
+    assert "- grep: deny (defaults fallback)" in desc
+    assert "- Other tools not listed above: ask (defaults fallback)" in desc
+    assert desc.index("- grep: deny") < desc.index("- Other tools not listed above")
+    assert narrow_permissions(config, {"grep": "allow"})["tools"]["grep"] == "deny"
+
+
+def test_format_base_permissions_shows_defaults_only_tool_in_cn():
+    desc = format_base_permissions_for_desc(
+        {"tools": {"read_file": "allow"}, "defaults": {"grep": "deny"}},
+        lang="cn",
+    )
+
+    assert "- grep: deny (defaults 兜底)" in desc
+    assert "其他未列出的工具" not in desc

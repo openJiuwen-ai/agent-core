@@ -74,8 +74,6 @@ class _P2PLayer:
         self._running = True
 
     async def stop(self) -> None:
-        if not self._running:
-            return
         self._running = False
         if self._router_task is not None:
             self._router_task.cancel()
@@ -218,8 +216,8 @@ class _PubSubLayer:
         if self._config.metadata.get("pubsub_bind", False):
             self._xpub = ctx.socket(zmq.XPUB)
             self._xsub = ctx.socket(zmq.XSUB)
-            self._xpub.bind(sub_addr)
-            self._xsub.bind(pub_addr)
+            self._xpub.bind(self._config.metadata.get("pubsub_subscribe_bind_addr") or sub_addr)
+            self._xsub.bind(self._config.metadata.get("pubsub_publish_bind_addr") or pub_addr)
             self._proxy_task = asyncio.create_task(
                 self._run_proxy(),
             )
@@ -234,8 +232,6 @@ class _PubSubLayer:
         self._running = True
 
     async def stop(self) -> None:
-        if not self._running:
-            return
         self._running = False
         for task in (self._sub_task, self._proxy_task):
             if task is not None:
@@ -404,12 +400,16 @@ class PyZmqMessager(Messager):
             return
         _ensure_zmq()
         self._context = zmq.asyncio.Context()
-        await self._p2p.start(self._context)
-        await self._pubsub.start(self._context)
+        try:
+            await self._p2p.start(self._context)
+            await self._pubsub.start(self._context)
+        except BaseException:
+            await self.stop()
+            raise
         self._running = True
 
     async def stop(self) -> None:
-        if not self._running:
+        if self._context is None:
             return
         self._running = False
         await self._p2p.stop()

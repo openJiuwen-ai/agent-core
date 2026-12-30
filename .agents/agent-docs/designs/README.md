@@ -45,5 +45,4 @@ export PYTHONPATH=.:$PYTHONPATH
 python .agents/skills/jw-design/scripts/generate_index.py --root .agents/agent-docs/designs
 ```
 
-specs 是当前契约，features 是特性落地记忆，bugfix 是故障档案，分别位于 `../specs/`、
-`../features/`、`../bugfix/`。设计状态不替代代码事实与验证结果。
+当前契约维护在 `../specs/`，实施与决策归档在 [feature-impl](../feature-impl/INDEX.md)，故障记录维护在 `../bugfix/`。设计状态不替代代码事实与验证结果。

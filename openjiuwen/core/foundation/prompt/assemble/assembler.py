@@ -3,6 +3,7 @@
 
 from typing import Union, List, Optional
 
+from openjiuwen.core.common.logging import prompt_logger
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.foundation.llm import BaseMessage
@@ -107,6 +108,11 @@ class PromptAssembler:
     def prompt_assemble(self, **kwargs) -> Union[str, List[dict]]:
         """Update the variables and format the prompt template into a string-type or message-type prompt"""
         kwargs = {k: v for k, v in kwargs.items() if v is not None and k in self.input_keys}
+        missing_keys = [k for k in self.input_keys if k not in kwargs]
+        if missing_keys:
+            prompt_logger.warning(
+                "prompt placeholders not provided, left unreplaced: %s", missing_keys
+            )
         all_kwargs = {}
         for k in self.input_keys:
             if k not in kwargs:

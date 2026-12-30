@@ -31,6 +31,8 @@ migration_sha256: bf1eee6389e1b2498740211d5c89ea3d9e8859a75e78fb1af63659fb10ebef
 
 # NativeHarness 异步工具框架（起步版）+ swarmflow 接入
 
+本文对 F_47 并发控制的补充见 [SDD-0008](../designs/archive/D_20260622_swarmflow-concurrency-governor/design.md)。该设计的交付提交 `d41b38c32` 同步修订了本文。
+
 ## 元信息
 
 | 项 | 值 |

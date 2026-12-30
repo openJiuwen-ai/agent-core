@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 
 from openjiuwen.core.foundation.llm import AssistantMessage
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.tool import (
     ClientTool,
@@ -681,6 +682,28 @@ async def test_a_server_image_waits_for_a_permission_ask_in_the_same_batch(tmp_p
     roles = _roles(messages_seen(llm))
     assert roles[roles.index("assistant"):] == ["assistant", "tool:call_a", "tool:call_b", "user"]
     assert _image_urls(llm) == [PNG_DATA_URL]
+
+
+@pytest.mark.asyncio
+async def test_deferred_tool_images_keep_their_call(tmp_path, runner):
+    """An image held back while another call of the batch waits for approval still names its call."""
+    tools = [ShotTool(), CountingTool("doc_tool")]
+    agent = make_deep_agent(tmp_path, tools=tools, permissions=ask_permissions("doc_tool"))
+    llm = _script(AssistantMessage(content="", tool_calls=[
+        ToolCall(id="call_a", type="function", name="shot", arguments="{}"),
+        ToolCall(id="call_b", type="function", name="doc_tool", arguments="{}"),
+    ]))
+    with scripted(llm):
+        [(_, request)] = pending(await run(agent, "shoot", "img-call"))
+        await run(agent, by_interrupt_id(request, APPROVE), "img-call")
+
+    [pictures] = [
+        message for message in messages_seen(llm)
+        if OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA in (getattr(message, "metadata", None) or {})
+    ]
+    [(index, call_id)] = pictures.metadata[OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA].items()
+    assert pictures.content[int(index)]["image_url"]["url"] == PNG_DATA_URL
+    assert call_id == "call_a"
 
 
 class CompleteRecordingTool(SectionTool):

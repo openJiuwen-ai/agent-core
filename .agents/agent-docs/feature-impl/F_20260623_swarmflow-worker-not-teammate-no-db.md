@@ -31,6 +31,8 @@ migration_sha256: 401c1d0c0060c6e28c5511ca09b5689de7cf8a8e03e160e9b0ac13f8fc629e
 
 # Swarmflow Worker 不是 Teammate：移除 DB roster 写入与 team_backend 注入
 
+后续归档的 [SDD-0007](../designs/archive/D_20260623_swarmflow-worker-decouple-from-team-db/design.md) 将本文列为原始特性记录。
+
 ## 元信息
 | 项 | 值 |
 |---|---|

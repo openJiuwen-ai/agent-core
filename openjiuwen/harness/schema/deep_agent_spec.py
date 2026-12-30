@@ -715,6 +715,7 @@ class DeepAgentSpec(BaseModel):
                 language=language,
                 context=build_ctx,
             )
+            build_ctx.finalize_subagent_configs(resolved_subagents)
             if subagent_registration_mode == "event":
                 selected_event_types = set(self.event_subagent_types or ())
                 event_subagent_configs = []

@@ -32,8 +32,11 @@ generated: true
 | [harness](#module-harness) |
 | [harness_protocol](#module-harness_protocol) |
 | [harness_providers](#module-harness_providers) |
+| [jiuwenswarm/agent-harness](#module-jiuwenswarm-agent-harness) |
 | [jiuwenswarm/agents/swarm](#module-jiuwenswarm-agents-swarm) |
+| [jiuwenswarm/code-agent](#module-jiuwenswarm-code-agent) |
 | [jiuwenswarm/server/runtime](#module-jiuwenswarm-server-runtime) |
+| [jiuwenswarm/symphony-integration](#module-jiuwenswarm-symphony-integration) |
 | [llm](#module-llm) |
 | [observability](#module-observability) |
 | [persistent-agent](#module-persistent-agent) |
@@ -319,6 +322,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261129-1937-tool-undo](active/D-20261129-1937-tool-undo/design.md) | 工具操作撤销清单设计方案 | in-development | Song Haoran | harness | 2026-12-09 |
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
+| [D-20261229-1608-subagent-execution-environment](active/D-20261229-1608-subagent-execution-environment/design.md) | Swarm 子 Agent 的工具执行环境继承 | in-development | 聪 | harness | 2026-12-29 |
 | [D-20261110-1903-team-goal-mode](active/D_20261110_1903_team-goal-mode/design.md) | Team Leader 与成员 Goal 模式设计方案 | in-development | alan_cheng | harness | 2026-11-10 |
 | [D-20261112-1120-goal-assessment-isolation](active/D_20261112_1120_goal-assessment-isolation/design.md) | Goal 独立评估的轨迹与执行上下文隔离 | in-development | alan_cheng | observability | 2026-11-12 |
 | [D-20261125-1725-team-prompt-event-identity](active/D_20261125_1725_team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
@@ -360,6 +364,16 @@ generated: true
 | [D-20261110-1839-leader-external-harness](active/D_20261110_1839_leader-external-harness/design.md) | Leader 三方 Harness 插拔设计方案 | in-development | alan_cheng | harness | 2026-11-10 |
 | [D-20261127-1102-responses-native-support](active/D_20261127_1102_responses-native-support/design.md) | Native Responses API support in agent-core (issue 2898) | in-development | AlbertYulius | core | 2026-12-09 |
 
+<a id="module-jiuwenswarm-agent-harness"></a>
+
+## jiuwenswarm/agent-harness
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261229-1608-subagent-execution-environment](active/D-20261229-1608-subagent-execution-environment/design.md) | Swarm 子 Agent 的工具执行环境继承 | in-development | 聪 | harness | 2026-12-29 |
+
 <a id="module-jiuwenswarm-agents-swarm"></a>
 
 ## jiuwenswarm/agents/swarm
@@ -370,6 +384,16 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
 
+<a id="module-jiuwenswarm-code-agent"></a>
+
+## jiuwenswarm/code-agent
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261229-1608-subagent-execution-environment](active/D-20261229-1608-subagent-execution-environment/design.md) | Swarm 子 Agent 的工具执行环境继承 | in-development | 聪 | harness | 2026-12-29 |
+
 <a id="module-jiuwenswarm-server-runtime"></a>
 
 ## jiuwenswarm/server/runtime
@@ -379,6 +403,16 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
+
+<a id="module-jiuwenswarm-symphony-integration"></a>
+
+## jiuwenswarm/symphony-integration
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261229-1608-subagent-execution-environment](active/D-20261229-1608-subagent-execution-environment/design.md) | Swarm 子 Agent 的工具执行环境继承 | in-development | 聪 | harness | 2026-12-29 |
 
 <a id="module-llm"></a>
 
@@ -420,6 +454,12 @@ generated: true
 <a id="module-subagents"></a>
 
 ## subagents
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261229-1608-subagent-execution-environment](active/D-20261229-1608-subagent-execution-environment/design.md) | Swarm 子 Agent 的工具执行环境继承 | in-development | 聪 | harness | 2026-12-29 |
 
 ### 开发后 (archive)
 

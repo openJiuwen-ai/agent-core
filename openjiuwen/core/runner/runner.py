@@ -442,6 +442,7 @@ class _RunnerImpl(_TeamRunnerMixin):
                 # ControllerAgent handles its own session lifecycle
                 res = await agent_instance.invoke(inputs, session=None)
             else:
+                await agent_session.pre_run(inputs=inputs)
                 res = await agent_instance.invoke(inputs, agent_session)
                 await agent_session.post_run()
             return res
@@ -482,6 +483,7 @@ class _RunnerImpl(_TeamRunnerMixin):
                     with suppress(TypeError, ValueError):
                         inspect.signature(agent_instance.stream).bind_partial(stream_modes=stream_modes)
                         stream_options["stream_modes"] = stream_modes
+                await agent_session.pre_run(inputs=inputs)
                 async for chunk in agent_instance.stream(inputs, session=agent_session, **stream_options):
                     yield chunk
                 await agent_session.post_run()
@@ -532,9 +534,7 @@ class _RunnerImpl(_TeamRunnerMixin):
                 agent_instance = await self._resource_manager.get_agent(agent_id=agent)
                 if agent_instance is None:
                     raise build_error(StatusCode.RUNNER_RUN_AGENT_ERROR, agent=agent, reason="agent not exist")
-                await session.pre_run(inputs=inputs)
                 return agent_instance, session
-            await session.pre_run(inputs=inputs)
             return agent, session
         session_id = inputs.get(self._AGENT_CONVERSATION_ID,
                                 session if isinstance(session, str) else self._DEFAULT_AGENT_SESSION_ID)
@@ -547,13 +547,9 @@ class _RunnerImpl(_TeamRunnerMixin):
                     inputs[self._AGENT_CONVERSATION_ID] = session_id
                 return agent_instance, None
 
-            agent_session = self._create_agent_session(agent_instance, session_id)
-            await agent_session.pre_run(inputs=inputs)
-            return agent_instance, agent_session
+            return agent_instance, self._create_agent_session(agent_instance, session_id)
 
-        agent_session = self._create_agent_session(agent, session_id)
-        await agent_session.pre_run(inputs=inputs)
-        return agent, agent_session
+        return agent, self._create_agent_session(agent, session_id)
 
     async def spawn_agent(
         self,

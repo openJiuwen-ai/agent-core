@@ -71,6 +71,7 @@ def _build_runtime() -> "BrowserAgentRuntime":
         model_name=settings.model_name,
         mcp_cfg=settings.mcp_cfg,
         guardrails=settings.guardrails,
+        api_mode=settings.api_mode,
     )
 
 

@@ -11,6 +11,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.logging import llm_logger
 from openjiuwen.core.foundation.llm.schema.config import (
     IntelliRouterConfig,
     IntelliRouterDeploymentConfig,
@@ -188,6 +189,7 @@ def _compile_model_group(
     if no_routing:
         return _compile_route_as_model(enabled_routes[0], model_group.request_config)
 
+    _warn_responses_routes(model_group.model_group_id, enabled_routes)
     deployments = [_deployment_data(route, model_group.request_config) for route in enabled_routes]
     if num_retries is None:
         num_retries = max(len(deployments) - 1, 0)
@@ -218,6 +220,21 @@ def _compile_model_group(
             StatusCode.MODEL_GROUP_INVALID,
             error_msg=str(exc),
         ) from exc
+
+
+def _warn_responses_routes(model_group_id: str, routes: list[ResolvedRoute]) -> None:
+    """Warn for each route that asks for Responses mode: a routed model group stays on Chat Completions."""
+    for route in routes:
+        api_mode = (route.model.client_options or {}).get("api_mode")
+        # str() of an LLMApiMode is "LLMApiMode.Responses", so read the enum's value first.
+        api_mode = _normalize_provider(getattr(api_mode, "value", api_mode))
+        if api_mode == LLMApiMode.Responses.value:
+            llm_logger.warning(
+                "model_group_id=%s route_id=%s sets api_mode='responses', but a model group with a routing "
+                "strategy calls every route through Chat Completions.",
+                model_group_id,
+                route.route_id,
+            )
 
 
 def _enabled_routes(model_group: ResolvedModelGroup) -> list[ResolvedRoute]:

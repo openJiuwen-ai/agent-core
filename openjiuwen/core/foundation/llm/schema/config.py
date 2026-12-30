@@ -66,11 +66,15 @@ class ResponsesExtensionConfig(BaseModel):
             sealed copy (one the caller put in the history, say) is sent once more as readable
             text, and token counters still count saved reasoning. YAML's bare ``on`` and ``off``
             (read as true and false) mean ``"auto"`` and ``"off"``.
+        tool_image_placement: Where the images of a tool result go: ``"inside"`` that call's
+            ``function_call_output``, in a ``"separate"`` user message after the tool results, or
+            ``"auto"`` (the default): as the endpoint's rules row says.
     """
 
     model_config = {"extra": "forbid"}
 
     reasoning_replay: Literal["auto", "off"] = "auto"
+    tool_image_placement: Literal["auto", "inside", "separate"] = "auto"
 
     @field_validator("reasoning_replay", mode="before")
     @classmethod

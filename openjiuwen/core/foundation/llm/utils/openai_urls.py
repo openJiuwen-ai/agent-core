@@ -24,6 +24,27 @@ def normalize_openai_base_url(api_base: Optional[str]) -> str:
     return base
 
 
+# GLM's Responses API has a base of its own, not under the Chat Completions base ``/api/paas/v4``.
+_GLM_RESPONSES_BASE_BY_HOST = {
+    "open.bigmodel.cn": "https://open.bigmodel.cn/api/v1",
+    "api.z.ai": "https://api.z.ai/api/v1",
+}
+
+
+def glm_responses_base_for(api_base: Optional[str]) -> Optional[str]:
+    """GLM's Responses base, when ``api_base`` is one of GLM's Chat Completions bases; otherwise None.
+
+    Zhipu's and Z.ai's Chat bases (``https://open.bigmodel.cn/api/paas/v4``,
+    ``https://api.z.ai/api/paas/v4`` and the coding plan's ``/api/coding/paas/v4``) don't
+    serve the Responses API, which lives at ``/api/v1`` on the same host.
+    """
+    parsed = urlparse(normalize_openai_base_url(api_base))
+    responses_base = _GLM_RESPONSES_BASE_BY_HOST.get(parsed.hostname or "")
+    if responses_base and "/paas/" in f"{parsed.path}/":
+        return responses_base
+    return None
+
+
 def is_openai_api_host(api_base: Optional[str]) -> bool:
     """Whether ``api_base`` points at OpenAI's own API.
 

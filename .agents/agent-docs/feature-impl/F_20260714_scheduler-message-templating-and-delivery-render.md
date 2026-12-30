@@ -31,6 +31,8 @@ migration_sha256: 4d9811efb14ccc62089b3578fb5f4a256691129beaab2e9c6a921c44116a03
 
 # 调度器消息模板 + 投递时渲染
 
+[SDD-0015](../designs/proposals/D_20260820_agent-team-scheduled-dispatch/design.md) 在调度模式演进表中追溯了本次变更（提交 `6262ffc4b`）。
+
 ## 元信息
 
 | 项 | 值 |

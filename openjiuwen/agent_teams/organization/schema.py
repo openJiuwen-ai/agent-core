@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import BigInteger, Index, Table
+from sqlalchemy import BigInteger, Index, String, Table
 from sqlmodel import Field as SQLField
 from sqlmodel import SQLModel
 
@@ -300,6 +300,67 @@ class OrgLeaderRecord(SQLModel, table=True):
     updated_at: int = SQLField(sa_type=BigInteger)
 
 
+class OrgTeamPlacementState(StrEnum):
+    PENDING = "pending"
+    READY = "ready"
+    PENDING_DETACH = "pending_detach"
+
+
+class OrgTeamPlacementSource(StrEnum):
+    OWNER = "owner"
+    EXISTING = "existing"
+    PROFILE = "profile"
+    PACKAGE = "package"
+
+
+class OrgTeamPlacement(SQLModel):
+    """Durable assignment of a team instance to a node."""
+
+    organization_id: str
+    team_id: str
+    session_id: str
+    node_id: str
+    source: OrgTeamPlacementSource = SQLField(sa_type=String)
+    state: OrgTeamPlacementState = SQLField(sa_type=String, default=OrgTeamPlacementState.PENDING)
+    agent_group_name: str | None = None
+    agent_group_version: str | None = None
+    profile_id: str | None = None
+
+
+class OrgTeamPlacementRecord(OrgTeamPlacement, table=True):
+    __tablename__ = "org_team_placement"
+    __table_args__ = (
+        Index("ux_org_team_placement_session_team", "session_id", "team_id", unique=True),
+        Index("ux_org_team_placement_package", "organization_id", "agent_group_name", unique=True),
+        Index("ix_org_team_placement_node_session", "node_id", "session_id"),
+    )
+
+    organization_id: str = SQLField(primary_key=True, foreign_key="org_info.organization_id")
+    team_id: str = SQLField(primary_key=True)
+
+
+class OrgTurnRoute(SQLModel, table=True):
+    """Routing metadata only. The running coroutine belongs to the assigned node."""
+
+    __tablename__ = "org_turn_route"
+    __table_args__ = (
+        Index("ix_org_turn_interaction", "session_id", "interaction_id"),
+        Index("ix_org_turn_active", "session_id", "team_id", "status"),
+    )
+
+    session_id: str = SQLField(primary_key=True)
+    organization_id: str = SQLField(primary_key=True, foreign_key="org_info.organization_id", ondelete="CASCADE")
+    team_id: str = SQLField(primary_key=True)
+    turn_request_id: str = SQLField(primary_key=True)
+    node_id: str
+    source: str
+    status: str = "running"
+    interaction_id: str = ""
+    interrupt_id: str = ""
+    sequence: int = 0
+    history_sequence: int = -1
+
+
 class OrgTaskRecord(SQLModel, table=True):
     __tablename__ = "org_task"
     __table_args__ = (
@@ -437,9 +498,10 @@ def default_root_aggregation(task_id: str) -> OrgTaskAggregationConfig:
     )
 
 
-def org_static_tables() -> list[Table]:
+def org_static_tables(*, shared: bool = False) -> list[Table]:
     """Return organization static tables from the global SQLModel registry."""
-    return [table for name, table in SQLModel.metadata.tables.items() if name in ORG_STATIC_TABLE_NAMES]
+    names = (*ORG_STATIC_TABLE_NAMES, "org_team_placement", "org_turn_route") if shared else ORG_STATIC_TABLE_NAMES
+    return [table for name, table in SQLModel.metadata.tables.items() if name in names]
 
 
 __all__ = [
@@ -479,6 +541,11 @@ __all__ = [
     "OrgTaskSource",
     "OrgTaskSourceRecord",
     "OrgTaskStatus",
+    "OrgTeamPlacement",
+    "OrgTeamPlacementRecord",
+    "OrgTeamPlacementSource",
+    "OrgTeamPlacementState",
+    "OrgTurnRoute",
     "default_root_aggregation",
     "org_static_tables",
 ]

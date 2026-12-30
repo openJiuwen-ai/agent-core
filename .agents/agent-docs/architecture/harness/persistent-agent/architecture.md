@@ -489,10 +489,10 @@ WindowStore 负责会话状态格式、读写、归档、按 Execution 查询归
 
 确认能力**完全复用** harness 现有实现，Persistent Agent 不写确认相关的 rail 代码：
 
-- [`PermissionInterruptRail`](../../../../../openjiuwen/harness/rails/security/tool_security_rail.py) 是 [`ConfirmInterruptRail`](../../../../../openjiuwen/harness/rails/interrupt/confirm_rail.py) 的子类，由权限引擎按工具、路径、shell 命令和风险等级判定 `allow / ask / deny`（[permission_engine](../../../../../openjiuwen/harness/security/permission_engine/core.py)）；
-- DeepAgent 在配置中 `permissions.enabled` 为真时**自动创建并挂载**这个 rail（[deep_agent.py:774](../../../../../openjiuwen/harness/deep_agent.py#L774)）；
+- [`PermissionInterruptRail`](../../../../../openjiuwen/harness/rails/security/tool_security_rail.py#L180) 继承自 [`ConfirmInterruptRail`](../../../../../openjiuwen/harness/rails/interrupt/confirm_rail.py)。它通过 [`check_tool_permission`](../../../../../openjiuwen/harness/security/permission_checks.py#L44) 将工具名、参数和权限键交给 `agent_shield` 的权限管理器，取得 `allow / ask / deny` 判定。
+- 当 `permissions.enabled` 为真时，[DeepAgent](../../../../../openjiuwen/harness/deep_agent.py#L1266) 调用 [`build_permission_interrupt_rail`](../../../../../openjiuwen/harness/security/factory.py#L19)，将创建成功的 rail 加入待挂载列表。
 - 判定为 `ask` 时，rail 抛出中断，ReAct 把上下文和中断状态写进 Session state，返回确认请求；
-- 恢复时，ReAct 读出中断状态，带着回复执行被拦截的工具调用，再从下一轮迭代继续（[handler.py:310](../../../../../openjiuwen/core/single_agent/interrupt/handler.py#L310)）。
+- 恢复时，[`handle_resume`](../../../../../openjiuwen/core/single_agent/interrupt/handler.py#L327) 根据中断状态和用户回复处理被拦截的工具调用。仍需确认时继续等待，否则返回 ReAct 循环。
 
 **Persistent Agent 只负责一件事：** 在两次执行之间，把白名单里的 Session state 字段保存好、再放回去（第 7.3 节）。
 
