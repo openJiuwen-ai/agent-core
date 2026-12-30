@@ -154,6 +154,29 @@ response = await model.invoke(
 - The framework automatically filters protected headers: `Authorization`, `Host`, `Content-Length`, `Transfer-Encoding`, and `Connection`.
 - Keys or values that are `None`, empty strings, or whitespace-only strings will not be forwarded.
 
+#### Session Header
+
+By default, model requests carry `x-session-id`, the id of the current agent session. The main agent, each sub-agent and each team member have their own id, even when they share one model object. Without a session the header is not sent. The header goes to whichever model service you configure, including third-party services.
+
+Use `session_header` in `ModelClientConfig` to change it or turn it off:
+
+```python
+ModelClientConfig(
+    ...,
+    session_header={
+        "name": "x-session-id",   # Header name
+        "prefix": "",             # Text put in front of the session id
+        "fallback": None,         # Value sent without a session; None sends nothing
+    },
+)
+
+ModelClientConfig(..., session_header=None)  # Turn it off
+```
+
+- For headers with the same name, the order of precedence is: request-level `custom_headers`, the session id, config-level `custom_headers`, `fallback`.
+- A session id with non-ASCII or control characters, or longer than 256 characters, is sent as a stable hash.
+- Image, speech and video generation requests do not carry this header.
+
 #### Other Entry Points
 
 In addition to constructing `ModelClientConfig` directly, you can also use this capability through other unified entry points:

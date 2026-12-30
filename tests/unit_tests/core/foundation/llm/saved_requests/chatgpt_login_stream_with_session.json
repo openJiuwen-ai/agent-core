@@ -30,6 +30,7 @@
       "content-type": "application/json",
       "session_id": "session-1",
       "x-client-request-id": "session-1",
+      "x-session-id": "session-1",
       "x-team": "search"
     },
     "method": "POST",

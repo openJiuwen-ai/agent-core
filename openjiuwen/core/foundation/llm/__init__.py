@@ -40,6 +40,7 @@ from openjiuwen.core.foundation.llm.schema.config import (
     ModelRequestConfig,
     ModelClientConfig,
     ProviderType,
+    SessionHeaderConfig,
 )
 from openjiuwen.core.foundation.llm.schema.mode_info import BaseModelInfo, ModelConfig
 # Messages
@@ -98,6 +99,7 @@ _CORE_CLASSES = [
 _CONFIG_CLASSES = [
     "ModelRequestConfig",
     "ModelClientConfig",
+    "SessionHeaderConfig",
     "ProviderType",
     "LLMApiMode",
     "LLMAuthMode",
