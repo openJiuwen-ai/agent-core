@@ -352,6 +352,17 @@ class TestInMemoryKVStoreExpiry:
     """Tests for key expiry functionality."""
 
     @pytest.mark.asyncio
+    async def test_zero_expiry_means_no_expiry(self):
+        """expiry=0 must behave like the DB and shelve backends: no deadline is stored."""
+        store = InMemoryKVStore()
+
+        await store.exclusive_set("key1", "value1", expiry=0)
+
+        with _clock_advanced_by(1):
+            assert await store.get("key1") == "value1"
+            assert await store.exists("key1") is True
+
+    @pytest.mark.asyncio
     async def test_expiry_preserves_subsecond_deadline_precision(self):
         """TTL must not be shortened by truncating its absolute deadline."""
         store = InMemoryKVStore()

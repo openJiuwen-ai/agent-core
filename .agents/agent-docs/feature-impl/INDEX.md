@@ -723,6 +723,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+| [F_20261229_1821_chat-effort-templates](F_20261229_1821_chat-effort-templates.md) | F | 自定义 Chat 推理模板的实现与验证 | lizhiyuan | [D-20261229-1821-chat-effort-templates](../designs/active/D_20261229_1821_chat-effort-templates/design.md) |
 
 <a id="module-mcp"></a>
 

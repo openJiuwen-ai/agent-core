@@ -403,7 +403,10 @@ class ProposalModel:
         emitted = False
         try:
             async for chunk in self._model.stream(messages=request.messages, **kwargs):
-                emitted = True
+                # Typed updates alone show no answer yet, so the fallback request stays possible.
+                carries_only_updates = getattr(chunk, "carries_only_stream_events", None)
+                if not (callable(carries_only_updates) and carries_only_updates()):
+                    emitted = True
                 yield chunk
             return
         except Exception as exc:
