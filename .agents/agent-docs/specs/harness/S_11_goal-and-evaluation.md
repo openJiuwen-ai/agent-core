@@ -52,7 +52,7 @@ author_email: yangzequ1@huawei.com
 3. **状态枚举**：`GoalStatus`：`ACTIVE` / `PAUSED` / `COMPLETED` / `BLOCKED`；
    `GoalAssessmentStatus`：`COMPLETE` / `CONTINUE` / `BLOCKED`（评估输出三态）；
    `GoalStopStrategy`：`AGENT_REPORT` / `TRANSCRIPT` / `HYBRID`。
-4. **attempt 记账**：`begin_attempt` 使 `attempt_count += 1`（受 `max_attempts` 限制）；
+4. **attempt 记账**：排队与 `begin_attempt` 都检查有效上限，仅实际启动时计数。
    `accumulate_usage` 累加 `TokenUsage`（input / output / cached_input / total）；
    `apply_assessment` 把 `GoalAssessment` 应用到 record 并更新 `last_stop_reason`。
 5. **stop 配置**：`GoalStopConfig`：`strategy`（默认 `HYBRID`）、
@@ -62,11 +62,21 @@ author_email: yangzequ1@huawei.com
    `ensure_active_goal_work_locked` 判定"该不该为当前 goal 干活"；
    `_has_in_flight_goal_attempt` / `_matches_in_flight` 防重复 attempt；
    `_emit_goal_updated_locked` 发状态事件（`InteractionEventType.GOAL_UPDATED`，`S_02`）。
+   DeepAgent 正常关流前交付当前输出令牌的待发送 Goal 更新。Team 流保留 `goal.updated` 事件，非流式调用跳过该框架事件。
 7. **goal 与 task loop**：`TaskCompletionRail` 用 `build_evaluators`（`S_04`）构造
    stop 求值器并喂 `LoopCoordinator.get_completion_promise_evaluator`（`S_03`）；
    goal work 由 `EventManager.push_goal(work) -> bool` 进入 supervisor `RoundWorkItem.goal`
    （`S_02`），重复（同 goal_id+revision）返回 `False`。
 8. **错误语义**：goal 操作失败抛 `GoalOperationError`（`RuntimeError` 子类）。
+9. **次数到限与续跑**：未完成目标到限后为 `BLOCKED`，状态快照包含
+   `last_stop_reason=attempt_limit_exhausted` 和 `effective_max_attempts`。
+   Rail 重绑沿用当前 GoalManager 的停止策略。无待结算尝试时，调度检查将已耗尽的活动目标提交为阻塞；
+   正在运行的最后一次尝试仍可提交完成判定。普通输入和 Team 看板通知仍可处理。到限后的下一轮 Goal 必须通过
+   `extend_attempts_and_resume(goal_id=…, expected_revision=…, additional_attempts=…)` 获得额度。
+   Core 在锁内核对标识、版本和状态，按当前已用次数加上追加轮数得到新上限，保留目标标识、
+   原始上限、累计次数和上一次评估。旧记录没有追加上限时沿用原配置。
+   宿主可用 `read_persisted_leader_goal()` 读取原 Leader 的已提交快照。查询不激活 Team、不写回状态，
+   和实时查询使用同一套有效上限投影。快照可用于历史展示，实际追加仍通过运行态执行。
 
 ## 接口契约
 
@@ -133,7 +143,8 @@ class GoalStopConfig:
 | `objective` | set 时 | — | 目标文本 |
 | `status` | set 时 `ACTIVE` | pause/complete/blocked | 四态见上 |
 | `revision` | set / resume 时递增 | — | 目标修订 |
-| `attempt_count` | `begin_attempt` | clear | 受 max_attempts |
+| `attempt_count` | `begin_attempt` | clear | 受有效上限限制 |
+| `extended_attempt_limit` | 显式追加轮数 | clear 或替换目标 | 优先于 Team 配置及原始字段 |
 | `token_usage` | `accumulate_usage` | clear | TokenUsage 四字段 |
 | `last_assessment` / `last_stop_reason` | `apply_assessment` | clear | 评估快照 |
 | `created_at` / `updated_at` | set / 每次变更 | — | ISO 时间戳 |

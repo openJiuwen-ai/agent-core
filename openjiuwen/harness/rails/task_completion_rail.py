@@ -138,6 +138,7 @@ class TaskCompletionRail(DeepAgentRail):
         self.goal_language = goal_language
         self._goal_report_sink: Optional["GoalReportSink"] = None
         self._goal_evaluator: Optional["GoalEvaluator"] = None
+        self._goal_stop_config: Optional["GoalStopConfig"] = None
         self._goal_tools: List[Tool] = []
         self._early_goal_tool_binding: tuple[int, str, Optional[str], Optional[str]] | None = None
         self._is_goal_round = False
@@ -189,20 +190,21 @@ class TaskCompletionRail(DeepAgentRail):
         Args:
             goal_manager: The manager that owns the persistent goal record.
             stop_config: Stop policy for the evaluator. When given it replaces
-                the evaluator, so a host that owns its own stop policy is not
-                left on the default one; ``None`` keeps the current evaluator.
+                the evaluator. When omitted, restore the manager's policy or
+                carry the current rail policy over to the new manager.
         """
-        self._goal_manager = goal_manager
+        from openjiuwen.harness.goal.evaluation import GoalEvaluator
+        from openjiuwen.harness.tools.goal import GoalReportSink
+
+        policy = stop_config or getattr(goal_manager, "stop_config", None) or self._goal_stop_config
+        if policy is not None:
+            goal_manager.stop_config = policy
+        if self._goal_evaluator is None or policy is not self._goal_stop_config:
+            self._goal_evaluator = GoalEvaluator(policy)
+            self._goal_stop_config = policy
         if self._goal_report_sink is None:
-            from openjiuwen.harness.goal.evaluation import GoalEvaluator
-            from openjiuwen.harness.tools.goal import GoalReportSink
-
             self._goal_report_sink = GoalReportSink()
-            self._goal_evaluator = GoalEvaluator()
-        if stop_config is not None:
-            from openjiuwen.harness.goal.evaluation import GoalEvaluator
-
-            self._goal_evaluator = GoalEvaluator(stop_config)
+        self._goal_manager = goal_manager
 
     async def assess_completion_claim(
         self,

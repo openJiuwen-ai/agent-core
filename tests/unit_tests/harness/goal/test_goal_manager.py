@@ -17,7 +17,9 @@ from openjiuwen.harness.goal.schema import (
     GoalAssessment,
     GoalAssessmentStatus,
     GoalOperationError,
+    GoalRecord,
     GoalStatus,
+    GoalStopConfig,
 )
 from openjiuwen.harness.goal.store import SessionGoalStore
 from openjiuwen.harness.task_loop.event_manager import EventManager
@@ -91,6 +93,36 @@ class ManagerHarness:
 
     def notify_work(self) -> None:
         self.notify_calls += 1
+
+
+@pytest.mark.asyncio
+async def test_goal_grant_uses_current_count_and_rejects_a_duplicate_revision() -> None:
+    harness = ManagerHarness()
+    record = await harness.manager.set("ship the parser", max_attempts=2)
+    record.status = GoalStatus.BLOCKED
+    record.attempt_count = 6
+    harness.store.save(record)
+
+    guarded = await harness.manager.resume()
+    assert guarded.status is GoalStatus.BLOCKED
+    assert await harness.manager.begin_attempt(goal_id=record.goal_id, revision=record.revision) is None
+
+    async def extend():
+        return await harness.manager.extend_attempts_and_resume(
+            goal_id=record.goal_id, expected_revision=record.revision, additional_attempts=2,
+        )
+
+    results = await asyncio.gather(extend(), extend(), return_exceptions=True)
+    accepted = [result for result in results if not isinstance(result, BaseException)]
+    rejected = [result for result in results if isinstance(result, GoalOperationError)]
+    assert len(accepted) == 1
+    assert len(rejected) == 1 and rejected[0].code == "stale_goal"
+    updated = harness.store.load()
+    assert updated.goal_id == record.goal_id
+    assert updated.attempt_count == 6
+    assert updated.max_attempts == 2
+    assert updated.extended_attempt_limit == 8
+    assert harness.manager.snapshot(updated)["effective_max_attempts"] == 8
 
 
 @pytest.mark.asyncio
@@ -546,6 +578,112 @@ async def test_clear_removes_goal_work_cancels_active_round_and_emits_snapshot()
         "reason": "goal_clear",
     }
     assert harness.emitted[-1].payload == {"goal": None}
+
+
+@pytest.mark.asyncio
+async def test_idle_exhausted_goal_update_precedes_output_end() -> None:
+    from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+    from openjiuwen.harness.deep_agent import DeepAgent
+
+    harness = ManagerHarness()
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    agent._interaction_started = True
+    manager = harness.manager
+    manager._control_lock = agent._interaction_control_lock
+    manager._emit_event = agent._emit_interaction_event
+    manager.stop_config = GoalStopConfig(max_attempts=1)
+    agent.goal_manager = manager
+    record = GoalRecord.create(session_id=harness.store.session_id, objective="finish")
+    record.attempt_count = 1
+    harness.store.save(record)
+    lease = await agent._interaction_output.attach()
+    assert lease is not None
+
+    await agent._close_idle_output_if_finished()
+
+    updated = await asyncio.wait_for(agent.next_output(lease), timeout=1)
+    assert updated.type == "goal.updated"
+    assert updated.payload["goal"]["status"] == "blocked"
+    assert updated.payload["goal"]["last_stop_reason"] == "attempt_limit_exhausted"
+    assert await asyncio.wait_for(agent.next_output(lease), timeout=1) is None
+    assert manager.peek().status is GoalStatus.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_idle_exhausted_goal_is_persisted_and_can_be_extended() -> None:
+    harness = ManagerHarness()
+    manager = harness.manager
+    goal = await manager.set("write a report")
+    goal.attempt_count = 1
+    harness.store.save(goal)
+    manager.stop_config = GoalStopConfig(max_attempts=1)
+    commits = harness.session.commit_count
+
+    async with manager._control_lock:
+        assert not await manager.ensure_active_goal_work_locked()
+        assert not await manager.ensure_active_goal_work_locked()
+
+    blocked = await manager.get()
+    assert blocked.status is GoalStatus.BLOCKED
+    assert blocked.last_stop_reason == "attempt_limit_exhausted"
+    assert blocked.active_started_at is None
+    assert harness.session.commit_count == commits + 1
+    assert harness.emitted[-1].payload["goal"]["status"] == "blocked"
+    assert harness.events.next_work() is None
+
+    extended = await manager.extend_attempts_and_resume(
+        goal_id=blocked.goal_id, expected_revision=blocked.revision, additional_attempts=1,
+    )
+    assert extended.goal_id == goal.goal_id
+    assert extended.attempt_count == 1
+    assert extended.extended_attempt_limit == 2
+    assert extended.status is GoalStatus.ACTIVE
+    assert harness.events.next_work() is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("assessment_status", "final_status", "stop_reason"),
+    [
+        (GoalAssessmentStatus.CONTINUE, GoalStatus.BLOCKED, "attempt_limit_exhausted"),
+        (GoalAssessmentStatus.COMPLETE, GoalStatus.COMPLETED, "completed"),
+    ],
+)
+async def test_exhausted_goal_waits_for_the_last_attempt_assessment(
+    assessment_status: GoalAssessmentStatus, final_status: GoalStatus, stop_reason: str,
+) -> None:
+    harness = ManagerHarness()
+    manager = harness.manager
+    manager.stop_config = GoalStopConfig(max_attempts=1)
+    goal = await manager.set("write a report")
+    work = harness.events.next_work()
+    assert work is not None
+    harness.events.mark_started(work)
+    attempt = await manager.begin_attempt(goal_id=goal.goal_id, revision=goal.revision)
+    assert attempt is not None
+    assert attempt.attempt_count == 1
+    commits = harness.session.commit_count
+
+    async with manager._control_lock:
+        assert not await manager.ensure_active_goal_work_locked()
+    assert manager.peek().status is GoalStatus.ACTIVE
+    assert harness.session.commit_count == commits
+
+    settled = await manager.apply_assessment(
+        goal_id=attempt.goal_id,
+        revision=attempt.revision,
+        assessment=GoalAssessment(
+            status=assessment_status, evidence="attempt evidence", remaining_work="check the result",
+        ),
+    )
+    harness.events.mark_finished(work)
+    assert settled is not None
+    assert settled.status is final_status
+    assert settled.last_stop_reason == stop_reason
+    assert settled.last_assessment.evidence == "attempt evidence"
+    assert settled.last_assessment.remaining_work == "check the result"
+    assert harness.emitted[-1].payload["goal"]["status"] == final_status.value
+    assert harness.events.next_work() is None
 
 
 @pytest.mark.asyncio

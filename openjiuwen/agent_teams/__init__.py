@@ -17,6 +17,7 @@ from openjiuwen.agent_teams.external import (
     TeamJoinDescriptor,
 )
 from openjiuwen.agent_teams.fork import ForkContext
+from openjiuwen.agent_teams.goal import read_persisted_leader_goal
 from openjiuwen.agent_teams.interaction import (
     HumanAgentInbox,
     HumanAgentNotEnabledError,
@@ -97,6 +98,7 @@ __all__ = [
     "SpeechRequest",
     "SpeechRequestStatus",
     "SpeechSource",
+    "read_persisted_leader_goal",
     "DEFAULT_LEADER_MEMBER_NAME",
     "DeepAgentSpec",
     "ExpertCatalog",

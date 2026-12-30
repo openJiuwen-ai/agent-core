@@ -133,6 +133,7 @@ from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
     InputDispatchMode,
     InteractionEvent,
+    InteractionEventType,
     InteractionOutputStream,
     InteractionPhase,
     OutputLease,
@@ -435,7 +436,7 @@ class DeepAgent(BaseAgent):
         self._interaction_round_task: Optional[asyncio.Task[None]] = None
         self._interaction_trajectory_execution: TrajectoryExecution | None = None
         self._retained_trajectory_execution: TrajectoryExecution | None = None
-        self._interaction_emit_tasks: set[asyncio.Task[Any]] = set()
+        self._interaction_emit_tasks: dict[asyncio.Task[Any], str | None] = {}
         self._interaction_round_forwarded: Optional[asyncio.Event] = None
         self._interaction_start_lock = asyncio.Lock()
         self._interaction_control_lock = asyncio.Lock()
@@ -5575,7 +5576,7 @@ class DeepAgent(BaseAgent):
                 if self.goal_manager is not None:
                     record = self._load_goal_record_locked()
                     if record is not None and record.status is GoalStatus.ACTIVE:
-                        self.goal_manager.ensure_active_goal_work_locked()
+                        await self.goal_manager.ensure_active_goal_work_locked()
                         self._notify_work()
                 return stream
 
@@ -5660,7 +5661,7 @@ class DeepAgent(BaseAgent):
                 self._notify_work()
                 return
 
-            keep_open = self._should_keep_interaction_open_locked()
+            keep_open = await self._should_keep_interaction_open_locked()
             if keep_open:
                 self._event_manager.push_user(
                     RoundWorkItem.user(
@@ -5779,8 +5780,9 @@ class DeepAgent(BaseAgent):
             task = asyncio.create_task(
                 self._interaction_output.emit(event.to_output_schema(), expected_token=token)
             )
-            self._interaction_emit_tasks.add(task)
-            task.add_done_callback(self._interaction_emit_tasks.discard)
+            goal_token = token if event.type is InteractionEventType.GOAL_UPDATED else None
+            self._interaction_emit_tasks[task] = goal_token
+            task.add_done_callback(lambda done: self._interaction_emit_tasks.pop(done, None))
 
     async def cancel_round(
         self,
@@ -5994,7 +5996,7 @@ class DeepAgent(BaseAgent):
                 self._interaction_round_task = None
                 self._interaction_round_forwarded = None
                 if lease is not None and lease.background_request_id is not None:
-                    await self._interaction_output.finish_current()
+                    await self._finish_interaction_output(lease)
         except asyncio.CancelledError:
             logger.debug("[DeepAgent] supervisor cancelled")
         except Exception:
@@ -6020,6 +6022,15 @@ class DeepAgent(BaseAgent):
                 self._moa_scope_owner.mark_automatic(work)
             self._event_manager.push_user(work)
 
+    async def _finish_interaction_output(self, lease: OutputLease | None) -> None:
+        """Deliver the lease's pending Goal updates before its end marker."""
+        if lease is None:
+            return
+        pending = [task for task, token in self._interaction_emit_tasks.items() if token == lease.token]
+        if pending:
+            await asyncio.wait(pending)
+        await self._interaction_output.finish_current(expected_token=lease.token)
+
     async def _close_idle_output_if_finished(self) -> None:
         """End an ordinary response stream after its final queued round."""
         async with self._interaction_control_lock:
@@ -6027,9 +6038,9 @@ class DeepAgent(BaseAgent):
                 return
             lease = self._interaction_output.current_lease()
             if lease is not None and lease.background_request_id is not None:
-                await self._interaction_output.finish_current()
+                await self._finish_interaction_output(lease)
                 return
-            if self._should_keep_interaction_open_locked():
+            if await self._should_keep_interaction_open_locked():
                 return
             notices = self._background_notices
             if lease is not None and lease.allow_background_rounds and not self._background_waiting_for_input:
@@ -6038,11 +6049,11 @@ class DeepAgent(BaseAgent):
                 ):
                     return
             execution = self._interaction_trajectory_execution
-            await self._interaction_output.finish_current()
+            await self._finish_interaction_output(lease)
             if not self._has_pending_session_spawn():
                 self._finish_interaction_trajectory_execution(execution)
 
-    def _should_keep_interaction_open_locked(self) -> bool:
+    async def _should_keep_interaction_open_locked(self) -> bool:
         """Return whether the current output stream still owns live work.
 
         The caller must hold ``_interaction_control_lock``.  A goal stream spans
@@ -6055,12 +6066,13 @@ class DeepAgent(BaseAgent):
         """
         if self._event_manager.has_pending_work() or self._active_interaction_round is not None:
             return True
+        manager = self.goal_manager
         record = self._load_goal_record_locked()
-        if record is not None and record.status is GoalStatus.ACTIVE:
-            if self.goal_manager is not None:
-                self.goal_manager.ensure_active_goal_work_locked()
-            return True
-        return False
+        if manager is None or record is None or record.status is not GoalStatus.ACTIVE:
+            return False
+        await manager.ensure_active_goal_work_locked()
+        current = self._load_goal_record_locked()
+        return current is not None and current.status is GoalStatus.ACTIVE
 
     async def _forward_session_stream(self) -> None:
         session = self._interaction_session

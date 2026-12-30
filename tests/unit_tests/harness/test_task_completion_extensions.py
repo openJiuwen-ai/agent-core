@@ -609,18 +609,42 @@ class _PeekManager:
 
 
 def test_set_goal_manager_takes_the_hosts_stop_policy() -> None:
-    """A host-supplied stop policy replaces the default evaluator; omitting it keeps the current one."""
+    """Apply the host stop policy and keep its attempt limit when the policy is omitted."""
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from openjiuwen.harness.goal.manager import GoalManager, GoalStore
     from openjiuwen.harness.goal.schema import GoalStopConfig, GoalStopStrategy
+    from openjiuwen.harness.task_loop.event_manager import EventManager
+
+    def create_manager() -> GoalManager:
+        return GoalManager(
+            store=Mock(spec=GoalStore),
+            event_manager=EventManager(),
+            control_lock=asyncio.Lock(),
+            has_output_stream=lambda: False,
+            cancel_active_round=AsyncMock(),
+            emit_event=Mock(),
+            notify_work=Mock(),
+        )
 
     rail = TaskCompletionRail()
-    rail.set_goal_manager(object())
+    manager = create_manager()
+    rail.set_goal_manager(manager)
     assert rail._goal_evaluator.strategy is GoalStopStrategy.HYBRID
+    assert manager.configured_attempt_limit is None
 
-    rail.set_goal_manager(object(), stop_config=GoalStopConfig(strategy=GoalStopStrategy.AGENT_REPORT))
+    rail.set_goal_manager(
+        manager,
+        stop_config=GoalStopConfig(strategy=GoalStopStrategy.AGENT_REPORT, max_attempts=2),
+    )
     assert rail._goal_evaluator.strategy is GoalStopStrategy.AGENT_REPORT
+    assert manager.configured_attempt_limit == 2
 
-    rail.set_goal_manager(object())
+    replacement = create_manager()
+    rail.set_goal_manager(replacement)
     assert rail._goal_evaluator.strategy is GoalStopStrategy.AGENT_REPORT
+    assert replacement.configured_attempt_limit == 2
 
 
 @pytest.mark.asyncio

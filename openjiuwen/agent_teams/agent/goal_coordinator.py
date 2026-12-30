@@ -49,7 +49,8 @@ class TeamGoalCoordinator:
         message_manager_getter: Callable[[], "TeamMessageManager | None"],
         registry_getter: Callable[[], "MemberActivityRegistry | None"],
         leader_name_getter: Callable[[], str | None],
-        emit_blocked: Callable[[str], None],
+        emit_blocked: Callable[[str, dict | None], None],
+        emit_updated: Callable[[dict | None], None] | None = None,
     ) -> None:
         self._role = role
         self._member_name = member_name
@@ -59,6 +60,7 @@ class TeamGoalCoordinator:
         self._registry_getter = registry_getter
         self._leader_name_getter = leader_name_getter
         self._emit_blocked = emit_blocked
+        self._emit_updated = emit_updated
         self._background: set[asyncio.Task] = set()
         is_leader = role == TeamRole.LEADER
         harness.set_goal_hooks(
@@ -87,7 +89,12 @@ class TeamGoalCoordinator:
         if self._role != TeamRole.LEADER or manager is None:
             return False
         record = manager.peek()
-        if record is None or record.status is not GoalStatus.ACTIVE:
+        if record is None:
+            return False
+        if record.status is GoalStatus.BLOCKED and manager.is_attempt_limit_blocked(record):
+            # Leave the runtime available for explicit extension without nudging the goal.
+            return True
+        if record.status is not GoalStatus.ACTIVE:
             return False
         self._harness.nudge_goal()
         return True
@@ -158,13 +165,15 @@ class TeamGoalCoordinator:
     # ------------------------------------------------------------------
 
     async def _on_goal_changed(self, goal: dict | None) -> None:
-        """Escalate a goal that stopped driving itself."""
+        """Publish leader state and escalate blocked goals."""
+        if self._role == TeamRole.LEADER and self._emit_updated is not None:
+            self._emit_updated(goal)
         if not goal or goal.get("status") != GoalStatus.BLOCKED.value:
             return
         assessment = goal.get("last_assessment") or {}
         reason = str(assessment.get("evidence") or goal.get("last_stop_reason") or "blocked")
         if self._role == TeamRole.LEADER:
-            self._emit_blocked(reason)
+            self._emit_blocked(reason, goal if goal.get("last_stop_reason") == "attempt_limit_exhausted" else None)
             return
         session = self._harness.goal_session
         task_id = bound_task_id(session) if session is not None else None

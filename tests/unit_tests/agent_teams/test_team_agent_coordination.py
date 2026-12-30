@@ -3029,6 +3029,30 @@ async def test_invoke_drives_first_round_when_query_present():
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_goal_updated_is_streamed_but_does_not_replace_the_invoke_result() -> None:
+    """Goal updates are visible to stream consumers and skipped by invoke."""
+    from openjiuwen.agent_teams.schema.stream import TeamOutputSchema
+
+    agent = _make_leader()
+    _stub_coordination_for_invoke(agent)
+    final = TeamOutputSchema(type="message", index=0, payload={"event_type": "chat.final", "content": "the answer"})
+
+    async def emit_result() -> None:
+        controller = agent._stream_controller
+        controller.stream_queue.put_nowait(final)
+        controller.emit_goal_updated({"status": "completed"})
+        controller.stream_queue.put_nowait(None)
+
+    agent._coordination.enqueue_initial_mailbox_poll = AsyncMock(side_effect=emit_result)
+    assert await agent.invoke({"query": ""}) is final
+
+    chunks = [chunk async for chunk in agent.stream({"query": ""})]
+    assert chunks[0] is final
+    assert chunks[1].payload == {"event_type": "goal.updated", "goal": {"status": "completed"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_invoke_normalizes_none_query_to_empty():
     """A present-but-None query normalizes to "" and skips the first round."""
     agent = _make_teammate()

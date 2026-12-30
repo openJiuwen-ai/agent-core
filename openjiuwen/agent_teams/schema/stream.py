@@ -54,7 +54,7 @@ def is_team_event_marker(chunk: object) -> bool:
     """Whether a chunk is a framework-emitted team event rather than agent output.
 
     Team markers (``team.idle`` / ``team.completed`` / ``team.interact.failed`` /
-    ``team.recovered``) ride the same stream as model output so a streaming
+    ``team.recovered`` / ``goal.updated``) ride the same stream as model output so a streaming
     consumer sees them in order, but they carry no agent content. Non-streaming
     callers that reduce a stream to "the last thing produced" use this to skip
     them.
@@ -71,7 +71,7 @@ def is_team_event_marker(chunk: object) -> bool:
     if not isinstance(payload, dict):
         return False
     event_type = payload.get("event_type")
-    return isinstance(event_type, str) and event_type.startswith("team.")
+    return isinstance(event_type, str) and (event_type.startswith("team.") or event_type == "goal.updated")
 
 
 def is_team_recovered_marker(chunk: object) -> bool:

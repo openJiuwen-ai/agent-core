@@ -32,6 +32,33 @@ if TYPE_CHECKING:
 GOAL_TASK_KEY = "team.goal.task_id"
 
 
+async def read_persisted_leader_goal(session_id: str, team_name: str) -> dict[str, Any] | None:
+    """Read the saved Leader Goal without activating the Team or committing state."""
+    from openjiuwen.agent_teams.runtime.metadata import read_team_namespace
+    from openjiuwen.agent_teams.schema.blueprint import TeamAgentSpec
+    from openjiuwen.core.session.agent_team import create_agent_team_session
+    from openjiuwen.core.session.checkpointer import CheckpointerFactory
+    from openjiuwen.harness.goal.manager import snapshot_goal
+    from openjiuwen.harness.goal.store import SessionGoalStore
+
+    if not await CheckpointerFactory.get_checkpointer().session_exists(session_id):
+        return None
+    team_session = create_agent_team_session(session_id=session_id, source_metadata_enabled=False)
+    await team_session.pre_run()
+    namespace = read_team_namespace(team_session, team_name)
+    if namespace is None or not isinstance(namespace.get("spec"), dict):
+        return None
+    spec = TeamAgentSpec.model_validate(namespace["spec"])
+    if spec.leader.goal is None:
+        return None
+    leader = spec.agents["leader"]
+    agent_id = leader.card.id if leader.card is not None else f"{team_name}_{spec.leader.member_name}"
+    session = team_session.create_agent_session(agent_id=agent_id, share_stream_writer=False)
+    await session.pre_run()
+    record = SessionGoalStore(session).load()
+    return snapshot_goal(record, spec.leader.goal.max_attempts) if record is not None else None
+
+
 def resolve_goal_spec(spec: "TeamAgentSpec", ctx: "TeamRuntimeContext") -> TeamGoalSpec | None:
     """Return the goal settings that apply to one member, or None when off.
 
@@ -140,15 +167,15 @@ async def bind_request_goal(manager: "GoalManager", request: Any) -> bool:
     """Make the user's request the leader's goal, unless one is still open.
 
     A request arriving while a goal is active or blocked is input to that goal,
-    not a replacement for it; a blocked goal is reopened so the new input is
-    followed through.
+    not a replacement for it. The manager reopens an eligible blocked goal;
+    a goal with exhausted attempts needs an explicit extension.
 
     Args:
         manager: The leader's goal manager.
         request: The user's input; only non-empty text opens a goal.
 
     Returns:
-        True when the leader has an active goal on return.
+        True when the request belongs to a new or existing goal.
     """
     record = manager.peek()
     if record is not None and record.status is GoalStatus.ACTIVE:
@@ -168,6 +195,7 @@ __all__ = [
     "bind_task_goal",
     "bound_task_id",
     "is_active_task_goal",
+    "read_persisted_leader_goal",
     "release_task_goal",
     "resolve_goal_spec",
     "to_stop_config",

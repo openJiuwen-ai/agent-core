@@ -293,11 +293,13 @@ class OutputLeaseManager:
                 self._drain_queue()
             return True
 
-    async def finish_current(self) -> None:
+    async def finish_current(self, *, expected_token: str | None = None) -> None:
         """End the current stream after already-forwarded chunks drain."""
         async with self._lock:
             lease = self._lease
             if lease is None or lease.closed.is_set() or lease.finishing:
+                return
+            if expected_token is not None and lease.token != expected_token:
                 return
             lease.finishing = True
             self._queue.put_nowait(_OUTPUT_END)

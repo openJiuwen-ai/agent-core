@@ -104,6 +104,7 @@ class GoalAssessment:
     evidence: str
     remaining_work: Optional[str] = None
     next_instruction: Optional[str] = None
+    stop_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -111,6 +112,7 @@ class GoalAssessment:
             "evidence": self.evidence,
             "remaining_work": self.remaining_work,
             "next_instruction": self.next_instruction,
+            **({"stop_reason": self.stop_reason} if self.stop_reason else {}),
         }
 
     @classmethod
@@ -124,6 +126,7 @@ class GoalAssessment:
             evidence=str(data.get("evidence") or ""),
             remaining_work=data.get("remaining_work") or None,
             next_instruction=data.get("next_instruction") or None,
+            stop_reason=data.get("stop_reason") or None,
         )
 
 
@@ -180,6 +183,11 @@ class GoalRecord:
     active_started_at: Optional[str] = None
     created_at: str = field(default_factory=_utc_now_iso)
     updated_at: str = field(default_factory=_utc_now_iso)
+    extended_attempt_limit: Optional[int] = None
+
+    def effective_attempt_limit(self, configured_limit: int | None) -> int | None:
+        """Resolve the persisted extension, host policy, and original limit."""
+        return self.extended_attempt_limit or configured_limit or self.max_attempts
 
     def touch(self, *, bump_revision: bool = False) -> None:
         self.updated_at = _utc_now_iso()
@@ -217,6 +225,7 @@ class GoalRecord:
             "attempt_count": self.attempt_count,
             "token_usage": self.token_usage.to_dict(),
             "max_attempts": self.max_attempts,
+            **({"extended_attempt_limit": self.extended_attempt_limit} if self.extended_attempt_limit else {}),
             "token_budget": self.token_budget,
             "last_assessment": self.last_assessment.to_dict() if self.last_assessment else None,
             "last_stop_reason": self.last_stop_reason,
@@ -265,6 +274,7 @@ class GoalRecord:
             attempt_count=int(data.get("attempt_count", 0)),
             token_usage=TokenUsage.from_dict(usage_data) if isinstance(usage_data, dict) else TokenUsage(),
             max_attempts=_optional_positive_int(data.get("max_attempts"), "max_attempts"),
+            extended_attempt_limit=_optional_positive_int(data.get("extended_attempt_limit"), "extended_attempt_limit"),
             token_budget=_optional_positive_int(data.get("token_budget"), "token_budget"),
             last_assessment=GoalAssessment.from_dict(assessment_data)
             if isinstance(assessment_data, dict)

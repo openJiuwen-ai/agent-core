@@ -770,7 +770,16 @@ class StreamController:
                     marker,
                 )
 
-    def emit_goal_blocked(self, reason: str) -> None:
+    def emit_goal_updated(self, goal: dict | None) -> None:
+        """Publish the leader's goal snapshot on the resident team stream."""
+        if self.stream_queue is not None:
+            self.stream_queue.put_nowait(TeamOutputSchema(
+                type="message",
+                index=0,
+                payload={"event_type": "goal.updated", "goal": goal},
+            ))
+
+    def emit_goal_blocked(self, reason: str, goal: dict | None = None) -> None:
         """Enqueue a goal-blocked marker chunk; the stream stays open.
 
         The leader's goal stopped driving itself (it hit a limit, or was
@@ -779,6 +788,7 @@ class StreamController:
 
         Args:
             reason: Why the goal blocked, as given by its last assessment.
+            goal: Goal snapshot when the attempt limit was reached.
         """
         if self.stream_queue is None:
             return
@@ -786,7 +796,7 @@ class StreamController:
         marker = TeamOutputSchema(
             type="message",
             index=0,
-            payload={"event_type": "team.goal.blocked", "reason": reason},
+            payload={"event_type": "team.goal.blocked", "reason": reason, **({"goal": goal} if goal else {})},
             source_member=bp.member_name if bp else None,
             role=bp.role if bp else None,
         )
