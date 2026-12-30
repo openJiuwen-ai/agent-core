@@ -1,18 +1,25 @@
 # Skill-Gated Tool Disclosure
 
-`SkillUseRail` can keep MCP tools or local tools **suspended** until the skill that declares them is activated (visible to the model) and callable: gated tools **never enter the model's static tools array** (the array stays constant, prompt-cache friendly); once the skill is activated (`skill_tool` reading its `SKILL.md`), the tools listed under `metadata.include_tools` are authorized — their calling schemas ride the skill activation result, and the model invokes them through the `tool_call` relay.
+`SkillUseRail` can keep tools **suspended** until the skill that declares them is activated. Two orthogonal switches:
+
+- **Hiding** (unsearchable): declared by the **registration** — `McpServerConfig(skill_gated=True)` keeps that server's tools out of the `tool_search` catalog; a local tool declares it on a pre-built `ToolCard`'s `properties`
+- **Pre-activation** (unlock): the `SKILL.md` front matter `metadata.include_tools` lists the names — once the skill is activated (`skill_tool` reading its `SKILL.md`), the list is **pre-activated** through the progressive-disclosure layer's (`ProgressiveToolRail`'s) native session channel (including the schema-fingerprint drift guard and the discovery trace); the tools' calling schemas ride the skill activation result, and the model invokes them through `tool_call`. `skill_complete` revokes them (the user's own `tool_search` discoveries are untouched)
+
+**Prerequisite**: this mechanism depends on the progressive-disclosure layer — enable `progressive_tool_enabled=True`; without it, gated tools degrade to ordinary directly-visible tools.
 
 ## Semantics at a Glance
 
 | Layer | Responsibility |
 |---|---|
-| `metadata.include_tools` in `SKILL.md` | The **only opt-in switch**: the tool list available once the skill is activated |
-| `SkillUseRail(mcp_servers=...)` | Configures MCP servers; authorized once the `metadata.include_tools` list in `SKILL.md` matches |
-| `SkillUseRail(skill_tools=...)` | Configures tool instances or a resolver callback; authorized once the `metadata.include_tools` list in `SKILL.md` matches |
+| `metadata.include_tools` in `SKILL.md` | The **pre-activation list**: the tools an activation unlocks |
+| Registration-side declaration (`skill_gated` / `ToolCard.properties`) | The **hiding right**: whether the tool is invisible to `tool_search` — it lives with the card, so SKILL.md edits can never strand it |
+| Progressive-disclosure layer (`ProgressiveToolRail`) | Sole owner of `tool_call`: pre-activation authorization, drift guard, permission approval and tracing are all native |
+| `create_deep_agent(tools=..., mcps=...)` | Agent-level tools / MCP servers |
+| `SkillUseRail` | Skills only: scans `SKILL.md`, drives the activation/revocation lifecycle — carries no tool sources, never mutates card properties |
 
 ## Declaring include_tools in SKILL.md
 
-Add `metadata.include_tools` (space- or comma-separated tool names) to the YAML header:
+Add `metadata.include_tools` (space- or comma-separated tool names) to the YAML header. Write the **registered name**: the card name for local tools, the **bare underlying name** for MCP tools (without the `mcp_<server>_<tool>` prefix — the framework maps it); the full prefixed name also works for exact targeting (prefer it when several MCP servers expose the same bare name — a bare multi-hit logs a warning and takes the first):
 
 ```yaml
 ---
@@ -26,87 +33,59 @@ metadata:
 Query city weather, using the `get_weather` tool
 ```
 
-## Three Configuration Forms
+## Configuration Form
 
-### Default: only `mcp_servers`
+### MCP server: `skill_gated=True`
+
+```python
+mcp_server = McpServerConfig(
+    server_id="mcp_server",
+    server_name="mcp_server",
+    server_path="http://127.0.0.1:8001/mcp",
+    client_type="streamable-http",
+    skill_gated=True,   # this server's tools are unsearchable; only a skill pre-activation unlocks
+)
+```
+
+### Local tools: pre-built ToolCard declaration
+
+```python
+def _unsearchable_card(name: str, description: str, input_params: dict) -> ToolCard:
+    return ToolCard(
+        id=name,
+        name=name,
+        description=description,
+        input_params=input_params,
+        properties={"progressive_discovery": {"searchable": False}},
+    )
+
+@tool(card=_unsearchable_card(name="get_weather", description="Get city weather", input_params={...}))
+def get_weather(city: str) -> str: ...
+```
+
+### Assembly
+
+`SkillUseRail` only needs its skill directory — no tool sources of its own:
 
 ```python
 skill_rail = SkillUseRail(
     skills_dir=str(skills_dir),
     skill_mode="all",
-    mcp_servers=[mcp_server],
+)
+
+agent = create_deep_agent(
+    model=model,
+    mcps=[mcp_server],              # skill_gated=True: include_tools names the bare underlying name
+    tools=[get_weather, get_time],  # get_weather declared unsearchable; get_time not (see below)
+    rails=[skill_rail],
+    progressive_tool_enabled=True,   # prerequisite
 )
 ```
 
-After the skill is activated, the tools in its `metadata.include_tools` list become visible (the skill's `metadata.include_tools` ∩ mcp_servers). In the example above, activating `weather-search` makes `get_weather` visible to the model.
-
-### Form 1: Tool instances
-
-```python
-@tool(
-    name="get_weather",
-    description="Get the weather for a city",
-    input_params={
-        "type": "object",
-        "properties": {
-            "city": {
-                "type": "string",
-                "description": "city name"
-            }
-        },
-        "required": ["city"]
-    }
-)
-
-def get_weather(city: str) -> str:
-    """Get weather for a given city."""
-    return f"It's always sunny in {city}!"
-
-
-@tool(
-    name="get_time",
-    description="Get the current time",
-    input_params={
-        "type": "object",
-        "properties": {
-            "timezone": {
-                "type": "string",
-                "description": "timezone, e.g., UTC"
-            }
-        },
-        "required": ["timezone"]
-    }
-)
-
-def get_time(timezone: str = "UTC") -> str:
-    """Get the current time in the given timezone."""
-    from datetime import datetime
-
-    return datetime.now().strftime(f"%Y-%m-%d %H:%M:%S ({timezone})")
-
-
-skill_rail = SkillUseRail(
-    skills_dir=str(skills_dir),
-    skill_mode="all",
-    skill_tools=[get_weather, get_time],
-)
-```
-
-### Form 2: Resolver callback
-
-```python
-async def resolve_skill_tools(tool_name: str, session) -> list:
-    pool = await skill_rail.get_skill_mcp_tools(session)
-    return [t for t in pool if t.card.name == tool_name]
-
-skill_rail = SkillUseRail(
-    skills_dir=str(skills_dir),
-    skill_mode="all",
-    mcp_servers=[mcp_server],
-    skill_tools=resolve_skill_tools,
-)
-```
+- Activating `weather-search` pre-activates `get_weather` (authorization through the progressive layer's native channel)
+- Tools **without the hiding declaration** (e.g. `get_time`) are unaffected: they stay `tool_search`-findable; listing one in `include_tools` still pre-activates it on activation (an extra unlock path that does not change its visibility)
+- `skill_complete` revokes that skill's grants; the user's own `tool_search` discoveries of the same names are untouched
 
 ## Full Example
 
-See the repository's `examples/` and the unit tests at `tests/unit_tests/harness/rails/skills/test_skill_tool_disclosure.py` (they verify the whole disclose/filter/revoke chain without a real MCP server or model).
+See the example at `examples/skill_use/skill_gated_tool_disclosure.py` (with its companion `examples/skill_use/skills/weather-search/SKILL.md`) and the unit tests at `tests/unit_tests/harness/rails/skills/test_skill_tool_disclosure.py` (covering agent-level tools, agent-level mcps, and both mixed).

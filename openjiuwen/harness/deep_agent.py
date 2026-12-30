@@ -2061,12 +2061,19 @@ class DeepAgent(BaseAgent):
         # tools. Tools registered later are handled by the deferred-tool
         # registry-version check on the next tool_search call.
         seen_rails: set[int] = set()
+        progressive_rails = []
         for rail_inst in self._registered_rails:
             if id(rail_inst) in seen_rails:
                 continue
             seen_rails.add(id(rail_inst))
             if isinstance(rail_inst, ProgressiveToolRail):
-                await rail_inst.finalize_startup_async(self)
+                progressive_rails.append(rail_inst)
+                continue
+            finalize = getattr(rail_inst, "finalize_startup_async", None)
+            if callable(finalize):
+                await finalize(self)
+        for rail_inst in progressive_rails:
+            await rail_inst.finalize_startup_async(self)
         log_rail_init_breakdown(rail_init_timings)
         self._pending_rails.clear()
         self._rail_registration_applied = False
