@@ -864,6 +864,11 @@ class AgentCallbackContext:
         self._model_continue_requested = False
         return requested
 
+    @property
+    def has_model_continue_request(self) -> bool:
+        """Check for a pending model continuation without consuming it."""
+        return self._model_continue_requested
+
     def request_context_rebuild(self) -> None:
         """Ask the current model-call attempt to rebuild its final context window once.
 

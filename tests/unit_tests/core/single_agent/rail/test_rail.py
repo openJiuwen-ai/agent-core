@@ -1383,9 +1383,12 @@ class TestForceFinish(
         agent, _ = _make_agent()
         ctx = AgentCallbackContext(agent=agent)
 
+        assert ctx.has_model_continue_request is False
         ctx.request_model_continue()
+        assert ctx.has_model_continue_request is True
 
         assert ctx.consume_model_continue_request() is True
+        assert ctx.has_model_continue_request is False
         assert ctx.consume_model_continue_request() is False
 
     async def test_after_model_call_can_continue_without_a_tool_call(self):
