@@ -44,6 +44,7 @@ from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
     InputDispatchMode,
+    InteractionEvent,
     InteractionPhase,
     RoundOutcome,
     RoundWorkItem,
@@ -213,7 +214,7 @@ async def test_continuation_inputs_bypass_fresh_context(
     resume.update("call-1", {"action": "allow_once"})
     await agent.send_input(SendInputRequest(request_id="resume-1", inputs={"query": resume}))
 
-    monkeypatch.setattr(agent, "_should_keep_interaction_open_locked", lambda: True)
+    monkeypatch.setattr(agent, "_should_keep_interaction_open_locked", AsyncMock(return_value=True))
     await agent.send_input(SendInputRequest(request_id="follow-1", inputs={"query": "continue"}))
 
     loop = MagicMock()
@@ -648,6 +649,46 @@ async def test_stop_prevents_active_round_from_requeueing_next_work(
 
     assert agent.phase is InteractionPhase.TERMINATED
     assert agent._event_manager.next_work() is None
+
+
+@pytest.mark.asyncio
+async def test_finishing_old_goal_output_does_not_close_a_replacement_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    output = agent._interaction_output
+    old_lease = await output.attach()
+    assert old_lease is not None
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    emit = output.emit
+
+    async def delay_old_emit(item: Any, *, expected_token: str | None = None) -> None:
+        if expected_token == old_lease.token:
+            entered.set()
+            await release.wait()
+        await emit(item, expected_token=expected_token)
+
+    monkeypatch.setattr(output, "emit", delay_old_emit)
+    agent._emit_interaction_event(InteractionEvent.goal_updated({"goal_id": "old"}))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    close_old = asyncio.create_task(agent._finish_interaction_output(old_lease))
+    await asyncio.sleep(0)
+    try:
+        assert not close_old.done()
+        assert await output.detach(old_lease.token)
+        new_lease = await output.attach()
+        assert new_lease is not None
+    finally:
+        release.set()
+        await asyncio.wait_for(close_old, timeout=1)
+
+    assert not new_lease.finishing
+    agent._emit_interaction_event(InteractionEvent.goal_updated({"goal_id": "new"}))
+    await agent._finish_interaction_output(new_lease)
+    update = await asyncio.wait_for(agent.next_output(new_lease), timeout=1)
+    assert update.payload == {"goal": {"goal_id": "new"}}
+    assert await asyncio.wait_for(agent.next_output(new_lease), timeout=1) is None
 
 
 @pytest.mark.asyncio

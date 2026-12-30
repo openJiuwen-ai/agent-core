@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from openjiuwen.harness.goal.schema import GoalStopConfig, GoalStopStrategy
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentManager,
 )
@@ -311,9 +312,10 @@ async def test_ensure_initialized_rebinds_goal_manager_after_hot_reconfigure() -
     assert original is not None
     assert original._goal_manager is None
 
-    manager = object()
+    manager = SimpleNamespace(stop_config=None)
     agent.goal_manager = manager
-    original.set_goal_manager(manager)
+    policy = GoalStopConfig(strategy=GoalStopStrategy.AGENT_REPORT, max_attempts=2)
+    original.set_goal_manager(manager, stop_config=policy)
 
     agent.configure(
         DeepAgentConfig(
@@ -335,6 +337,8 @@ async def test_ensure_initialized_rebinds_goal_manager_after_hot_reconfigure() -
     assert current is not None
     assert current is not original
     assert current._goal_manager is manager
+    assert current._goal_evaluator.strategy is GoalStopStrategy.AGENT_REPORT
+    assert current._goal_evaluator.configured_attempt_limit == 2
 
 
 def test_queued_task_completion_rail_inherits_agent_language() -> None:

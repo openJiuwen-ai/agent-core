@@ -612,7 +612,7 @@ async def test_blocked_leader_goal_surfaces_a_marker() -> None:
             emit_blocked=emit_blocked,
         )
         await coordinator._on_goal_changed({"status": "blocked", "last_stop_reason": "blocked"})
-        emit_blocked.assert_called_once_with("blocked")
+        emit_blocked.assert_called_once_with("blocked", None)
 
 
 # ── input reopens a blocked goal ──────────────────────────────────────────
@@ -620,8 +620,8 @@ async def test_blocked_leader_goal_surfaces_a_marker() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.level1
-async def test_outside_input_reopens_a_blocked_goal_for_one_more_attempt() -> None:
-    """A goal blocked at its limit gets one further attempt after new input."""
+async def test_outside_input_cannot_reopen_an_exhausted_goal() -> None:
+    """A board notification can run normally without granting a goal attempt."""
     await Runner.start()
     try:
         harness = NativeHarness(make_spec())
@@ -638,20 +638,76 @@ async def test_outside_input_reopens_a_blocked_goal_for_one_more_attempt() -> No
                 await asyncio.sleep(0.01)
             assert len(fake.invocations) == 1
 
-            await harness.send("the database is back")
+            await harness.send("all board tasks completed")
             for _ in range(300):
-                if len(fake.invocations) == 3 and harness.state is HarnessState.IDLE:
+                if len(fake.invocations) >= 2 and harness.state is HarnessState.IDLE:
+                    break
+                await asyncio.sleep(0.01)
+            record = harness.goal_manager.peek()
+            assert len(fake.invocations) == 2
+            assert record.status is GoalStatus.BLOCKED
+            assert record.attempt_count == 1
+            assert record.last_stop_reason == "attempt_limit_exhausted"
+
+            await harness.goal_manager.extend_attempts_and_resume(
+                goal_id=record.goal_id, expected_revision=record.revision, additional_attempts=1,
+            )
+            for _ in range(300):
+                if len(fake.invocations) >= 3 and harness.state is HarnessState.IDLE:
                     break
                 await asyncio.sleep(0.01)
             assert await wait_for_state(harness, HarnessState.IDLE)
+            extended = harness.goal_manager.peek()
+            assert extended.goal_id == record.goal_id
+            assert extended.attempt_count == 2
+            assert extended.status is GoalStatus.BLOCKED
         finally:
             await harness.stop()
             await consumer
 
         queries = [str(invocation["query"]) for invocation in fake.invocations]
-        assert queries[1] == "the database is back"
+        assert queries[1] == "all board tasks completed"
         assert "ship the parser" in queries[2]
         assert len(queries) == 3
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_idle_team_surfaces_a_previously_active_goal_at_its_limit() -> None:
+    """The supervisor commits exhaustion and emits the Goal update without starting a round."""
+    from openjiuwen.harness.goal.schema import GoalRecord
+
+    await Runner.start()
+    try:
+        harness = NativeHarness(make_spec())
+        harness.enable_goal(GoalStopConfig(strategy=GoalStopStrategy.AGENT_REPORT, max_attempts=1))
+        fake = await start_harness(harness)
+        try:
+            updates = asyncio.Queue()
+
+            async def on_goal(goal: dict[str, Any]) -> None:
+                updates.put_nowait(goal)
+
+            await harness.subscribe(on_goal=on_goal)
+            manager = harness.goal_manager
+            store = manager.get_store()
+            record = GoalRecord.create(session_id=store.session_id, objective="ship the parser")
+            record.attempt_count = 1
+            store.save(record)
+            await store.commit()
+
+            harness.nudge_goal()
+            updated = await asyncio.wait_for(updates.get(), timeout=3)
+            assert updated["goal_id"] == record.goal_id
+            assert updated["status"] == "blocked"
+            assert updated["last_stop_reason"] == "attempt_limit_exhausted"
+            assert manager.peek().status is GoalStatus.BLOCKED
+            assert harness.state is HarnessState.IDLE
+            assert not fake.invocations
+        finally:
+            await harness.stop()
     finally:
         await Runner.stop()
 
@@ -744,3 +800,59 @@ async def test_goal_rail_mounts_on_the_member_harness_and_sees_its_goal() -> Non
             await consumer
     finally:
         await Runner.stop()
+
+@pytest.mark.asyncio
+async def test_reads_saved_leader_goal_from_checkpoint_after_restart(tmp_path, monkeypatch) -> None:
+    """Recover the saved assessment without constructing a Team or a harness."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from openjiuwen.agent_teams import read_persisted_leader_goal
+    from openjiuwen.agent_teams.runtime.metadata import write_team_namespace
+    from openjiuwen.core.foundation.store import DbBasedKVStore
+    from openjiuwen.core.session.agent_team import create_agent_team_session
+    from openjiuwen.core.session.checkpointer import CheckpointerFactory
+    from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
+    from openjiuwen.harness.goal.schema import GoalRecord
+    from openjiuwen.harness.goal.store import SessionGoalStore
+
+    database = tmp_path / "team.db"
+    url = f"sqlite+aiosqlite:///{database}"
+    session_id = "restarted-session"
+    team_name = "original-team"
+    spec = _spec(team_name=team_name, leader=LeaderSpec(goal=TeamGoalSpec(max_attempts=2)))
+    record = GoalRecord.create(session_id=session_id, objective="Create all files")
+    record.status = GoalStatus.BLOCKED
+    record.attempt_count = 2
+    record.last_assessment = GoalAssessment(
+        status=GoalAssessmentStatus.CONTINUE, evidence="Six files verified",
+        remaining_work="Create files seven and eight", next_instruction="Assign the two files",
+    )
+
+    writer = create_async_engine(url)
+    try:
+        checkpointer = PersistenceCheckpointer(DbBasedKVStore(writer))
+        monkeypatch.setattr(CheckpointerFactory, "get_checkpointer", lambda: checkpointer)
+        team = create_agent_team_session(session_id=session_id)
+        await team.pre_run()
+        write_team_namespace(team, team_name, {"spec": spec.model_dump(mode="json")})
+        await team.commit()
+        leader = team.create_agent_session(agent_id=f"{team_name}_{spec.leader.member_name}")
+        await leader.pre_run()
+        SessionGoalStore(leader).save(record)
+        await leader.commit()
+    finally:
+        await writer.dispose()
+
+    reader = create_async_engine(url)
+    try:
+        checkpointer = PersistenceCheckpointer(DbBasedKVStore(reader))
+        monkeypatch.setattr(CheckpointerFactory, "get_checkpointer", lambda: checkpointer)
+        snapshot = await read_persisted_leader_goal(session_id, team_name)
+        assert snapshot["goal_id"] == record.goal_id
+        assert snapshot["revision"] == record.revision
+        assert snapshot["effective_max_attempts"] == 2
+        assert snapshot["last_stop_reason"] == "attempt_limit_exhausted"
+        assert snapshot["last_assessment"]["remaining_work"] == "Create files seven and eight"
+        assert await read_persisted_leader_goal(session_id, "another-team") is None
+    finally:
+        await reader.dispose()

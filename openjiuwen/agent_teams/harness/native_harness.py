@@ -1750,7 +1750,7 @@ class NativeHarness(DeepAgent):
         """Start the next goal attempt, if the goal is active and may run.
 
         Args:
-            reopen_blocked: Reopen a blocked goal first. Set when the round
+            reopen_blocked: Try to reopen a blocked goal with attempts left. Set when the round
                 that just settled served outside input: a blocked goal waits
                 for exactly that, and the input may have unblocked it. Never
                 set after a goal attempt, or a goal would unblock itself.
@@ -1772,7 +1772,7 @@ class NativeHarness(DeepAgent):
             if record is not None and record.status is GoalStatus.BLOCKED:
                 await manager.resume()
         async with self._interaction_control_lock:
-            manager.ensure_active_goal_work_locked()
+            await manager.ensure_active_goal_work_locked()
             work = self._event_manager.next_work()
         if work is None:
             return None

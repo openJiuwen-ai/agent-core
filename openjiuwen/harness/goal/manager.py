@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Awaitable, Callable, Optional, Protocol
+from dataclasses import replace
+from typing import Any, Awaitable, Callable, Optional, Protocol
 
 from openjiuwen.harness.goal.schema import (
     GoalAssessment,
@@ -13,6 +14,7 @@ from openjiuwen.harness.goal.schema import (
     GoalOperationError,
     GoalRecord,
     GoalStatus,
+    GoalStopConfig,
 )
 from openjiuwen.harness.prompts import resolve_language
 from openjiuwen.harness.schema.interaction import InteractionEvent, RoundWorkItem
@@ -44,6 +46,15 @@ class GoalStore(Protocol):
         ...
 
 
+def snapshot_goal(record: GoalRecord, configured_limit: int | None) -> dict[str, Any]:
+    """Project the effective limit for a live or persisted Goal record."""
+    limit = record.effective_attempt_limit(configured_limit)
+    snapshot = {**record.to_dict(), "effective_max_attempts": limit}
+    if record.status is GoalStatus.BLOCKED and limit is not None and record.attempt_count >= limit:
+        snapshot["last_stop_reason"] = "attempt_limit_exhausted"
+    return snapshot
+
+
 class GoalManager:
     """Session-scoped Goal capability.
 
@@ -70,7 +81,13 @@ class GoalManager:
         self._cancel_active_round = cancel_active_round
         self._emit_event = emit_event
         self._notify_work = notify_work
+        self.stop_config: GoalStopConfig | None = None
         self.language = language
+
+    @property
+    def configured_attempt_limit(self) -> int | None:
+        """Return the attempt limit from the shared stop policy."""
+        return self.stop_config.max_attempts if self.stop_config is not None else None
 
     @property
     def language(self) -> str:
@@ -206,26 +223,56 @@ class GoalManager:
             if record is None:
                 return None
             if record.status in (GoalStatus.PAUSED, GoalStatus.BLOCKED):
-                # While paused, hosts freeze on time_used_seconds. If an attempt
-                # kept running, active_started_at still tracks that segment—
-                # fold it into time_used here so becoming ACTIVE jumps the
-                # displayed total. Idle pause (no open clock) is a no-op.
                 in_flight = self._has_in_flight_goal_attempt(record)
-                record.settle_active_time(keep_active=False)
-                record.status = GoalStatus.ACTIVE
-                record.start_timing()
-                # Idle / BLOCKED resume bumps revision and may ensure a new
-                # attempt (generation token). If the same attempt is still
-                # running, keep the revision so its assessment can commit and
-                # do not queue a duplicate round.
-                record.touch(bump_revision=not in_flight)
-                self._store.save(record)
-                await self._commit_store_locked()
-                if self._has_output_stream():
-                    if not in_flight:
-                        self._ensure_goal_work_locked(record)
-                    self._emit_goal_updated_locked(record)
+                if not in_flight and self._attempt_limit_reached(record):
+                    return record.copy_for_response()
+                await self._resume_locked(record, in_flight=in_flight)
             return record.copy_for_response()
+
+    async def extend_attempts_and_resume(
+        self,
+        *,
+        goal_id: str,
+        expected_revision: int,
+        additional_attempts: int,
+    ) -> GoalRecord:
+        """Grant a finite number of attempts to the same exhausted goal."""
+        if type(additional_attempts) is not int or additional_attempts < 1:
+            raise GoalOperationError(
+                operation="extend", code="invalid_attempts", message="additional_attempts must be a positive integer",
+            )
+        async with self._control_lock:
+            record = self._store.load()
+            if record is None or record.goal_id != goal_id or record.revision != expected_revision:
+                raise GoalOperationError(
+                    operation="extend", code="stale_goal", message="Goal changed before extension", goal=record,
+                )
+            limit = record.effective_attempt_limit(self.configured_attempt_limit)
+            if record.status is not GoalStatus.BLOCKED or limit is None or record.attempt_count < limit:
+                raise GoalOperationError(
+                    operation="extend", code="invalid_state", message="Goal attempt limit has not been exhausted",
+                    goal=record,
+                )
+            # Historical records can already be over their limit. Grant exactly
+            # the number of additional attempts the user asked for.
+            record.extended_attempt_limit = record.attempt_count + additional_attempts
+            record.last_stop_reason = None
+            await self._resume_locked(record, in_flight=False)
+            return record.copy_for_response()
+
+    async def _resume_locked(self, record: GoalRecord, *, in_flight: bool) -> None:
+        # Settle an open clock even if pause hid that segment from the UI.
+        record.settle_active_time(keep_active=False)
+        record.status = GoalStatus.ACTIVE
+        record.start_timing()
+        # Preserve an in-flight attempt's generation so its assessment can commit.
+        record.touch(bump_revision=not in_flight)
+        self._store.save(record)
+        await self._commit_store_locked()
+        if self._has_output_stream():
+            if not in_flight:
+                self._ensure_goal_work_locked(record)
+            self._emit_goal_updated_locked(record)
 
     async def clear(self) -> Optional[GoalRecord]:
         async with self._control_lock:
@@ -248,8 +295,8 @@ class GoalManager:
                 self._emit_event(InteractionEvent.goal_updated(None))
             return record.copy_for_response()
 
-    def ensure_active_goal_work_locked(self) -> bool:
-        """Ensure the current ACTIVE record has one queued/dequeued/active work.
+    async def ensure_active_goal_work_locked(self) -> bool:
+        """Queue work for the active goal or settle its exhausted idle record.
 
         The caller must hold the shared interaction control lock and must already
         have acquired an output stream.
@@ -257,7 +304,23 @@ class GoalManager:
         record = self._store.load()
         if record is None or record.status is not GoalStatus.ACTIVE:
             return False
+        if self._attempt_limit_reached(record):
+            if not self._has_in_flight_goal_attempt(record):
+                await self._block_exhausted_goal_locked(record)
+            return False
         return self._ensure_goal_work_locked(record)
+
+    async def _block_exhausted_goal_locked(self, record: GoalRecord) -> None:
+        """Persist attempt exhaustion before notifying the host."""
+        record.settle_active_time(keep_active=False)
+        record.status = GoalStatus.BLOCKED
+        record.last_stop_reason = "attempt_limit_exhausted"
+        record.touch()
+        self._event_manager.discard_goal_work(session_id=record.session_id, goal_id=record.goal_id)
+        self._store.save(record)
+        await self._commit_store_locked()
+        if self._has_output_stream():
+            self._emit_goal_updated_locked(record)
 
     async def begin_attempt(
         self,
@@ -269,6 +332,8 @@ class GoalManager:
         async with self._control_lock:
             record = self._store.load()
             if record is None or not self._matches_active(record, goal_id, revision):
+                return None
+            if self._attempt_limit_reached(record):
                 return None
             record.attempt_count += 1
             record.start_timing()
@@ -318,6 +383,12 @@ class GoalManager:
             record = self._store.load()
             if record is None or not self._matches_in_flight(record, goal_id, revision):
                 return None
+            if assessment.status is not GoalAssessmentStatus.COMPLETE and self._attempt_limit_reached(record):
+                assessment = replace(
+                    assessment,
+                    status=GoalAssessmentStatus.BLOCKED,
+                    stop_reason="attempt_limit_exhausted",
+                )
             record.last_assessment = assessment
             if assessment.status is GoalAssessmentStatus.COMPLETE:
                 record.settle_active_time(keep_active=False)
@@ -326,7 +397,7 @@ class GoalManager:
             elif assessment.status is GoalAssessmentStatus.BLOCKED:
                 record.settle_active_time(keep_active=False)
                 record.status = GoalStatus.BLOCKED
-                record.last_stop_reason = "blocked"
+                record.last_stop_reason = assessment.stop_reason or "blocked"
             elif record.status is GoalStatus.ACTIVE:
                 record.settle_active_time(keep_active=True)
             elif record.status is GoalStatus.PAUSED:
@@ -346,6 +417,8 @@ class GoalManager:
     def _ensure_goal_work_locked(self, record: GoalRecord) -> bool:
         if record.status is not GoalStatus.ACTIVE or not self._has_output_stream():
             return False
+        if self._attempt_limit_reached(record):
+            return False
         from openjiuwen.harness.prompts.sections.goal import build_goal_task_query
 
         work = RoundWorkItem.goal(
@@ -360,7 +433,19 @@ class GoalManager:
         return queued
 
     def _emit_goal_updated_locked(self, record: GoalRecord) -> None:
-        self._emit_event(InteractionEvent.goal_updated(record.to_dict()))
+        self._emit_event(InteractionEvent.goal_updated(self.snapshot(record)))
+
+    def snapshot(self, record: GoalRecord) -> dict[str, Any]:
+        """Project the effective limit without changing the persisted base limit."""
+        return snapshot_goal(record, self.configured_attempt_limit)
+
+    def is_attempt_limit_blocked(self, record: GoalRecord) -> bool:
+        """Recognize both current and older blocked records at their limit."""
+        return record.status is GoalStatus.BLOCKED and self._attempt_limit_reached(record)
+
+    def _attempt_limit_reached(self, record: GoalRecord) -> bool:
+        limit = record.effective_attempt_limit(self.configured_attempt_limit)
+        return limit is not None and record.attempt_count >= limit
 
     async def _commit_store_locked(self) -> None:
         commit = getattr(self._store, "commit", None)

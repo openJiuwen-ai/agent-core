@@ -687,6 +687,7 @@ class TeamAgent(BaseAgent):
             registry_getter=lambda: self._state.member_registry,
             leader_name_getter=lambda: ctx.team_spec.leader_member_name if ctx.team_spec else None,
             emit_blocked=self._stream_controller.emit_goal_blocked,
+            emit_updated=self._stream_controller.emit_goal_updated,
         )
 
     def note_user_input_delivered(self) -> None:

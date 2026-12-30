@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import Optional
 
 from openjiuwen.harness.goal.schema import (
@@ -80,6 +81,11 @@ class GoalEvaluator:
 
     def __init__(self, config: Optional[GoalStopConfig] = None) -> None:
         self._config = config or GoalStopConfig()
+
+    @property
+    def configured_attempt_limit(self) -> int | None:
+        """Return the base limit shared with the attempt admission gate."""
+        return self._config.max_attempts
 
     @property
     def strategy(self) -> GoalStopStrategy:
@@ -291,11 +297,11 @@ class GoalEvaluator:
         record: GoalRecord,
         assessment: GoalAssessment,
     ) -> GoalAssessment:
-        """Apply hard limits after assessment. Only CONTINUE can be overridden."""
-        if assessment.status is not GoalAssessmentStatus.CONTINUE:
+        """Record attempt exhaustion for any goal that still needs work."""
+        if assessment.status is GoalAssessmentStatus.COMPLETE:
             return assessment
 
-        effective_max = self._config.max_attempts or record.max_attempts
+        effective_max = record.effective_attempt_limit(self.configured_attempt_limit)
         effective_budget = self._config.token_budget or record.token_budget
 
         if effective_max is not None and record.attempt_count >= effective_max:
@@ -304,15 +310,19 @@ class GoalEvaluator:
                 record.attempt_count,
                 effective_max,
             )
+            if assessment.status is GoalAssessmentStatus.BLOCKED:
+                return replace(assessment, stop_reason="attempt_limit_exhausted")
             return GoalAssessment(
                 status=GoalAssessmentStatus.BLOCKED,
                 evidence=f"max_attempts_exhausted: {record.attempt_count}/{effective_max}",
+                stop_reason="attempt_limit_exhausted",
                 remaining_work=assessment.remaining_work,
                 next_instruction=assessment.next_instruction,
             )
 
         if (
-            effective_budget is not None
+            assessment.status is GoalAssessmentStatus.CONTINUE
+            and effective_budget is not None
             and record.token_usage.total_tokens >= effective_budget
         ):
             logger.info(
