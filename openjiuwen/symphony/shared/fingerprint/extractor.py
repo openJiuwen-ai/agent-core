@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from json_repair import loads as repair_json_loads
+from openjiuwen.core.common.safe_json_repair import safe_repair_loads
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.symphony.interfaces import SymphonyLLM
@@ -387,7 +387,7 @@ def _parse_json_object(content: str) -> dict[str, Any] | None:
         payload = json.loads(content)
     except json.JSONDecodeError:
         try:
-            payload = repair_json_loads(content)
+            payload = safe_repair_loads(content)
         except (TypeError, ValueError):
             return None
     return payload if isinstance(payload, dict) else None

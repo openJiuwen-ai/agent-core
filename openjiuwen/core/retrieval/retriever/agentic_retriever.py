@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, List, Literal, Optional, Tuple
 
-from json_repair import repair_json
+from openjiuwen.core.common.safe_json_repair import safe_repair_json
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -357,7 +357,7 @@ class AgenticRetriever(Retriever):
 
         # Parse JSON response
         try:
-            response_json = repair_json(response, return_objects=True)
+            response_json = safe_repair_json(response, return_objects=True)
             if not isinstance(response_json, dict):
                 logger.warning(f"[Agentic] Rewrite response JSON is not an object: {response_json}")
                 return None
@@ -400,7 +400,7 @@ class AgenticRetriever(Retriever):
             return []
 
         try:
-            response_json = repair_json(response, return_objects=True)
+            response_json = safe_repair_json(response, return_objects=True)
             if not isinstance(response_json, list):
                 logger.warning(f"[Agentic] Read response JSON is not a list: {response_json}")
                 return []

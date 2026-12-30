@@ -5,7 +5,7 @@ import asyncio
 import os
 from typing import Any, List, Dict
 
-from json_repair import repair_json
+from openjiuwen.core.common.safe_json_repair import safe_repair_json
 from pyoxigraph import Store, RdfFormat, NamedNode
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -262,7 +262,7 @@ Passage:
             if content.startswith("```"):
                 content = "\n".join(content.split("\n")[1:-1])
 
-            parsed = repair_json(content, return_objects=True)
+            parsed = safe_repair_json(content, return_objects=True)
 
             if not isinstance(parsed, dict):
                 return [], False
@@ -430,7 +430,7 @@ Passage:
                 content = "\n".join(lines[1:-1]) if len(lines) > 2 else content
 
             try:
-                parsed = repair_json(content, return_objects=True)
+                parsed = safe_repair_json(content, return_objects=True)
             except Exception as e:
                 logger.error("Failed to parse triples from content: %s. Content: %s", e, content[:200])
                 return [], False

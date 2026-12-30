@@ -11,7 +11,7 @@ from collections import defaultdict
 from typing import Any, List
 
 import json
-from json_repair import repair_json
+from openjiuwen.core.common.safe_json_repair import safe_repair_json
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
@@ -462,7 +462,7 @@ You are given the following extracted Triples:
                 content = "\n".join(lines[1:-1]) if len(lines) > 2 else content
 
             try:
-                parsed = repair_json(content, return_objects=True)
+                parsed = safe_repair_json(content, return_objects=True)
             except Exception as e:
                 logger.error("Failed to parse triples from content: %s. Content: %s", e, content[:200])
                 return [], False
