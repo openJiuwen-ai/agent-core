@@ -13,7 +13,8 @@ import re
 from threading import Lock
 from typing import Any
 
-from openjiuwen.core.common.logging import logger as common_logger
+from openjiuwen.core.common.logging import LogManager, logger as common_logger
+from openjiuwen.core.common.logging.log_config import log_config
 from openjiuwen.core.common.logging.browser_context import is_browser_agent_log_context
 
 
@@ -33,13 +34,15 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return value.strip().lower() not in _FALSE_VALUES
 
 
-def _get_level() -> int:
-    level_name = os.getenv("OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL", "INFO")
-    return getattr(logging, level_name.strip().upper(), logging.INFO)
+def _log_settings() -> dict[str, Any]:
+    return log_config.get_custom_config("browser_agent", backend="default")
 
 
-def _default_log_path() -> Path:
-    return Path.cwd() / "logs" / "browser_agent.log"
+def _get_level(settings: dict[str, Any]) -> int:
+    level_name = os.getenv("OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL")
+    if level_name is None:
+        return settings["level"]
+    return getattr(logging, level_name.strip().upper(), settings["level"])
 
 
 def get_browser_agent_log_path() -> Path | None:
@@ -50,9 +53,15 @@ def get_browser_agent_log_path() -> Path | None:
     setup. Set OPENJIUWEN_BROWSER_AGENT_LOG_FILE to one of
     0/false/no/off/none/null/- to disable the dedicated file.
     """
+    return _resolve_log_path()
+
+
+def _resolve_log_path(settings: dict[str, Any] | None = None) -> Path | None:
     configured = os.getenv("OPENJIUWEN_BROWSER_AGENT_LOG_FILE")
     if configured is None:
-        return _default_log_path().resolve()
+        if settings is None:
+            settings = _log_settings()
+        return Path(settings["log_file"]).resolve()
 
     configured = configured.strip()
     if configured.lower() in _DISABLE_VALUES:
@@ -70,8 +79,15 @@ def get_browser_agent_logger() -> logging.Logger:
     OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON=1 to also mirror browser logs
     to the normal combined logger.
     """
+    browser_logger, _ = _configure_browser_logger()
+    return browser_logger
+
+
+def _configure_browser_logger() -> tuple[logging.Logger, Path | None]:
+    settings = _log_settings()
+    level = _get_level(settings)
     browser_logger = logging.getLogger(_BROWSER_LOGGER_NAME)
-    browser_logger.setLevel(_get_level())
+    browser_logger.setLevel(level)
 
     mirror_common = _env_bool(
         "OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON",
@@ -79,39 +95,42 @@ def get_browser_agent_logger() -> logging.Logger:
     )
     browser_logger.propagate = mirror_common
 
-    log_path = get_browser_agent_log_path()
+    log_path = _resolve_log_path(settings)
+    lock_on_log_file = settings.get("lock_on_log_file", False)
+    log_lock_dir = settings.get("log_lock_dir")
     with _LOCK:
         current_handler = None
+        file_settings = (
+            log_path, settings["max_bytes"], settings["backup_count"], settings["lock_path"],
+            log_lock_dir, lock_on_log_file,
+        )
         for handler in list(browser_logger.handlers):
             if getattr(handler, _BROWSER_HANDLER_MARKER, False):
-                if (current_handler is None and log_path is not None
-                        and getattr(handler, "baseFilename", None) == str(log_path)):
+                if current_handler is None and getattr(handler, "_browser_log_settings", None) == file_settings:
                     current_handler = handler
                     continue
                 browser_logger.removeHandler(handler)
                 handler.close()
 
         if current_handler is not None:
-            current_handler.setLevel(_get_level())
-            return browser_logger
+            current_handler.setLevel(level)
+            return browser_logger, log_path
 
         if log_path is None:
-            return browser_logger
+            return browser_logger, None
 
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        file_handler = logging.FileHandler(
+        file_handler = LogManager.create_file_handler(
             log_path,
-            mode="a",
-            encoding="utf-8",
+            level=level,
+            max_bytes=settings["max_bytes"],
+            backup_count=settings["backup_count"],
+            lock_path=settings["lock_path"],
+            log_lock_dir=log_lock_dir,
+            lock_on_log_file=lock_on_log_file,
+            formatter=logging.Formatter("%(asctime)s | browser_agent | %(levelname)s | %(message)s"),
         )
         setattr(file_handler, _BROWSER_HANDLER_MARKER, True)
-        file_handler.setLevel(_get_level())
-        file_handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s | browser_agent | %(levelname)s | %(message)s"
-            )
-        )
+        setattr(file_handler, "_browser_log_settings", file_settings)
         browser_logger.addHandler(file_handler)
 
         if not getattr(browser_logger, _BROWSER_LOG_ANNOUNCED_MARKER, False):
@@ -121,30 +140,30 @@ def get_browser_agent_logger() -> logging.Logger:
             )
             setattr(browser_logger, _BROWSER_LOG_ANNOUNCED_MARKER, True)
 
-    return browser_logger
+    return browser_logger, log_path
 
 
 def browser_agent_log_info(message: str, *args: Any) -> None:
-    browser_logger = get_browser_agent_logger()
+    browser_logger, log_path = _configure_browser_logger()
     browser_logger.info(message, *args)
 
-    if get_browser_agent_log_path() is None:
+    if log_path is None:
         common_logger.info(message, *args)
 
 
 def browser_agent_log_warning(message: str, *args: Any) -> None:
-    browser_logger = get_browser_agent_logger()
+    browser_logger, log_path = _configure_browser_logger()
     browser_logger.warning(message, *args)
 
-    if get_browser_agent_log_path() is None:
+    if log_path is None:
         common_logger.warning(message, *args)
 
 
 def browser_agent_log_error(message: str, *args: Any) -> None:
-    browser_logger = get_browser_agent_logger()
+    browser_logger, log_path = _configure_browser_logger()
     browser_logger.error(message, *args)
 
-    if get_browser_agent_log_path() is None:
+    if log_path is None:
         common_logger.error(message, *args)
 
 

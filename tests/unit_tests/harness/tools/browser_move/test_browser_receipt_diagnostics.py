@@ -86,6 +86,9 @@ def test_completed_read_wait_receipt_does_not_keep_an_attempt_stage():
 
 def test_browser_logging_appends_on_reopen_and_retargets_without_leaking_to_previous_file(tmp_path, monkeypatch):
     monkeypatch.setattr(browser_logging, '_BROWSER_LOGGER_NAME', 'isolated-browser-test')
+    monkeypatch.setenv('OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL', 'INFO')
+    settings = {**browser_logging._log_settings(), 'lock_on_log_file': True}
+    monkeypatch.setattr(browser_logging, '_log_settings', lambda: settings)
     logger = logging.getLogger('isolated-browser-test')
     first, second = tmp_path / 'baseline.log', tmp_path / 'new-run.log'
     first.write_text('frozen baseline\n', encoding='utf-8')
@@ -102,6 +105,7 @@ def test_browser_logging_appends_on_reopen_and_retargets_without_leaking_to_prev
         assert 'after process reopen' in first.read_text(encoding='utf-8')
         assert 'isolated new run' not in first.read_text(encoding='utf-8')
         assert 'isolated new run' in second.read_text(encoding='utf-8')
+        assert not list(tmp_path.rglob('*.lock'))
         monkeypatch.setenv('OPENJIUWEN_BROWSER_AGENT_LOG_FILE', 'off')
         browser_logging.get_browser_agent_logger().info('disabled event')
         assert 'disabled event' not in second.read_text(encoding='utf-8')
@@ -113,6 +117,7 @@ def test_browser_logging_appends_on_reopen_and_retargets_without_leaking_to_prev
 
 def test_logging_removes_stale_owned_handlers_even_after_finding_current_handler(tmp_path, monkeypatch):
     monkeypatch.setattr(browser_logging, '_BROWSER_LOGGER_NAME', 'isolated-browser-handlers')
+    monkeypatch.setenv('OPENJIUWEN_BROWSER_AGENT_LOG_LEVEL', 'INFO')
     current_path, old_path = tmp_path / 'current.log', tmp_path / 'previous.log'
     monkeypatch.setenv('OPENJIUWEN_BROWSER_AGENT_LOG_FILE', str(current_path))
     logger = browser_logging.get_browser_agent_logger()

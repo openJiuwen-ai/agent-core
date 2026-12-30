@@ -55,7 +55,7 @@ class Callbacks:
         pass
 
     def on_train_end(self, agent: BaseAgent, progress: Progress, eval_info: List[EvaluatedCase]) -> None:
-        """Training end."""
+        """Training end; eval_info is the last validation evaluation of the returned agent."""
         pass
 
     def on_train_epoch_begin(self, agent: BaseAgent, progress: Progress) -> None:
@@ -63,5 +63,17 @@ class Callbacks:
         pass
 
     def on_train_epoch_end(self, agent: BaseAgent, progress: Progress, eval_info: List[EvaluatedCase]) -> None:
-        """Single epoch training ends (best_score updated / parameters written back)."""
+        """
+        Single epoch training ends (best_score updated / parameters written back).
+        eval_info is the last validation evaluation of the version the agent now holds.
+        """
+        pass
+
+    def on_update_rejected(
+        self, agent: BaseAgent, progress: Progress, eval_info: List[EvaluatedCase], reason: str
+    ) -> None:
+        """
+        Admission rejected everything proposed this epoch; the agent already holds the kept version again.
+        eval_info is the rejected proposal's validation evaluation (the highest scoring one of several).
+        """
         pass

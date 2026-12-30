@@ -2,7 +2,7 @@
 
 新 F 直接平铺于仓库根 `.agents/agent-docs/feature-impl/`，使用 `F_YYYYMMDD_HHMM_<topic>.md`（Asia/Singapore 创建分钟）；存量 F 在对应迁移批次前保留原位置、编号和入口。现行建档遵循根 `AGENTS.md`，原有关系声明保持。
 
-现有 `features/` 及业务目录中的 F 在对应迁移批次前保留原稿、旧路径和阅读入口，维护旧稿不强制迁移或重编号。迁移时保持稳定 ID、署名／邮箱、原时间精度和原 designs／modules／files，固定原 Git 路径、revision／blob／SHA256 并建立直接迁移映射。本文现有历史 F 链接仍指向实际旧位置；新目录不推断 D 所属、双链或模块关系。
+受管 F 由 `.agents/agent-docs/feature-impl/INDEX.md` 导航，原稿通过迁移映射和固定 Git 版本追溯。业务目录中的 F 保留原路径、编号和阅读入口。
 
 
 `openjiuwen.harness` 编码智能体框架。构建在 core 原语（`ReActAgent` / `AgentRail` / `Runner` /
@@ -153,7 +153,7 @@ harness/
    API 形态变化时同步修订 `.agents/agent-docs/specs/harness/S_NN_<slug>.md`；新规约 = 新 spec 文件（编号 = 目录内
    现有最大号 + 1）。
 3. **双向同步：读到与代码不一致的描述必须当场修文档**。在本模块任何一份 `AGENTS.md` /
-   `.agents/agent-docs/specs/harness/S_*` / `.agents/agent-docs/features/harness/F_*` 里读到的接口名、枚举值、truth table 行数、文件路径、
+   `.agents/agent-docs/specs/harness/S_*` / `.agents/agent-docs/feature-impl/F_*` 里读到的接口名、枚举值、truth table 行数、文件路径、
    不变量只要与当前代码不符，**不要**把过时表述当作新约束执行、也不要原样转述给用户；先
    `grep` 代码、以代码为准刷新文档，在同一次改动里落地。`AGENTS.md` 里每条点名了"X 个分支 /
    Y 路 dispatch / Z 方法"的句子都是契约的一部分。**更新目标是 `AGENTS.md`，不是 `CLAUDE.md`**。
@@ -177,11 +177,11 @@ harness/
 footer 用 `Refs: #<issue>` 格式关联 issue。issue 号若无法从当前上下文明确，必须先询问用户，
 不要臆造或留空。
 
-涉及 `.agents/agent-docs/features/harness/F_*` / `.agents/agent-docs/specs/harness/S_*` 文档更新的特性改动，**特性代码、测试代码、文档拆
+涉及 `.agents/agent-docs/feature-impl/F_*` / `.agents/agent-docs/specs/harness/S_*` 文档更新的特性改动，**特性代码、测试代码、文档拆
 成三个连续提交**（`feat(harness)` → `test(harness)` → `docs(harness)`），细则见上文「设计文档
 归档与双向同步」约束 #1。
 
-新 F 文档直接放 `.agents/agent-docs/feature-impl/`，模块以 frontmatter modules 标注；历史记录继续通过原索引定位，迁移完成后使用 feature-impl/INDEX.md。作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 自动同步索引。
+受管 F 直接放 `.agents/agent-docs/feature-impl/`，通过该目录的 `INDEX.md` 定位。模块以 frontmatter modules 标注，作者使用 Git author，F/B 声明关联 designs，修改后按根 AGENTS.md 同步索引。
 
 ## 工具执行环境
 

@@ -792,7 +792,7 @@ run_background 结束（成功 / 异常）                      # async_tools.py
 
 ### 实际实现
 
-已交付。仓库：`agent-core`；PR [#1770](https://gitcode.com/openJiuwen/agent-core/pull/1770)；commit `d41b38c3269a9407cd8a6c9fa6728a7c9b71a6f2`。
+已交付。仓库：`agent-core`；PR [#1770](https://gitcode.com/openJiuwen/agent-core/pull/1770)；[commit `d41b38c3269a9407cd8a6c9fa6728a7c9b71a6f2`](../../../feature-impl/F_20260626_native-harness-async-tool-framework.md)。
 
 ### 与设计的偏差
 
@@ -808,6 +808,7 @@ run_background 结束（成功 / 异常）                      # async_tools.py
 
 ## 13. 参考与关联设计
 
+- [F_47_swarmflow-concurrency-governor](../../../feature-impl/F_20260626_swarmflow-concurrency-governor.md)
 - agent-core：`openjiuwen/agent_teams/workflow/AGENTS.md`（Swarmflow 编排铁律）
 - agent-core：`docs/specs/S_18_swarmflow-engine-and-worker.md`（engine + worker 契约）
 - agent-core：`docs/specs/S_20_native-harness-async-tool-framework.md`（AsyncTool 框架）

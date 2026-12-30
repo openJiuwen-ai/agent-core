@@ -2,7 +2,7 @@
 
 从 team 公共入口验证 Goal 模式（`LeaderSpec.goal` / `TeamAgentSpec.member_goal`）。配套设计与实施归档：
 `.agents/agent-docs/designs/active/D-20261110-1903-team-goal-mode/` 与
-`.agents/agent-docs/features/F_20261110_1922_team-goal-mode.md`。
+`.agents/agent-docs/feature-impl/F_20261110_1922_team-goal-mode.md`。
 
 ## 这套 E2E 是什么
 

@@ -5,7 +5,7 @@ import uuid
 from enum import Enum
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from openjiuwen.core.session.checkpointer.checkpointer import CheckpointerConfig
 
@@ -70,13 +70,20 @@ class DistributedConfig(BaseModel):
 class RunnerConfig(BaseModel):
     """Runner Global Configuration"""
 
-    distributed_mode: bool = True
+    distributed_mode: bool = False
     distributed_config: Optional[DistributedConfig] = Field(default_factory=DistributedConfig)
     env_prefix: str = ""
     instance_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     checkpointer_config: Optional[CheckpointerConfig] = None
     enable_session_controller: bool = False
     enable_a2a: bool = False
+
+    @model_validator(mode="after")
+    def _check_a2a_needs_distributed(self):
+        """A2A server is created inside AgentAdapter, which only exists in distributed mode."""
+        if self.enable_a2a and not self.distributed_mode:
+            raise ValueError("enable_a2a requires distributed_mode=True; A2A server only starts in distributed mode")
+        return self
 
     def agent_topic_template(self) -> str:
         """Get single_agent topic template with environment prefix"""

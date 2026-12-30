@@ -4,7 +4,7 @@
 from openjiuwen.core.graph.pregel.base import Interrupt, GraphInterrupt
 from openjiuwen.core.graph.pregel.builder import PregelBuilder
 from openjiuwen.core.graph.pregel.config import PregelConfig
-from openjiuwen.core.graph.pregel.constants import TASK_STATUS_INTERRUPT, START, END, MAX_RECURSIVE_LIMIT
+from openjiuwen.core.graph.pregel.constants import TASK_STATUS_INTERRUPT, START, END, MAX_RECURSIVE_LIMIT, IS_MAIN
 from openjiuwen.core.graph.pregel.engine import Pregel
 
 __all__ = [
@@ -15,6 +15,7 @@ __all__ = [
     "Interrupt",
     "TASK_STATUS_INTERRUPT",
     "MAX_RECURSIVE_LIMIT",
+    "IS_MAIN",
     "START",
     "END"
 ]

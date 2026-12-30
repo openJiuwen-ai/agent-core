@@ -63,6 +63,7 @@ def call_signature(
     opts: dict,
     json_schema: dict | None,
     history: Sequence[dict] | None = None,
+    instructions: str | None = None,
 ) -> str:
     """SHA-256 over the call's *content* (prompt + identity opts + schema [+ history]).
 
@@ -79,6 +80,11 @@ def call_signature(
     and silently skip the worktree the caller now asked for.
 
     ``agent_template`` likewise participates only when set: the same prompt run by two experts is two calls.
+
+    ``instructions`` participates **only when non-empty** (matching how the
+    session backend appends ``state.instructions`` to the system prompt):
+    changing a session's instructions invalidates its cached turns on resume,
+    while omitting them preserves legacy signatures.
     """
     identity = {k: opts.get(k) for k in ("label", "phase", "model")}
     if opts.get("isolation"):
@@ -91,6 +97,8 @@ def call_signature(
         identity["effort"] = opts["effort"]
     if opts.get("agent_template"):
         identity["agent_template"] = opts["agent_template"]
+    if instructions:
+        identity["instructions"] = instructions
     parts = [
         prompt,
         json.dumps(identity, sort_keys=True, ensure_ascii=False),

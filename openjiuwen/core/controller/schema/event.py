@@ -26,8 +26,8 @@ class EventType(str, Enum):
     - FOLLOW_UP: Follow-up event for continuing task loop
     """
     INPUT = "input"
-    TASK_INTERACTION = "task_interaction",
-    TASK_COMPLETION = "task_completion",
+    TASK_INTERACTION = "task_interaction"
+    TASK_COMPLETION = "task_completion"
     TASK_FAILED = "task_failed"
     FOLLOW_UP = "follow_up"
 

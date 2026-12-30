@@ -61,3 +61,16 @@ def test_swarmflow_md_documents_vote_contract_and_helper_import():
         # commented `from swarmflow import ...` line) instead of one literal
         # string, so a re-worded commented import cannot slip past the check.
         assert re.search(r"(?m)^\s*#\s*from\s+swarmflow\s+import", desc) is None
+
+
+@pytest.mark.parametrize("lang", ["cn", "en"])
+def test_swarmflow_description_documents_expert_options_and_external_runtime(lang):
+    """The rendered tool description teaches valid expert call syntax."""
+    desc = make_translator(lang)("swarmflow")
+    assert "`options.agent_template`" in desc
+    assert 'await agent(prompt, options={"agent_template": "ux-designer"})' in desc
+    assert 'agent_session(options={"agent_template": "ux-designer"})' in desc
+    assert "TypeError" in desc
+    assert "external_cli_agents" in desc
+    assert "claudecode" in desc
+    assert "codex" in desc

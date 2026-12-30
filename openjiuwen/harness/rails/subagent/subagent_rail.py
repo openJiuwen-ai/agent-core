@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import TYPE_CHECKING, Callable, Collection, List, Optional
 
 from openjiuwen.core.common.logging import logger
@@ -20,7 +21,11 @@ from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_capabiliti
 )
 from openjiuwen.harness.tools.subagent._control_registry import release_all_subagent_controls
 from openjiuwen.harness.tools.subagent.subagent_tools import SubagentListTool, build_subagent_tools
-from openjiuwen.harness.tools.subagent.task_tool import BROWSER_PARENT_QUERY_STATE_KEY, EXECUTION_DEADLINE_STATE_KEY
+from openjiuwen.harness.tools.subagent.task_tool import (
+    BROWSER_PARENT_QUERY_STATE_KEY,
+    BROWSER_PARENT_TURN_STATE_KEY,
+    EXECUTION_DEADLINE_STATE_KEY,
+)
 
 if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
@@ -92,9 +97,13 @@ class SubagentRail(DeepAgentRail):
         if ctx.session is not None:
             value = deadline if isinstance(deadline, (int, float)) and deadline > 0 else None
             query = getattr(ctx.inputs, "query", None)
+            # A tool callback may run outside the usage context. Give every
+            # parent invocation a boundary even when the user repeats the text.
+            invocation_id = getattr(ctx.inputs, "invocation_id", None)
             ctx.session.update_state({
                 EXECUTION_DEADLINE_STATE_KEY: value,
                 BROWSER_PARENT_QUERY_STATE_KEY: query if isinstance(query, str) else None,
+                BROWSER_PARENT_TURN_STATE_KEY: str(invocation_id or "").strip() or uuid.uuid4().hex,
             })
 
     def _async_mode(self) -> bool:

@@ -68,9 +68,11 @@ from openjiuwen.core.foundation.llm import (
 )
 from openjiuwen.core.foundation.llm.model_clients import uses_responses_api
 from openjiuwen.core.foundation.llm.schema.config import (
+    LLMApiMode,
     ModelClientConfig,
     ModelRequestConfig,
 )
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
@@ -158,6 +160,9 @@ _IMAGE_INPUT_SCAN_MAX_DEPTH = 8
 # it answers (multimodal item ``"keep_in_context": False``).
 _IMAGE_PARTS_SHOWN_ONCE_METADATA = "_openjiuwen_image_parts_shown_once"
 _IMAGE_SHOWN_ONCE_NOTE = "This image was shown once and is no longer attached."
+# Key under which a tool image item (a copy) carries the id of the call that made it,
+# also while it waits for the paused calls of its turn.
+_TOOL_CALL_ID_ITEM_KEY = "_openjiuwen_tool_call_id"
 # Above this, the per-stage breakdown of invoke preparation is reported at INFO
 # so a slow start shows up without having to enable debug logging. Preparation
 # loads interruption state and builds the prompt, which is normal work worth a
@@ -540,6 +545,7 @@ class ReActAgentConfig(BaseModel):
         verify_ssl: bool = True,
         *,
         ssl_cert: str | None = None,
+        api_mode: Optional[Union[LLMApiMode, str]] = None,
     ) -> "ReActAgentConfig":
         """Configure model client for LLM initialization
 
@@ -553,6 +559,8 @@ class ReActAgentConfig(BaseModel):
             model_name: Model name
             verify_ssl: Whether to verify SSL (default True)
             ssl_cert: Optional CA bundle path for verified HTTPS connections.
+            api_mode: The API the model is called through: "chat_completions",
+                "responses" or "anthropic_messages". Unset means Chat Completions.
 
         Returns:
             self (supports chaining)
@@ -569,6 +577,7 @@ class ReActAgentConfig(BaseModel):
             verify_ssl=verify_ssl,
             ssl_cert=ssl_cert,
             custom_headers=self.custom_headers,
+            api_mode=api_mode,
         )
         if self.model_config_obj is None:
             self.model_config_obj = ModelRequestConfig(model_name=model_name)
@@ -2877,8 +2886,12 @@ class ReActAgent(BaseAgent):
         user message must not come between the tool messages of one turn.
         """
         image_items = ctx.extra.pop(DEFERRED_TOOL_IMAGES_KEY, None) or []
-        for tool_result, _ in results:
-            image_items.extend(self._iter_multimodal_image_items(tool_result))
+        for tool_result, tool_message in results:
+            call_id = getattr(tool_message, "tool_call_id", None)
+            image_items.extend(
+                {**item, _TOOL_CALL_ID_ITEM_KEY: call_id} if call_id else item
+                for item in self._iter_multimodal_image_items(tool_result)
+            )
         # The handler writes the literal boolean True; compare strictly so a
         # context that is not a real AgentCallbackContext (extra is not a
         # dict) cannot read as paused and leak the journal past the batch.
@@ -2916,6 +2929,7 @@ class ReActAgent(BaseAgent):
         content: List[dict[str, Any]] = []
         loaded_paths: List[str] = []
         shown_once: set[int] = set()
+        call_ids: dict[int, str] = {}
 
         for item in image_items:
             source = str(item.get("source") or "tool")
@@ -2936,6 +2950,8 @@ class ReActAgent(BaseAgent):
             }
             if item.get("keep_in_context") is False:
                 shown_once.add(id(image_part))
+            if item.get(_TOOL_CALL_ID_ITEM_KEY):
+                call_ids[id(image_part)] = str(item[_TOOL_CALL_ID_ITEM_KEY])
             content.append(image_part)
 
         if not content:
@@ -2957,6 +2973,11 @@ class ReActAgent(BaseAgent):
             metadata[_IMAGE_PARTS_SHOWN_ONCE_METADATA] = [
                 index for index, part in enumerate(content) if id(part) in shown_once
             ]
+        if call_ids:
+            # The request builder uses it to show each image with its call (see responses_tool_images).
+            metadata[OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA] = {
+                str(index): call_ids[id(part)] for index, part in enumerate(content) if id(part) in call_ids
+            }
         return UserMessage(content=content, metadata=metadata)
 
     @staticmethod

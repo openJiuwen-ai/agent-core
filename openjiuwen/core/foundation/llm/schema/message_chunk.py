@@ -323,10 +323,19 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                 if existing.type == "function" and existing.id == incoming.id:
                     return position
 
-        # No index or id match: an id-less fragment continues the last call,
+        # No index or id match through the provider's index. When both sides
+        # know their index, the index decides: a differing index means the
+        # provider started another call, so the fragment must not fold into
+        # the last one. Otherwise an id-less fragment continues the last call,
         # which is the pre-index behavior. A fragment that carries a new id
         # starts a new call.
         last = calls[-1]
+        if (
+                incoming.provider_index is not None
+                and last.provider_index is not None
+                and incoming.provider_index != last.provider_index
+        ):
+            return None
         if last.type == "function" and (not incoming.id or not last.id):
             return len(calls) - 1
         return None

@@ -20,12 +20,14 @@ team.<team_name>
 
 | Span | 说明 |
 |------|------|
-| `team.<team_name>` | 一次团队运行的根 Span，承载团队上下文和成员、消息事件 |
+| `team.<team_name>` | 一个用户轮次的根 Span，承载团队上下文和成员、消息事件 |
 | `agent.<member_name>` | Leader 或 Teammate 的执行区间 |
 | `llm.call` | 模型请求、响应、Token 用量和首 Token 延迟 |
 | `llm.reasoning` | 模型返回的 reasoning 内容与耗时 |
 | `tool.<tool_name>` | 工具调用参数、结果、错误和耗时 |
 | `task.<task_id>` | 团队任务从创建到状态迁移的区间 |
+
+在团队空闲的轮次边界，每个用户轮次使用独立的 `team.<team_name>` 根 Span，结束后按 session 收尾并刷新导出；仍在运行中的 Team 收到后续输入时沿用当前根 Span。外部请求身份写入 `openjiuwen.gateway.request_id`（Team 根 Span 同时在 `openjiuwen.request.id` 写入同一值），并写入 `openjiuwen.run.id` 与请求路由可得时的 `enduser.id`；Agent、Tool、LLM 与 trajectory context Span 复制 `openjiuwen.gateway.request_id`、`openjiuwen.run.id` 与 `enduser.id`。LLM Span 的 `openjiuwen.request.id` 保留内部 call id 兼容语义，内部 call id 另写 `openjiuwen.llm.request.id`。
 
 ## 安装依赖
 
@@ -172,12 +174,12 @@ config = ObservabilityConfig(
 
 ## Trace 收尾
 
-正常使用 Runner 时，团队生命周期会自动收尾。直接操作底层团队运行时或实现自定义 Host 时，可以显式结束指定团队的 Trace：
+正常使用 Runner 时，团队生命周期会在每个用户轮次结束时自动收尾。直接操作底层团队运行时或实现自定义 Host 时，可以显式结束指定团队当前轮次的 Trace：
 
 ```python
 from openjiuwen.agent_teams.observability import finalize_team_trace
 
-finalize_team_trace("review_team")
+finalize_team_trace("review_team", session_id="demo_session")
 ```
 
 进程退出前仍需调用 `shutdown_observability()`。它会注销回调、关闭未完成 Span、刷新 exporter 并关闭 Provider。不要在每轮任务后重复初始化和关闭全局 Provider；在应用启动和退出阶段各调用一次。

@@ -64,7 +64,12 @@ class SandboxLauncherConfig(BaseModel):
     )
     idle_ttl_seconds: Optional[int] = Field(
         default=None,
-        description="Evict idle sandbox after this TTL (seconds). Idle eviction always deletes, regardless of on_stop.",
+        description=(
+            "Idle timeout in seconds. For jiuwenbox / jiuwenbox-conch this value is written to "
+            "the Box root policy and idle sandboxes are reclaimed by the Box reaper; the gateway "
+            "does not delete those sandboxes. For other sandbox types the gateway evicts idle "
+            "sandboxes after this TTL and always deletes, regardless of on_stop."
+        ),
     )
     extra_params: Dict[str, Any] = Field(default_factory=dict,
                                          description="Arbitrary parameters to pass to the launcher.")

@@ -339,6 +339,7 @@ def build_browser_worker_agent(
     artifacts_subdir: str = "artifacts",
     tool_result_observer: ToolResultObserver | None = None,
     allowed_tool_names: Optional[Iterable[str]] = None,
+    api_mode: str | None = None,
 ) -> ReActAgent:
     resolved_allowed_tool_names = (
         CORE_BROWSER_TOOL_NAMES
@@ -368,6 +369,7 @@ def build_browser_worker_agent(
             api_key=api_key,
             api_base=api_base,
             model_name=model_name,
+            api_mode=api_mode,
         )
         .configure_max_iterations(max_steps)
         .configure_prompt_template(

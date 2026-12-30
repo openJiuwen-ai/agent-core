@@ -5,9 +5,8 @@ The copy+truncate rollover must never truncate the active log when the
 backup copy failed: truncating anyway destroys the only remaining copy of
 that segment (e.g. ENOSPC while copying).
 
-The handler is also shared by processes that append to the same file:
-rotation is serialized with a lock file, and what other processes appended
-while the backup was copied is kept in the backup.
+Appends are serialized with the snapshot and truncate so the next writer
+appends to the fresh file.
 """
 
 import logging
@@ -15,6 +14,8 @@ import os
 import shutil
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import portalocker
@@ -52,6 +53,43 @@ def _read(path: str) -> str:
         return f.read()
 
 
+def _archives(log_file: str) -> list[Path]:
+    active = Path(log_file)
+    return sorted(active.parent.glob(f"{active.stem}_*{active.suffix}"))
+
+
+def _only_archive(log_file: str) -> Path:
+    archive, = _archives(log_file)
+    return archive
+
+
+def test_centralized_locks_are_created_on_first_write_and_distinguish_same_named_files(tmp_path):
+    lock_dir = tmp_path / "log-locks"
+    file = tmp_path / "server" / "runtime.log"
+    first = _make_handler(str(file), log_lock_dir=lock_dir)
+    same_file = _make_handler(str(file.parent / ".." / "server" / "runtime.log"), log_lock_dir=lock_dir)
+    second = _make_handler(str(tmp_path / "worker" / file.name), log_lock_dir=lock_dir)
+    try:
+        assert not lock_dir.exists()
+        assert first.lock_file == same_file.lock_file
+        assert first.lock_file != second.lock_file
+
+        record = logging.LogRecord("runtime", logging.WARNING, __file__, 1, "first line", (), None)
+        first.handle(record)
+        first.doRollover()
+        assert _read(_only_archive(str(file))) == "first line\n"
+        assert list(lock_dir.glob("*.lock")) == [Path(first.lock_file)]
+
+        second.handle(record)
+        assert _read(second.baseFilename) == "first line\n"
+        assert set(lock_dir.glob("*.lock")) == {Path(first.lock_file), Path(second.lock_file)}
+        assert not list(tmp_path.glob("*/runtime.log*.write.lock"))
+    finally:
+        first.close()
+        same_file.close()
+        second.close()
+
+
 class TestRolloverKeepsActiveLogWhenBackupCopyFails:
     def test_truncation_skipped_when_copy_fails(self, log_file):
         """A failed backup copy must leave the active file intact."""
@@ -83,8 +121,7 @@ class TestRolloverKeepsActiveLogWhenBackupCopyFails:
 
             with open(log_file, "r", encoding="utf-8") as f:
                 assert f.read() == "", "active log is truncated after a successful copy"
-            backup = log_file + ".1"
-            assert os.path.exists(backup)
+            backup = _only_archive(log_file)
             with open(backup, "r", encoding="utf-8") as f:
                 assert f.read() == "y" * 50
         finally:
@@ -167,26 +204,39 @@ class TestRolloverRetryThrottle:
 
 
 class TestRotationSharedWithOtherProcesses:
-    def test_lines_appended_during_copy_stay_in_backup(self, log_file):
-        """Lines another process appended while the backup was copied are not lost."""
+    def test_appender_waits_until_snapshot_is_truncated(self, log_file):
         handler = _make_handler(log_file)
+        peer = _make_handler(log_file)
         real_copy2 = shutil.copy2
+        entered = threading.Event()
+        finished = threading.Event()
 
-        def copy_then_other_process_appends(source, target):
+        def append():
+            entered.set()
+            peer.emit(logging.LogRecord("peer", logging.INFO, __file__, 1, "after copy", (), None))
+            finished.set()
+
+        appender = threading.Thread(target=append)
+
+        def copy_and_start_appender(source, target):
             real_copy2(source, target)
-            with open(log_file, "ab") as other_process:
-                other_process.write(b"appended during the copy\n")
+            appender.start()
+            assert entered.wait(2)
+            assert not finished.wait(0.05)
 
         try:
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write("line written before the copy\n")
-            with patch("shutil.copy2", side_effect=copy_then_other_process_appends):
+            with patch("shutil.copy2", side_effect=copy_and_start_appender):
                 handler.doRollover()
 
-            assert _read(log_file) == ""
-            assert _read(log_file + ".1") == "line written before the copy\nappended during the copy\n"
+            appender.join(2)
+            assert finished.is_set()
+            assert _read(log_file) == "after copy\n"
+            assert _read(_only_archive(log_file)) == "line written before the copy\n"
         finally:
             handler.close()
+            peer.close()
 
     def test_lock_file_is_placed_beside_the_log_by_default(self, log_file):
         handler = _make_handler(log_file)
@@ -229,7 +279,7 @@ class TestRotationSharedWithOtherProcesses:
 
             assert waited >= _SHORT_LOCK_TIMEOUT
             assert _read(log_file) == "x" * 100, "the active file is left alone while another process rotates it"
-            assert not os.path.exists(log_file + ".1")
+            assert not _archives(log_file)
 
             # Right after the wait ran out, no time is spent on the lock again.
             began = time.monotonic()
@@ -243,7 +293,7 @@ class TestRotationSharedWithOtherProcesses:
                 time.sleep(0.01)
             handler.doRollover()
             assert _read(log_file) == ""
-            assert _read(log_file + ".1") == "x" * 100
+            assert _read(_only_archive(log_file)) == "x" * 100
         finally:
             other_process.close()
             handler.close()
@@ -267,7 +317,7 @@ class TestRotationSharedWithOtherProcesses:
                 f.truncate(0)
             handler.doRollover()
 
-            assert not os.path.exists(log_file + ".1"), "the nearly empty file was archived"
+            assert not _archives(log_file), "the nearly empty file was archived"
             assert _read(log_file) == "", "the file was left as the other process left it"
         finally:
             handler.close()
@@ -291,23 +341,24 @@ class TestRotationSharedWithOtherProcesses:
             threading.Thread(target=rotate_elsewhere).start()
             handler.doRollover()
 
-            assert not os.path.exists(log_file + ".1"), "the log was not copied twice"
+            assert not _archives(log_file), "the log was not copied twice"
             assert _read(log_file) == ""
         finally:
             other_process.close()
             handler.close()
 
-    def test_rotation_still_happens_when_locking_is_unavailable(self, log_file):
-        """A file system that cannot lock must not stop the log from rotating."""
+    def test_appends_continue_when_locking_is_unavailable(self, log_file):
+        """Without the write lock there can be no safe truncate."""
         handler = _make_handler(log_file)
         try:
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write("x" * 100)
-            with patch("portalocker.lock", side_effect=OSError("locking not supported")):
+            with patch.object(handler, "_lock_write_file", side_effect=OSError("locking not supported")):
                 handler.doRollover()
+                handler.emit(logging.LogRecord("app", logging.INFO, __file__, 1, "still logging", (), None))
 
-            assert _read(log_file) == ""
-            assert _read(log_file + ".1") == "x" * 100
+            assert _read(log_file) == "x" * 100 + "still logging\n"
+            assert not _archives(log_file)
         finally:
             handler.close()
 
@@ -341,47 +392,44 @@ class TestRotationSharedWithOtherProcesses:
 
             assert waited >= _SHORT_LOCK_TIMEOUT, "a busy lock is waited for until the timeout"
             assert _read(log_file) == "x" * 100, "the file is not rotated while another process holds the lock"
-            assert not os.path.exists(log_file + ".1")
+            assert not _archives(log_file)
         finally:
             handler.close()
 
-    def test_unsupported_lock_reported_as_lock_exception_still_rotates(self, log_file):
-        """Only a busy lock is waited for; a lock the file system cannot do is gone without."""
+    def test_unavailable_rotation_lock_can_use_the_write_lock(self, log_file):
+        """The write lock alone is enough to coordinate a snapshot."""
         handler = _make_handler(log_file)
         unsupported = LockException(LockException.LOCK_FAILED, "[Errno 38] Function not implemented")
+        lock = portalocker.lock
+
+        def lock_writes_only(descriptor, flags):
+            if not isinstance(descriptor, int):
+                raise unsupported
+            return lock(descriptor, flags)
+
         try:
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write("x" * 100)
-            with patch("portalocker.lock", side_effect=unsupported):
+            with patch("portalocker.lock", side_effect=lock_writes_only):
                 handler.doRollover()
 
             assert _read(log_file) == ""
-            assert _read(log_file + ".1") == "x" * 100
+            assert _read(_only_archive(log_file)) == "x" * 100
         finally:
             handler.close()
 
-    def test_rotation_reopens_the_stream_and_sets_permissions_once(self, log_file):
-        """Between the copy of the tail and emptying the file nothing else is done,
-
-        Other processes keep appending meanwhile, and what they append in that time is
-        lost when the file is emptied.
-        """
+    def test_rotation_keeps_the_active_stream_and_read_only_backups(self, log_file):
         handler = _make_handler(log_file)
         try:
+            stream = handler.stream
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write("x" * 100)
-            with patch.object(handler, "_open", wraps=handler._open) as opened, \
-                    patch("os.chmod", wraps=os.chmod) as chmod:
-                handler.doRollover()
+            handler.doRollover()
 
-            assert opened.call_count == 1
-            # The permissions of the backup and of the active file are set once.
-            # (Copying the file sets the permissions of the copy as well.)
-            backup = handler.backup_file_pattern.format(baseFilename=handler.baseFilename, index=1)
-            permissions = [(call.args[0], call.args[1]) for call in chmod.call_args_list]
-            assert permissions.count((backup, 0o440)) == 1
-            assert permissions.count((handler.baseFilename, 0o640)) == 1
-            assert _read(log_file + ".1") == "x" * 100
+            assert handler.stream is stream
+            assert not _only_archive(log_file).stat().st_mode & 0o200
+            assert Path(log_file).stat().st_mode & 0o200
+            assert _read(_only_archive(log_file)) == "x" * 100
         finally:
             handler.close()
 
@@ -390,9 +438,13 @@ class TestRotationSharedWithOtherProcesses:
         handler = _make_handler(log_file)
         calls = []
         monkeypatch.setattr(default_impl.os, "name", "nt")
-        monkeypatch.setattr(default_impl, "_open_append_only", lambda *args: calls.append(args))
+        def open_append_only(*args):
+            calls.append(args)
+            return open(log_file, "a", encoding="utf-8")
+
+        monkeypatch.setattr(default_impl, "_open_append_only", open_append_only)
         try:
-            handler._open()
+            handler._open().close()
             assert len(calls) == 1
 
             handler.mode = "w"
@@ -414,6 +466,177 @@ class TestRotationSharedWithOtherProcesses:
             handler.doRollover()
 
             assert (lock_dir / "app.log.lock").is_file()
-            assert _read(log_file + ".1") == "x" * 100
+            assert _read(_only_archive(log_file)) == "x" * 100
         finally:
             handler.close()
+
+
+@pytest.mark.parametrize("fault", ["copy", "truncate", "publish"])
+@pytest.mark.parametrize("lock_on_log_file", [False, True])
+def test_failed_rotation_preserves_preexisting_backups_and_retries(log_file, monkeypatch, fault, lock_on_log_file):
+    active = Path(log_file)
+    first = active.with_name("app_20000102_000000.log")
+    second = active.with_name("app_20000101_000000.log")
+    first.write_text("newer archive\n", encoding="utf-8")
+    second.write_text("older archive\n", encoding="utf-8")
+    old_mtime = time.time() - 60
+    os.utime(second, (old_mtime, old_mtime))
+    handler = _make_handler(log_file, backup_count=2, lock_on_log_file=lock_on_log_file)
+    real_open = open
+    real_replace = os.replace
+    try:
+        handler.handle(logging.LogRecord("app", logging.INFO, __file__, 1, "active log", (), None))
+        with monkeypatch.context() as patcher:
+            if fault == "copy":
+                def failed_copy(source, target):
+                    Path(target).write_bytes(b"partial copy")
+                    raise OSError("copy failed")
+
+                patcher.setattr(shutil, "copy2", failed_copy)
+            elif fault == "truncate":
+                class TruncateFailure:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return None
+
+                    def truncate(self, size):
+                        raise OSError("truncate failed")
+
+                def open_file(path, mode, **kwargs):
+                    if path == log_file and mode == "r+b":
+                        return TruncateFailure()
+                    return real_open(path, mode, **kwargs)
+
+                patcher.setattr(default_impl, "open", open_file, raising=False)
+            else:
+                def failed_publish(source, target):
+                    if Path(source).name.startswith(".app_"):
+                        raise OSError("publish failed")
+                    return real_replace(source, target)
+
+                patcher.setattr(os, "replace", failed_publish)
+            handler.doRollover()
+        assert active.read_text(encoding="utf-8") == "active log\n"
+        assert first.read_text(encoding="utf-8") == "newer archive\n"
+        assert second.read_text(encoding="utf-8") == "older archive\n"
+        assert _archives(log_file) == [second, first]
+        assert not list(active.parent.glob(".*"))
+        with active.open("a", encoding="utf-8") as stream:
+            stream.write("retry\n" * 30)
+        handler.doRollover()
+        assert active.read_bytes() == b""
+        remaining, newest = _archives(log_file)
+        assert remaining == first
+        assert remaining.read_text(encoding="utf-8") == "newer archive\n"
+        assert newest.read_text(encoding="utf-8") == "active log\n" + "retry\n" * 30
+        assert not second.exists()
+    finally:
+        handler.close()
+
+
+def test_expired_backup_deletion_is_retried_without_delaying_next_rotation(log_file, monkeypatch):
+    rotation_second = 0
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 12, 22, 9, 0, rotation_second).astimezone(tz)
+
+    monkeypatch.setattr(default_impl, "datetime", FixedTime)
+    active = Path(log_file)
+    expired = active.with_name("app_20000101_000000.log")
+    expired.write_text("old archive\n", encoding="utf-8")
+    os.utime(expired, (946684800, 946684800))
+    handler = _make_handler(log_file)
+    try:
+        payload = "x" * (handler.maxBytes - 1)
+        first = logging.LogRecord("app", logging.INFO, __file__, 1, payload, (), None)
+        next_line = logging.LogRecord("app", logging.INFO, __file__, 1, "next line", (), None)
+        handler.handle(first)
+        with patch.object(handler, "_remove_backup", side_effect=PermissionError("archive is in use")) as remove:
+            handler.handle(next_line)
+        remove.assert_called_once_with(str(expired))
+
+        first_archive = active.with_name("app_20261222_090000.log")
+        assert first_archive.read_text(encoding="utf-8") == payload + "\n"
+        assert active.read_text(encoding="utf-8") == "next line\n"
+        assert expired.exists()
+
+        rotation_second += 1
+        handler.handle(first)
+        remaining = _only_archive(log_file)
+        assert remaining.name == "app_20261222_090001.log"
+        assert remaining.read_text(encoding="utf-8") == "next line\n"
+        assert active.read_text(encoding="utf-8") == payload + "\n"
+    finally:
+        handler.close()
+
+
+def test_rotation_counts_utf8_bytes_and_line_endings(log_file):
+    handler = _make_handler(log_file)
+    try:
+        with open(log_file, "ab") as file:
+            file.write(b"x" * 800 + b"\n")
+        handler.emit(logging.LogRecord("app", logging.INFO, __file__, 1, "日志" * 50, (), None))
+        assert _read(_only_archive(log_file)) == "x" * 800 + "\n"
+        assert Path(log_file).read_bytes() == ("日志" * 50 + os.linesep).encode()
+    finally:
+        handler.close()
+
+
+def test_timestamped_rotation_keeps_newest_archives_without_touching_numbered_files(log_file, monkeypatch):
+    rotation_second = 0
+    monotonic_now = 10.0
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 12, 22, 9, 0, rotation_second).astimezone(tz)
+
+    monkeypatch.setattr(default_impl, "datetime", FixedTime)
+    monkeypatch.setattr(default_impl.time, "monotonic", lambda: monotonic_now)
+    active = Path(log_file)
+    numbered = [active.with_name(f"{active.name}.{index}") for index in (1, 2)]
+    other = active.with_name("app_manual.log")
+    for old in [*numbered, other]:
+        old.write_text(old.name, encoding="utf-8")
+
+    handler = _make_handler(log_file, backup_count=2)
+    try:
+        for index in range(4):
+            rotation_second = index
+            active.write_text(f"archive {index}\n", encoding="utf-8")
+            handler.doRollover()
+        active.write_text("waiting for the next rotation\n", encoding="utf-8")
+        handler.doRollover()
+        archives = [archive for archive in _archives(log_file) if archive != other]
+        assert [archive.name for archive in archives] == ["app_20261222_090002.log", "app_20261222_090003.log"]
+        assert [archive.read_text(encoding="utf-8") for archive in archives] == ["archive 2\n", "archive 3\n"]
+        assert active.read_text(encoding="utf-8") == "waiting for the next rotation\n"
+        for old in [*numbered, other]:
+            assert old.read_text(encoding="utf-8") == old.name
+
+        with patch.object(handler, "_lock_writes", wraps=handler._lock_writes) as lock_writes:
+            handler.doRollover()
+            lock_writes.assert_not_called()
+        rotation_second += 1
+        monotonic_now += 1
+        handler.doRollover()
+        assert active.read_bytes() == b""
+        assert _read(active.with_name("app_20261222_090004.log")) == "waiting for the next rotation\n"
+    finally:
+        handler.close()
+
+
+def test_explicit_numbered_backup_pattern_remains_supported(log_file):
+    handler = _make_handler(log_file, backup_file_pattern="{baseFilename}.backup{index}")
+    try:
+        for payload in ("before\n", "after\n"):
+            Path(log_file).write_text(payload, encoding="utf-8")
+            handler.doRollover()
+        assert _read(log_file + ".backup1") == "after\n"
+        assert not _archives(log_file)
+    finally:
+        handler.close()

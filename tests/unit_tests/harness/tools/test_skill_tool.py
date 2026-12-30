@@ -17,6 +17,7 @@ from openjiuwen.harness.tools.skills.skill_tool import (
     SKILL_TOOL_MARKDOWN_IMAGES_HINT,
     SKILL_TOOL_MARKDOWN_IMAGES_VISION_HINT,
     SKILL_TOOL_MARKDOWN_VIDEOS_HINT,
+    _build_skill_directory_ascii_tree,
 )
 
 
@@ -319,6 +320,72 @@ async def test_skill_tool_loads_nested_skill_via_relative_path(sys_op, temp_dir)
     assert skill_res.success is True
     assert "designer body" in skill_res.data["skill_content"]
     assert "designer" in skill_res.data["discovered_skill_names"]
+
+
+@pytest.fixture
+def versioned_skill_link(tmp_path: Path) -> Path:
+    import errno
+
+    target = Path(".versions/demo/sha111")
+    (tmp_path / target).mkdir(parents=True)
+    link = tmp_path / "skills" / "demo"
+    link.parent.mkdir()
+    try:
+        link.symlink_to(Path("..") / target, target_is_directory=True)
+    except NotImplementedError:
+        pytest.skip("symlink creation not supported on this platform")
+    except OSError as exc:
+        skip_errnos = (errno.EPERM, errno.EACCES, errno.ENOSYS, errno.ENOTSUP)
+        if exc.errno in skip_errnos or getattr(exc, "winerror", None) == 1314:
+            pytest.skip(f"symlink creation unavailable: {exc}")
+        raise
+    return link
+
+
+@pytest.mark.asyncio
+async def test_skill_tool_keeps_symlink_name_in_directory_layout(sys_op, versioned_skill_link):
+    skill = Skill(name="demo", description="demo skill", directory=versioned_skill_link)
+    (skill.directory / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (skill.directory / "references").mkdir()
+    (skill.directory / "references" / "contract.json").write_text("{}", encoding="utf-8")
+    _write_skill(skill.directory, "designer", "designer skill", "designer body")
+
+    skill_tool = SkillTool(sys_op, lambda: [skill])
+    res = await skill_tool.invoke({"skill_name": "demo"})
+
+    assert res.success is True
+    tree = res.data["directory_tree"][0]
+    assert tree.splitlines()[0] == "demo/"
+    assert "sha111/" not in tree
+    assert tree.count("SKILL.md") == 2
+    assert "references/" in tree
+    assert "contract.json" in tree
+    assert "designer/" in tree
+    assert res.data["discovered_skill_names"] == ["designer"]
+
+    model_text = skill_tool.render_for_llm(res)
+    assert "## Directory layout\n```\ndemo/\n" in model_text
+    assert "sha111/" not in model_text
+
+
+def test_skill_directory_tree_keeps_relative_symlink_name(versioned_skill_link, monkeypatch):
+    monkeypatch.chdir(versioned_skill_link.parent)
+    tree, _, error = _build_skill_directory_ascii_tree(Path("demo"))
+    assert error is None
+    assert tree[0].splitlines()[0] == "demo/"
+
+
+def test_skill_directory_tree_resolves_dot_and_parent_names(tmp_path, monkeypatch):
+    child = tmp_path / "sha111" / "designer"
+    child.mkdir(parents=True)
+    monkeypatch.chdir(child)
+
+    current, _, current_error = _build_skill_directory_ascii_tree(Path("."))
+    parent, _, parent_error = _build_skill_directory_ascii_tree(Path(".."))
+    assert current_error is None
+    assert parent_error is None
+    assert current[0].splitlines()[0] == "designer/"
+    assert parent[0].splitlines()[0] == "sha111/"
 
 
 @pytest.mark.asyncio

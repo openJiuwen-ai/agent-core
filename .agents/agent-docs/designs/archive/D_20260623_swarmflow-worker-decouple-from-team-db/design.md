@@ -264,7 +264,7 @@ SwarmflowTool(parent_agent=..., messager=..., team_name=..., model_resolver=...,
   隔离路径有自己的 per-worker 清理（`worktrees.finalize`），与 team_home 整体清理互补。
 
 ### 链接
-- 原始特性记录：`agent-core` 仓 `F_44_swarmflow-worker-not-teammate-no-db.md`，规约 `S_18`「WORKER
+- 原始特性记录：`agent-core` 仓 [`F_44_swarmflow-worker-not-teammate-no-db.md`](../../../feature-impl/F_20260623_swarmflow-worker-not-teammate-no-db.md)，规约 `S_18`「WORKER
   不变量」段。本特性 footer 用 `Refs: #1047`。
 - 关键代码：`workflow/backends/team_worker_backend.py`（`run` / `_next_member_name`）、
   `workflow/{runner,tool_swarmflow}.py`、`tools/tool_factory.py`。
