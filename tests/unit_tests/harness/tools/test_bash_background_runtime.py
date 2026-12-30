@@ -19,17 +19,21 @@ import pytest_asyncio
 
 from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
 from openjiuwen.core.foundation.llm import ToolCall
+from openjiuwen.core.foundation.tool import ToolExposure
 from openjiuwen.core.foundation.tool.execution_context import bind_tool_execution_context
 from openjiuwen.core.single_agent.tool_runtime import ToolRuntime
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import AbilityManager, create_agent_session
 from openjiuwen.core.single_agent.agent_callback_manager import AgentCallbackManager
+from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
 from openjiuwen.core.sys_operation import _process_owner, shell_process_registry
 from openjiuwen.core.sys_operation.local import shell_operation
 from openjiuwen.core.sys_operation.local.process_launcher import bind_process_launcher
 from openjiuwen.core.sys_operation.managed_shell import ManagedShellRun
+from openjiuwen.harness.rails.progressive_tool_rail import ProgressiveToolRail
+from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.tools.shell.bash._tool import BashTool
 from openjiuwen.harness.tools.shell.powershell._tool import PowerShellTool
 
@@ -67,12 +71,12 @@ async def background_call(monkeypatch, tmp_path, request):
     assert ToolRuntime._foreground_wait(tool, policy, {}) == 60
     assert ToolRuntime._foreground_wait(tool, policy.model_copy(update={"allow_auto_background": False}), {}) is None
     manager.add_ability(tool.card, tool)
-    agent = SimpleNamespace(agent_callback_manager=AgentCallbackManager(sid))
+    agent = SimpleNamespace(agent_callback_manager=AgentCallbackManager(sid), ability_manager=manager)
 
     call_count = 0
 
     async def call(script, *, timeout=10, background=True, auto_after_ms=None,
-                   background_key="run_in_background", allow_launch=True, call_id="call-1"):
+                   background_key="run_in_background", allow_launch=True, call_id="call-1", deferred=False):
         nonlocal call_count
         call_count += 1
         tool.card.background.auto_background_after_ms = auto_after_ms
@@ -86,11 +90,19 @@ async def background_call(monkeypatch, tmp_path, request):
             inputs["shell_type"] = "cmd" if os.name == "nt" else "sh"
         if background is not None:
             inputs[background_key] = background
-        request = ToolCall(id=call_id, type="function", name=tool.card.name, arguments=json.dumps(inputs))
+        name = tool.card.name
+        if deferred:
+            monkeypatch.setattr(tool.card, "exposure", ToolExposure.DEFERRED)
+            rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+            rail.init(agent)
+            request.addfinalizer(lambda: rail.uninit(agent))
+            await rail._search_tools(name, session=session)
+            name, inputs = "tool_call", {"name": name, "args": inputs}
+        tool_call = ToolCall(id=call_id, type="function", name=name, arguments=json.dumps(inputs))
         ctx = AgentCallbackContext(
             agent=agent, extra={"origin_turn_id": "turn-1", "_allow_background_launch": allow_launch},
         )
-        [result] = await manager.execute(ctx, request, session, parallel_tool_calls=False)
+        [result] = await manager.execute(ctx, tool_call, session, parallel_tool_calls=False)
         return result
 
     try:
@@ -98,6 +110,34 @@ async def background_call(monkeypatch, tmp_path, request):
     finally:
         await runtime.terminate_session(sid)
         manager.remove_ability(tool.card.name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background_call,script,written", [
+    ("powershell", "Write-Output done; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 20 }", True),
+    ("bash", "import os, time\nwhile not os.path.exists('release'): time.sleep(0.02)\nprint('done')", True),
+    ("bash", "import time; time.sleep(30)", False),
+], indirect=["background_call"])
+async def test_deferred_shell_receipt_survives_wrapper(background_call, script, written, tmp_path):
+    runtime, call, sid, _ = background_call
+    notices = BackgroundNoticeArbiter(sid, runtime)
+    turn = notices.begin_turn("turn-1")
+    completed = asyncio.Queue()
+    runtime.set_task_completed_callback(completed.put_nowait)
+    _, message = await call(script, deferred=True)
+    assert message.metadata.get("background_pending"), message.content
+    [pending] = runtime.unwritten_receipts(sid, turn.turn_id)
+    assert message.tool_call_id == "call-1" and pending.tool_call_id == "call-1:target"
+    assert pending.task_id in message.content
+    context = SimpleNamespace(get_messages=lambda: [message] if written else [])
+    await notices.settle_receipts(turn, context, discard_missing=True)
+    if not written:
+        assert not runtime.list_running_tasks(sid) and completed.empty()
+        return
+    (tmp_path / "release").touch()
+    event = await asyncio.wait_for(completed.get(), 5)
+    assert event.task_id == pending.task_id and event.status == "completed"
+    assert event.output_excerpt.strip() == "done" and completed.empty()
 
 
 @pytest.mark.asyncio

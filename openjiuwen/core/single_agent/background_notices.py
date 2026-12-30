@@ -178,8 +178,13 @@ class BackgroundNoticeArbiter:
         receipts = self.runtime.unwritten_receipts(self.session_id, turn.turn_id)
         if not receipts:
             return
+        # A wrapper answers the model's outer call ID, while the runtime
+        # owns the nested invocation that launched the process.
         written = {
-            (message.tool_call_id, message.metadata.get("background_task_id"))
+            (
+                message.metadata.get("background_target_call_id", message.tool_call_id),
+                message.metadata.get("background_task_id"),
+            )
             for message in (context.get_messages() if context is not None else ())
             if isinstance(message, ToolMessage) and message.metadata.get("background_pending") is True
         }
