@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.security.permission_engine.delguard.deletion_guard import (
+    UNRESOLVED_DELETE_METADATA,
     DeletionGuard,
     build_deletion_guard,
 )
@@ -832,8 +833,12 @@ class PermissionEngine:
         ):
             from openjiuwen.harness.security.permission_engine.approve.operation_grants import has_operation_grant
 
-            if has_operation_grant(self.config, tool_name, tool_args, self._workspace_root,
-                                   allow_semantic=del_result is None):
+            # 删除目标无法预先确定的命令，同一条命令每次可能删除不同的文件，不复用记住的授权。
+            unresolved_delete = del_result is not None and bool(
+                (del_result.metadata or {}).get(UNRESOLVED_DELETE_METADATA)
+            )
+            if not unresolved_delete and has_operation_grant(self.config, tool_name, tool_args, self._workspace_root,
+                                                             allow_semantic=del_result is None):
                 permission = PermissionLevel.ALLOW
                 matched_rule = "operation_grant"
                 record_match("tool", tool_name, permission, matched_rule, SOURCE_USER)
@@ -887,11 +892,14 @@ class PermissionEngine:
         # 批量删除的 N/T 文案只在最终仍需确认时展示；更严格的 DENY 保留拒绝原因。
         if permission == PermissionLevel.ASK and del_reason and "del_guard" in (matched_rule or ""):
             reason = del_reason
+        # 删除目标无法预先确定的标记要带到最终结果，审批据此只允许这一次。
+        delete_metadata = del_result.metadata if del_result is not None else None
         result = PermissionResult(
             permission=permission,
             matched_rule=matched_rule,
             reason=reason,
             external_paths=external_paths,
+            metadata=delete_metadata if permission == PermissionLevel.ASK else None,
         )
 
         logger.info(

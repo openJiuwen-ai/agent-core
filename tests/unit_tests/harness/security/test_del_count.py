@@ -197,6 +197,27 @@ def test_count_unexpanded_var_skip(tmp_path) -> None:
     assert count == 0
 
 
+def test_count_literal_dollar_name_and_block_body(tmp_path) -> None:
+    # 单引号里不做展开，``$R``、``$HOME``、``~`` 都是字面文件名；代码块内的删除语句同样计数。
+    payload = tmp_path / "$R59QXYG"
+    payload.mkdir()
+    (payload / "part").write_bytes(b"x")
+    index = _mk(tmp_path, "$I59QXYG")
+    braced = _mk(tmp_path, "a{b}")
+    spaced = _mk(tmp_path, "a{ b")
+    home = _mk(tmp_path, "$HOME")
+    tilde = _mk(tmp_path, "~")
+    commands = (
+        f"Remove-Item -LiteralPath '{payload.as_posix()}' -Recurse -Force",
+        f"if(Test-Path '{index}'){{ Remove-Item '{index}' -Force }}",
+        f"rm '{braced}'",
+        f"rm '{spaced}'",
+        f"rm '{home}' '{tilde}'",
+    )
+    counts = [count_deletion_targets(c, "powershell", str(tmp_path))[0] for c in commands]
+    assert counts == [1, 1, 1, 1, 2]
+
+
 def test_count_symlink_to_dir_counts_one_and_keeps_link_identity(tmp_path) -> None:
     target = tmp_path / "target"
     target.mkdir()
