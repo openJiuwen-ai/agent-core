@@ -5,10 +5,18 @@ from pathlib import Path
 
 import pytest
 
-from openjiuwen.agent_teams.external.manifest import external_cli_agent_spec_from_template
+from openjiuwen.agent_teams.external.manifest import (
+    cli_agent_for_provider,
+    external_cli_agent_spec_from_template,
+)
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.schema.extension_spec import AgentRuntimeSpec, AgentTemplateSpec, SkillSpec
-from openjiuwen.harness_providers.factory import resolve_provider
+from openjiuwen.harness_protocol import PROTOCOL_VERSION, HarnessCard
+from openjiuwen.harness_providers.factory import (
+    register_harness_provider,
+    resolve_provider,
+    unregister_harness_provider,
+)
 
 
 @pytest.mark.parametrize(
@@ -103,3 +111,38 @@ def test_external_manifest_rejects_explicit_mismatched_provider_version(
 
     with pytest.raises(ValueError, match=f"runtime requires {provider_name}"):
         external_cli_agent_spec_from_template(template)
+
+
+def test_external_manifest_supports_registered_third_party_provider() -> None:
+    class _CustomProvider:
+        card = HarnessCard(
+            name="custom-provider",
+            protocol_version=PROTOCOL_VERSION,
+            implementation_version="0.2.0",
+        )
+
+        def create(self, config: dict) -> object:
+            return object()
+
+    register_harness_provider("custom-provider", _CustomProvider)
+    try:
+        assert cli_agent_for_provider("custom-provider") == "custom-provider"
+        assert cli_agent_for_provider("native") is None
+        assert cli_agent_for_provider("unregistered-provider") is None
+
+        template = AgentTemplateSpec(
+            agent_card=AgentCard(id="analyst", name="Analyst", description="Third-party member"),
+            runtime=AgentRuntimeSpec(provider_name="custom-provider", provider_version="0.2.0"),
+        )
+        config = external_cli_agent_spec_from_template(template)
+        assert config is not None
+        assert config.cli_agent == "custom-provider"
+    finally:
+        unregister_harness_provider("custom-provider")
+
+    bad_template = AgentTemplateSpec(
+        agent_card=AgentCard(id="bad", name="Bad", description="Missing provider"),
+        runtime=AgentRuntimeSpec(provider_name="unregistered-provider"),
+    )
+    with pytest.raises(ValueError, match="not a registered external provider"):
+        external_cli_agent_spec_from_template(bad_template)

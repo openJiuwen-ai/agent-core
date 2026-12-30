@@ -10,6 +10,7 @@ from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec
 from openjiuwen.harness_providers.factory import resolve_provider
 
 _PROVIDER_TO_CLI = {"codex": "codex", "claudecode": "claude"}
+_NON_EXTERNAL_PROVIDERS = frozenset({"native", "native_v2", "dsh"})
 _CONFIG_FIELDS = {
     "skill_conflict",
     "system_prompt_mode",
@@ -23,8 +24,17 @@ _CONFIG_FIELDS = {
 
 
 def cli_agent_for_provider(provider: str | None) -> str | None:
-    """The CLI kind an AgentTemplate runtime provider runs as, or ``None`` when unsupported."""
-    return _PROVIDER_TO_CLI.get(provider or "")
+    """Return the external CLI/provider identifier for an AgentTemplate runtime, or ``None``."""
+    name = (provider or "").strip()
+    if not name or name in _NON_EXTERNAL_PROVIDERS:
+        return None
+    if name in _PROVIDER_TO_CLI:
+        return _PROVIDER_TO_CLI[name]
+    try:
+        resolve_provider(name)
+    except ValueError:
+        return None
+    return name
 
 
 def external_cli_agent_spec_from_template(
@@ -36,8 +46,9 @@ def external_cli_agent_spec_from_template(
     if runtime is None:
         return None
     provider = runtime.provider_name
-    if provider not in _PROVIDER_TO_CLI:
-        raise ValueError("runtime.provider_name must be 'codex' or 'claudecode'")
+    cli_agent = cli_agent_for_provider(provider)
+    if cli_agent is None:
+        raise ValueError(f"runtime.provider_name {provider!r} is not a registered external provider")
     expected_version = resolve_provider(provider).card.implementation_version
     if runtime.provider_version is not None and runtime.provider_version != expected_version:
         raise ValueError(
@@ -63,7 +74,7 @@ def external_cli_agent_spec_from_template(
 
     return ExternalCliAgentSpec.model_validate(
         {
-            "cli_agent": _PROVIDER_TO_CLI[provider],
+            "cli_agent": cli_agent,
             "skill_conflict": "append",
             **runtime.config,
             "skills": [skill.model_dump(mode="json") for skill in template.skills],

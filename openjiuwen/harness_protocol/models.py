@@ -88,6 +88,8 @@ class HarnessCapability(str, Enum):
     NATIVE_TOOLS = "native_tools"
     MCP_TOOLS = "mcp_tools"
     HOOKS = "hooks"
+    # ``HarnessMcpControl.sync_mcp_servers`` refreshes MCP servers mid-session.
+    DYNAMIC_MCP = "dynamic_mcp"
     # ``HarnessModelControl.set_model`` switches model / effort mid-session.
     MODEL_SELECTION = "model_selection"
     # ``HarnessModelControl.list_models`` probes the provider's model catalog.
@@ -224,24 +226,29 @@ class SendReceipt:
 
 @dataclass(frozen=True, slots=True)
 class ModelSelection:
-    """Model and reasoning effort a harness should run its next turns on.
+    """Model, reasoning effort, and optional endpoint a harness should run its next turns on.
 
     ``None`` keeps the current value of that field, so a selection may switch
-    only the model, only the effort, or both. Effort values are provider
-    vocabulary (for example ``"low"`` / ``"high"``); the provider validates
-    them, the protocol does not enumerate them.
+    only the model, only the effort, only the endpoint, or a combination.
+    Effort values are provider vocabulary (for example ``"low"`` / ``"high"``);
+    the provider validates them, the protocol does not enumerate them.
     """
 
     model: str | None = None
     effort: str | None = None
+    endpoint: "ModelEndpoint | None" = None
 
     def __post_init__(self) -> None:
-        if self.model is None and self.effort is None:
-            raise ValueError("model selection must set a model, an effort, or both")
+        if self.model is None and self.effort is None and self.endpoint is None:
+            raise ValueError(
+                "model selection must set a model, an effort, an endpoint, or a combination"
+            )
         for name in ("model", "effort"):
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError(f"model selection {name} must be a non-empty string when provided")
+        if self.endpoint is not None and not isinstance(self.endpoint, ModelEndpoint):
+            raise ValueError("model selection endpoint must be a ModelEndpoint when provided")
 
 
 # Provider interaction a harness sends before switching to its fallback model;

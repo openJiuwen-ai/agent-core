@@ -54,6 +54,8 @@ class ExpertBinding:
     """
 
     bound_group: Optional["BoundAgentGroup"] = None
+    restrict_to_bound_group: bool = False
+    """Only templates from the bound AgentGroup may be spawned when enabled by the host."""
     persona_workspace: Optional[str] = None
     persona_language: Optional[str] = None
     """Language personas render in: the base spec's own, as ``compose_template_member`` uses."""
