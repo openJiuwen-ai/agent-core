@@ -4569,7 +4569,8 @@ class DeepAgent(BaseAgent):
     async def _invocation_guard(self, *, resume_consumer: bool = False) -> AsyncIterator[None]:
         exclusive = self._deep_config is not None and self._deep_config.enable_task_loop
         paused = self._paused_stream
-        if exclusive and resume_consumer and paused is not None and paused[0] is asyncio.current_task():
+        can_resume = exclusive and resume_consumer
+        if can_resume and paused is not None and paused[0] is asyncio.current_task():
             # A break leaves the generator suspended. Transfer its cleanup before
             # awaiting so a late async-generator finalizer cannot release us.
             self._paused_stream = None
