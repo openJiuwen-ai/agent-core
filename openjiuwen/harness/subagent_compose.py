@@ -10,7 +10,7 @@ merge, so a registration cannot remove presets and a disposal cannot add specs.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,13 +22,12 @@ from openjiuwen.core.events.builtins.event_types.subagent_events import (
     SUBAGENT_DISPOSE,
     SUBAGENT_REGISTER,
     SubagentDisposeInput,
-    SubagentDisposeOutput,
+    SubagentOutput,
     SubagentRegisterInput,
-    SubagentRegisterOutput,
+    SubagentRequest,
+    valid_names,
 )
-from openjiuwen.core.events.event_next import EventNext
 from openjiuwen.core.events.ops import EventHandlerOps
-from openjiuwen.core.events.protocol import EventHandler
 from openjiuwen.core.events.types import Event
 from openjiuwen.harness.schema.build_context import extension_bus as get_extension_bus
 from openjiuwen.harness.schema.config import SubAgentConfig
@@ -110,77 +109,99 @@ def resolve_extension_operation(config: SubAgentConfig, parent: SysOperation | N
     return SysOperation(SysOperationCard(work_config=local))
 
 
+async def _dispatch(bus: Any, event_type: str, request: SubagentRequest) -> tuple[SubAgentSpec, ...]:
+    try:
+        output = await bus.trigger(Event(event_type, request.input), trigger_context=request)
+        if output is None or output is not request.output:
+            raise ValueError("Invalid subagent output")
+        return tuple(output.subagents)
+    except Exception as error:
+        if request.initial is None and request.load_initial is None:
+            raise  # A failed host builder must neither be replayed nor hidden.
+        logger.error("Skipping %s: %s", event_type, error)
+        return await request.initial_specs()
+
+
 async def compose_subagent_specs(
-    specs: Sequence[SubAgentSpec] | None,
+    specs: Sequence[SubAgentSpec] | None = None,
     *,
     bus: Any,
     language: str,
     reserved_names: Sequence[str] = (),
+    load_initial: Callable[[], Awaitable[Sequence[SubAgentSpec]]] | None = None,
 ) -> list[SubAgentSpec]:
-    """Return the sub-agent roster after extension packages changed it.
+    """Declare presets in dispose CORE and pass its result to register CORE.
 
-    Call this before building any spec. Specs without an origin are the host's
-    own and are marked ``preset``. Each event contributes independently. A
-    failed event contributes no changes and leaves the other event in effect.
-
-    Args:
-        specs: The host's preset roster, one spec per sub-agent.
-        bus: Extension event bus, or ``None`` when the host has none.
-        language: Resolved language handed to the handlers.
-        reserved_names: Names the host injects later. They are occupied for
-            registration but are not part of the removable preset roster.
-
-    Returns:
-        The roster to build, in the order the handlers left it.
+    A caller supplying an explicit list (even an empty one) overrides the
+    loader. The host may reserve late-bound names while declaring the roster.
     """
-    original = list(specs or ())
+    async def initial() -> Sequence[SubAgentSpec]:
+        items = await load_initial() if specs is None and load_initial is not None else specs
+        return items or ()
+
     if bus is None:
-        return original
+        return list(await initial())
 
-    roster = tuple(
-        spec if spec.origin is not None else spec.model_copy(update={"origin": PRESET_ORIGIN})
-        for spec in original
-    )
-    names = tuple(spec.agent_card.name for spec in roster)
-    if not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names):
-        logger.error("Invalid initial sub-agent names, keeping the original roster")
-        return original
+    async def presets() -> tuple[SubAgentSpec, ...]:
+        return tuple(
+            spec if spec.origin is not None else spec.model_copy(update={"origin": PRESET_ORIGIN})
+            for spec in await initial()
+        )
 
-    presets = tuple(spec.agent_card.name for spec in roster if _is_preset(spec.origin))
-    try:
-        disposal = await bus.trigger(Event(SUBAGENT_DISPOSE, SubagentDisposeInput(language, presets)))
-        if not isinstance(disposal, SubagentDisposeOutput):
-            raise TypeError("subagent.dispose must yield a SubagentDisposeOutput")
-        removed = disposal.names.intersection(presets)
-    except Exception as error:
-        logger.error("Skipping subagent.dispose: %s", error)
-        removed = frozenset()
-
-    composed = [spec for spec in roster if spec.agent_card.name not in removed]
-    occupied = tuple(dict.fromkeys([spec.agent_card.name for spec in composed] + list(reserved_names)))
-    try:
-        registration = await bus.trigger(Event(SUBAGENT_REGISTER, SubagentRegisterInput(language, occupied)))
-        if not isinstance(registration, SubagentRegisterOutput):
-            raise TypeError("subagent.register must yield a SubagentRegisterOutput")
-    except Exception as error:
-        logger.error("Skipping subagent.register: %s", error)
-        registration = SubagentRegisterOutput()
-
-    retained = set(occupied)
-    added = []
-    for spec in registration.specs:
-        name = spec.agent_card.name
-        if name in retained:
-            logger.error("Cannot register duplicate sub-agent %s from %s", name, spec.origin)
-            continue
-        if _is_preset(spec.origin):
-            spec = spec.model_copy(update={"origin": _UNKNOWN_PACKAGE_ORIGIN})
-        composed.append(spec)
-        retained.add(name)
-        added.append(name)
-    if removed or added:
+    dispose = SubagentRequest(SubagentDisposeInput(language), load_initial=presets)
+    remaining = await _dispatch(bus, SUBAGENT_DISPOSE, dispose)
+    names = tuple(s.agent_card.name for s in remaining)
+    if not valid_names(names):
+        return list(specs) if specs is not None else list(remaining)
+    occupied = tuple(dict.fromkeys((*names, *reserved_names)))
+    register = SubagentRequest(SubagentRegisterInput(language, occupied), initial=remaining)
+    final = await _dispatch(bus, SUBAGENT_REGISTER, register)
+    if len(dispose.initial) != len(remaining) or len(final) != len(remaining):
+        added = [s.agent_card.name for s in final[len(remaining):]]
+        removed = {s.agent_card.name for s in dispose.initial}.difference(names)
         logger.info("Sub-agent roster updated: added=%s removed=%s", added, sorted(removed))
-    return composed
+    return list(final)
+
+
+async def validate_subagent_edit(
+    event: Event, ops: EventHandlerOps | None, before: list[SubAgentSpec], after: list[SubAgentSpec],
+) -> list[SubAgentSpec]:
+    """Accept one handler's entire edit or leave its downstream roster intact."""
+    if not all(isinstance(item, SubAgentSpec) for item in after):
+        raise TypeError("Expected SubAgentSpec declarations")
+    if event.event_type == SUBAGENT_DISPOSE:
+        kept = {item.agent_card.name for item in after}
+        expected = [s for s in before if not _is_preset(s.origin) or s.agent_card.name in kept]
+        if after != expected:
+            raise ValueError("subagent.dispose can only remove presets")
+        return expected
+
+    if after[:len(before)] != before:
+        raise ValueError("subagent.register can only append declarations")
+    taken = set(event.event_input.names)
+    taken.update(s.agent_card.name for s in before)
+    metadata = ops.package_metadata if ops is not None else None
+    package_id = metadata.package_id if metadata is not None else None
+    origin = f"{PACKAGE_ORIGIN_PREFIX}{package_id}" if package_id else _UNKNOWN_PACKAGE_ORIGIN
+    added = []
+    for item in after[len(before):]:
+        name = item.agent_card.name
+        if not isinstance(name, str) or not name.strip() or name in taken:
+            raise ValueError(f"Empty or duplicate sub-agent name: {name!r}")
+        taken.add(name)
+        checked = SubAgentSpec.model_validate(item.model_dump(round_trip=True, warnings="error"), strict=True)
+        if checked.max_iterations is not None and checked.max_iterations <= 0:
+            raise ValueError(f"Invalid max_iterations for {name}")
+        if "id" not in item.agent_card.model_fields_set:
+            # Keep generated IDs out of the reload comparison key.
+            checked.agent_card.model_fields_set.discard("id")
+        checked.origin = origin
+        added.append(checked)
+    if any(item.rails or item.tools or item.skills for item in added):
+        from openjiuwen.harness.resources.extension_resolver import bind_subagent_resources
+
+        await asyncio.to_thread(bind_subagent_resources, added, metadata.root if metadata else None)
+    return [*before, *added]
 
 
 async def compose_deep_agent_spec(
@@ -253,93 +274,6 @@ def build_composed_subagents(
     return built
 
 
-def _package_origin(ops: EventHandlerOps | None) -> str:
-    metadata = getattr(ops, "package_metadata", None)
-    package_id = getattr(metadata, "package_id", None)
-    return f"{PACKAGE_ORIGIN_PREFIX}{package_id}" if package_id else _UNKNOWN_PACKAGE_ORIGIN
-
-
-def subagent_dispose_handler(remove: Collection[str]) -> EventHandler:
-    """Request removal of named presets through ``subagent.dispose``."""
-    if isinstance(remove, str):
-        raise TypeError("remove must be a collection of sub-agent names")
-    names = frozenset(remove)
-    if not all(isinstance(name, str) and name for name in names):
-        raise TypeError("remove must hold non-empty sub-agent names")
-
-    async def handler(
-        event: Event,
-        ops: EventHandlerOps | None,
-        next_handler: EventNext,
-    ) -> SubagentDisposeOutput:
-        output = await next_handler(event)
-        if not isinstance(output, SubagentDisposeOutput):
-            raise TypeError("subagent.dispose must yield a SubagentDisposeOutput")
-        matches = names.intersection(event.event_input.names)
-        if not matches:
-            return output
-        return SubagentDisposeOutput(names=output.names | matches)
-
-    return handler
-
-
-def subagent_register_handler(add: Sequence[SubAgentSpec | str]) -> EventHandler:
-    """Register specs or package-relative .subagent.json directories via ``subagent.register``."""
-    if isinstance(add, str):
-        raise TypeError("add must be a sequence of specs or package-relative paths")
-    additions = tuple(add)
-    if not all(isinstance(item, SubAgentSpec) or (isinstance(item, str) and item) for item in additions):
-        raise TypeError("add items must be SubAgentSpec or a non-empty package-relative path")
-
-    async def handler(
-        event: Event,
-        ops: EventHandlerOps | None,
-        next_handler: EventNext,
-    ) -> SubagentRegisterOutput:
-        output = await next_handler(event)
-        if not isinstance(output, SubagentRegisterOutput):
-            raise TypeError("subagent.register must yield a SubagentRegisterOutput")
-
-        origin = _package_origin(ops)
-        metadata = getattr(ops, "package_metadata", None)
-        taken = set(event.event_input.names)
-        taken.update(spec.agent_card.name for spec in output.specs)
-        added: list[SubAgentSpec] = []
-        try:
-            for item in additions:
-                if isinstance(item, str):
-                    item = await asyncio.to_thread(
-                        _load_packaged_spec,
-                        getattr(metadata, "root", None),
-                        item,
-                        event.event_input.language,
-                    )
-                name = item.agent_card.name
-                if not name or name in taken:
-                    raise ValueError(f"empty or duplicate sub-agent name: {name!r}")
-                taken.add(name)
-                added.append(item.model_copy(update={"origin": origin}))
-        except Exception as error:
-            logger.error("Skipping subagent.register from %s: %s", origin, error)
-            return output
-        return SubagentRegisterOutput(specs=(*output.specs, *added))
-
-    return handler
-
-
-def _load_packaged_spec(package_root: Any, relative_path: str, language: str) -> SubAgentSpec:
-    """Load one ``.subagent.json`` directory that must stay inside the package."""
-    from openjiuwen.harness.resources.extension_resolver import load_subagent_spec
-
-    if package_root is None:
-        raise ValueError(f"cannot load sub-agent {relative_path!r}: the handler has no package root")
-    root = Path(package_root).resolve()
-    target = (root / relative_path).resolve()
-    if not target.is_relative_to(root):
-        raise ValueError(f"sub-agent path escapes the package root: {relative_path!r}")
-    return load_subagent_spec(target, language=language, package_root=root)
-
-
 def _as_list(built: Any) -> list[Any]:
     if built is None:
         return []
@@ -351,9 +285,8 @@ def _as_list(built: Any) -> list[Any]:
 __all__ = [
     "PACKAGE_ORIGIN_PREFIX",
     "PRESET_ORIGIN",
+    "SubagentOutput",
     "build_composed_subagents",
     "compose_deep_agent_spec",
     "compose_subagent_specs",
-    "subagent_dispose_handler",
-    "subagent_register_handler",
 ]
