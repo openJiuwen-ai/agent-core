@@ -199,6 +199,16 @@ def test_env_non_finite_values_fallback_to_defaults(monkeypatch: pytest.MonkeyPa
     assert safe_json_repair._resolve_timeout(float("nan")) == DEFAULT_TIMEOUT_SECONDS
 
 
+def test_env_huge_integer_values_do_not_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    huge = "9" * 400
+    monkeypatch.setenv(MAX_CHARS_ENV, huge)
+
+    # 超大整数不得因 math.isfinite(int) 转 float 溢出而抛 OverflowError
+    assert safe_json_repair._resolve_max_chars(None) == int(huge)
+    assert safe_repair_loads('{"a":1,}') == {"a": 1}
+
+
 def test_default_limit_boundary_allows_exactly_max_chars(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_env(monkeypatch)
     assert DEFAULT_MAX_CHARS == 65_536

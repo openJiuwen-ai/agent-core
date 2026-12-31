@@ -63,7 +63,9 @@ def _env_int(name: str, default: int) -> int:
     except ValueError:
         logger.warning("[json_repair_guard] invalid %s=%r, fallback to default %d", name, raw, default)
         return default
-    return value if math.isfinite(value) and value > 0 else default
+    # int 天然有限，不能再过 math.isfinite（超大整数转 float 会抛 OverflowError）；
+    # 仅要求为正整数。
+    return value if value > 0 else default
 
 
 def _env_float(name: str, default: float) -> float:
