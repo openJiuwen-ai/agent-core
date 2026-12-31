@@ -191,15 +191,23 @@ class ToolResultBudgetProcessor(MessageOffloader):
     ) -> Tuple[bool, List[int]]:
         start_idx, end_idx = round_range
         modified_indices: List[int] = []
+        failed_indices: set[int] = set()
         changed = False
 
         while self._round_tool_result_size(messages, start_idx, end_idx, context) > self.config.tokens_threshold:
-            candidates = self._collect_round_candidates(messages, start_idx, end_idx, context)
+            candidates = [
+                item
+                for item in self._collect_round_candidates(messages, start_idx, end_idx, context)
+                if item[0] not in failed_indices
+            ]
             if not candidates:
                 break
             candidates.sort(key=lambda item: item[1], reverse=True)
             target_idx, _ = candidates[0]
             offloaded = await self._offload_tool_message(messages[target_idx], context)
+            if offloaded is messages[target_idx]:
+                failed_indices.add(target_idx)
+                continue
             messages[target_idx] = offloaded
             modified_indices.append(target_idx)
             changed = True
