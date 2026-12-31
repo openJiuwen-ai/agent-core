@@ -311,8 +311,11 @@ async def test_prompt_attachment_manager_keeps_history_attachment_order_in_windo
         (ProviderType.DeepSeek, None, LLMApiMode.AnthropicMessages, False),
         (ProviderType.DashScope, None, LLMApiMode.ChatCompletions, True),
         (ProviderType.DashScope, None, LLMApiMode.AnthropicMessages, False),
+        # Responses mode merges system messages into ``instructions``, so attachments stay in place.
+        (ProviderType.DashScope, None, LLMApiMode.Responses, False),
         (ProviderType.OpenAI, "dashscope", LLMApiMode.ChatCompletions, True),
         (ProviderType.OpenAI, "dashscope", LLMApiMode.AnthropicMessages, False),
+        (ProviderType.OpenAI, "dashscope", LLMApiMode.Responses, False),
         (ProviderType.OpenAI, "bailian", LLMApiMode.ChatCompletions, True),
         (ProviderType.OpenAI, "openai", LLMApiMode.ChatCompletions, False),
         (ProviderType.Anthropic, None, None, False),

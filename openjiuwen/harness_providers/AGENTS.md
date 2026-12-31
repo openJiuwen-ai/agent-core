@@ -163,7 +163,7 @@ provider packages `.agents/agent-docs/feature-impl/F_20261010_third-party-harnes
    an `interrupt_id`, and matches `update(tool_call_id)` answers to them.
 7. **The IO adapter is the only DeepAgent-facing projection.** `HarnessIOAdapter`
    emits `llm_output` / `llm_reasoning` / `tool_call` / `tool_result` /
-   `__interaction__` chunks (plus, on request, a failed turn's `task_failed`
+   `llm_stream_restart` / `__interaction__` chunks (plus, on request, a failed turn's `task_failed`
    frame and a finished turn's `answer` chunk carrying the reply segment after its last tool call, or `final_output`
    only when the turn streamed no answer text at all) and resolves `InteractiveInput` against pending
    interactions; `agent_teams.external.member_runtime` composes it instead of
@@ -259,6 +259,39 @@ provider packages `.agents/agent-docs/feature-impl/F_20261010_third-party-harnes
     Built-in tools are never removed to resolve the clash: a CLI's own
     subagents and messaging are its business, and the team's teammates are a
     layer above them.
+13. **Model stream items follow the host's capability.** `native` and
+    `native_v2` list `MODEL_STREAM_OBSERVATION`; when the host declares it they
+    switch on the agent's `stream_model_events` (`native_v2` after
+    `agent.start`, which may rebuild the inner ReAct agent) and
+    `native/model_stream.py` turns each `llm_stream_event` frame back into a
+    `ModelStreamEvent` and then into item events. Only a model in Responses
+    mode writes these frames: with Chat Completions or another API the host
+    gets no model items, and no warning. Function-call arguments go
+    out as `UPDATED {"arguments_delta"}` once a batch holds 1 KB or its first
+    delta is 200 ms old; the item's `COMPLETED` carries the whole arguments,
+    `call_id` and `name`. Every opened item is completed: by its own done
+    update, by the closing update (`interrupted` with the reason, `failed`,
+    `cancelled`), by a restart, before `native_v2` enters `PAUSED`, or at the
+    turn's end. The paused checkpoint retains the ids already taken. Envelope
+    item ids stay unique among all the turn's items: a provider id that an earlier model
+    item or a tool item uses, or that equals the item's own call id (its tool
+    item takes that), gets `#n`, and `data["provider_item_id"]` keeps the
+    provider's id. Without the capability the frames are
+    dropped, even when the agent owner turned the option on. The agent's
+    `llm_stream_restart` frame (S_04 invariant 22) reaches every host as the
+    provider event it was, and `AnswerStart` drops the partial answer from the
+    turn result;
+    with the capability the harness first closes the open items and restates
+    the kept text with a SNAPSHOT. The harness never sets
+    `interrupt_stream_on_steer`: whether a steer stops an answer stays the
+    agent owner's choice, and a stopped answer's closing update closes its
+    items like any other. `HarnessIOAdapter` projects the restart event back
+    to an `llm_stream_restart` chunk and leaves the dropped text out of the
+    turn's `answer` chunk. After a restart, the adapter uses the terminal
+    assistant text from the last known tool boundary. Native consumes final
+    answer frames and tool-only deltas that the adapter may never see. When
+    the offset is unknown (a cold resume or a tool after a restart), the
+    adapter keeps only the segment it observed after the last tool.
 
 ## Change requirements
 

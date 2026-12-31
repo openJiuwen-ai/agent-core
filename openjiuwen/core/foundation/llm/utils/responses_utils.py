@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from openjiuwen.core.common.logging import llm_logger as logger
 from openjiuwen.core.common.utils.header_utils import sanitize_headers
 from openjiuwen.core.foundation.llm.schema.message import (
+    OPENJIUWEN_TOOL_ATTACHMENTS_METADATA,
     AssistantMessage,
     BaseMessage,
     ToolMessage,
@@ -26,7 +27,15 @@ from openjiuwen.core.foundation.llm.schema.message import (
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent, ModelStreamEventKind
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.message_attachments import (
+    tool_output_with_files,
+    tool_output_with_followup,
+    user_attachment_part,
+    user_image_part,
+    within_request_limits,
+)
 from openjiuwen.core.foundation.llm.utils.provider_error import summarize_provider_error_text
+from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import ToolMediaClip, ToolMediaFollowup
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import (
     clean_unicode, normalize_model_messages, sanitize_message_content, diagnostic_request,
 )
@@ -38,6 +47,7 @@ from openjiuwen.core.foundation.llm.utils.responses_items import (
     saved_reply_items,
     sealed_copy_key,
 )
+from openjiuwen.core.foundation.llm.utils.responses_tool_images import agent_image_part, tool_image_content
 from openjiuwen.core.foundation.tool import ToolInfo
 
 if TYPE_CHECKING:
@@ -184,7 +194,23 @@ def build_request_body(
     if "tool_choice" in body:
         body["tool_choice"] = _responses_tool_choice(body["tool_choice"])
     _move_response_format_to_text(body)
-    return sanitize_message_content(clean_unicode(body))
+    cleaned = sanitize_message_content(clean_unicode(body))
+    if isinstance(body.get("input"), list):
+        # clean_unicode copies every dict, so each tool follow-up message gets its record back.
+        cleaned["input"] = [_with_followup_record(item, new) for item, new in zip(body["input"], cleaned["input"])]
+    return cleaned
+
+
+def _with_followup_record(item: Any, cleaned_item: Any) -> Any:
+    """``cleaned_item``, the cleaned copy of ``item``, with the clip records of ``item`` if it has them."""
+    if not isinstance(item, ToolMediaFollowup):
+        return cleaned_item
+    clips = [
+        clip._replace(pointer=clean_unicode(clip.pointer), note=clean_unicode(clip.note),
+                      over_limit_note=clean_unicode(clip.over_limit_note))
+        for clip in item.clips
+    ]
+    return ToolMediaFollowup(cleaned_item, clips)
 
 
 def expand_nested_extra_body(extra_body: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -278,10 +304,20 @@ def convert_messages(
 
     ``plan`` is the request plan (see ``responses_plan``). Without one, the input is built as before.
     With one, each assistant reply's saved reasoning goes back in the shape the plan's rules row
-    names (see :class:`_ReasoningReplay`).
+    names (see :class:`_ReasoningReplay`), and the files and videos sent natively keep to the row's
+    limits for one request (see ``within_request_limits``).
     """
+    return within_request_limits(functools.partial(_convert_message_list, messages), plan)
+
+
+def _convert_message_list(
+    messages: Union[str, list[BaseMessage], list[dict]],
+    plan: Optional[ResponsesRequestPlan],
+) -> tuple[str, list[dict[str, Any]]]:
     instructions: list[str] = []
     inputs: list[dict[str, Any]] = []
+    # The audio and video parts of each tool output that go after its run of outputs, by the output's id.
+    followups: dict[int, list[ToolMediaClip]] = {}
     fallback_tool_call_index = 0
     replay = _ReasoningReplay.for_plan(plan)
 
@@ -306,6 +342,13 @@ def convert_messages(
 
         if role == "tool":
             tool_result = _tool_result_item(message, content_text)
+            if tool_result is not None and plan is not None:
+                # A tool's files and video go inside where the provider takes them, and its audio and other
+                # video in a user message after the tool results (see message_attachments).
+                tool_result, clips = tool_output_with_followup(tool_result, message, plan)
+                tool_result = tool_output_with_files(tool_result, message, plan)
+                if clips:
+                    followups[id(tool_result)] = clips
             if tool_result is not None:
                 inputs.append(tool_result)
             continue
@@ -336,14 +379,52 @@ def convert_messages(
                 inputs.append(call_item)
             continue
 
+        content = message.get("content")
+        if plan is not None:
+            # Tool images go with their calls and fit the provider's limits (see responses_tool_images).
+            # The call-id map counts the parts as written, and cleaning drops blank text parts; no writer
+            # puts one in a tool-image message, so the counts still match.
+            content = tool_image_content(message, inputs, plan)
+            if content is None:
+                continue
+            content_text = _content_as_text(content)
         inputs.append(
             {
                 "role": "user",
-                "content": _user_content_parts(message.get("content"), content_text),
+                "content": _user_content_parts(content, content_text, plan),
             }
         )
 
-    return "\n\n".join(instructions), inputs
+    return "\n\n".join(instructions), _with_tool_followups(inputs, followups)
+
+
+def _with_tool_followups(
+    inputs: list[dict[str, Any]], followups: dict[int, list[ToolMediaClip]]
+) -> list[dict[str, Any]]:
+    """``inputs`` with one user message after each run of tool outputs, holding their audio and video.
+
+    ``followups`` holds each output's clips by the output's id (see ``tool_output_with_followup``). The
+    message keeps a record of them (see ``ToolMediaFollowup``).
+    """
+    if not followups:
+        return inputs
+    placed: list[dict[str, Any]] = []
+    pending: list[ToolMediaClip] = []
+    for item in inputs:
+        is_output = item.get("type") == "function_call_output"
+        if pending and not is_output:
+            placed.append(_followup_message(pending))
+            pending = []
+        placed.append(item)
+        if is_output:
+            pending.extend(followups.get(id(item), []))
+    if pending:
+        placed.append(_followup_message(pending))
+    return placed
+
+
+def _followup_message(clips: list[ToolMediaClip]) -> ToolMediaFollowup:
+    return ToolMediaFollowup({"role": "user", "content": [part for clip in clips for part in clip.parts]}, clips)
 
 
 def convert_tools(tools: Union[list[ToolInfo], list[dict], None]) -> list[dict[str, Any]]:
@@ -1473,12 +1554,33 @@ def raise_for_http_error(response: httpx.Response) -> None:
             detail = summarize_provider_error_text(text, status_code=response.status_code)
     if not detail:
         detail = "Responses request failed without an error body."
+    message = f"Error code: {response.status_code} - {detail}"
+    if response.status_code in (404, 405):
+        if not message.endswith((".", "!", "?")):
+            message += "."
+        message += _responses_address_hint(response)
     # Same shape as the OpenAI SDK's errors in Chat Completions mode, so logs and
     # text-based classifiers see the HTTP status in both API modes.
     raise OpenAIAccountResponsesError(
-        f"Error code: {response.status_code} - {detail}",
+        message,
         status_code=response.status_code,
         body=payload,
+    )
+
+
+def _responses_address_hint(response: httpx.Response) -> str:
+    """A hint for a 404 or 405: the provider may serve no Responses API at this address."""
+    try:
+        # Scheme, host, port and path only: a user:password@ part or a query string may hold credentials.
+        url = response.request.url.copy_with(username=None, password=None, query=None, fragment=None)
+        address = f" ({url})"
+    except RuntimeError:  # A response built without its request.
+        address = ""
+    # Worded for both transports: the ChatGPT login has no Chat Completions mode to fall back to.
+    return (
+        f" A 404 or 405 can also mean that this address{address} has no Responses API. Check that "
+        "api_base is the provider's Responses base (requests go to api_base + /responses). With an "
+        "API key, leaving api_mode unset uses Chat Completions instead."
     )
 
 
@@ -1526,6 +1628,9 @@ def _message_dicts(messages: Union[str, list[BaseMessage], list[dict]]) -> list[
             converted.append(dict(item))
         elif isinstance(item, ToolMessage):
             converted.append({"role": item.role, "content": item.content, "tool_call_id": item.tool_call_id})
+            if OPENJIUWEN_TOOL_ATTACHMENTS_METADATA in item.metadata:
+                files = item.metadata[OPENJIUWEN_TOOL_ATTACHMENTS_METADATA]
+                converted[-1]["metadata"] = {OPENJIUWEN_TOOL_ATTACHMENTS_METADATA: files}
         elif isinstance(item, BaseMessage):
             converted.append(item.model_dump())
         else:
@@ -1536,8 +1641,8 @@ def _message_dicts(messages: Union[str, list[BaseMessage], list[dict]]) -> list[
     return converted
 
 
-# Content part types of a Responses ``message`` item. Audio parts are not sent yet, so a
-# message that has one is still converted (and the audio dropped).
+# Content part types of a Responses ``message`` item. Audio and video parts aren't among them, so a
+# message that has one is converted like a Chat message (see _user_content_parts).
 _RESPONSES_MESSAGE_PART_TYPES = frozenset({"input_text", "input_image", "input_file", "output_text", "refusal"})
 
 
@@ -1599,11 +1704,17 @@ def _content_part_text(part: Any) -> str:
     return ""
 
 
-def _user_content_parts(content: Any, content_text: str) -> list[dict[str, Any]]:
+def _user_content_parts(
+    content: Any,
+    content_text: str,
+    plan: Optional[ResponsesRequestPlan] = None,
+) -> list[dict[str, Any]]:
     """Map user content to Responses parts in their original order.
     Adjacent text parts are merged into one ``input_text``.
-    Image and file parts are kept (see :func:`_input_media_part`).
-    Other parts (Chat-style ``file`` parts, audio, video) are dropped.
+    With a plan, file, audio and video parts go natively where the rules row takes them, and as
+    text or a note elsewhere (see ``message_attachments``).
+    Without one, image and ``input_file`` parts are kept (see :func:`_input_media_part`), and other
+    parts (Chat-style ``file`` parts, audio, video) are dropped.
     """
     if not isinstance(content, list):
         return [{"type": "input_text", "text": content_text}]
@@ -1617,7 +1728,10 @@ def _user_content_parts(content: Any, content_text: str) -> list[dict[str, Any]]
             pending_text.clear()
 
     for part in content:
-        media = _input_media_part(part)
+        media = user_attachment_part(part, plan) if plan is not None else None
+        media = media or _input_media_part(part)
+        if plan is not None and media is not None and media.get("type") == "input_image":
+            media = user_image_part(media, plan)
         if media is not None:
             flush_text()
             parts.append(media)
@@ -1642,26 +1756,8 @@ def _input_media_part(part: Any) -> Optional[dict[str, Any]]:
     if part_type in {"input_image", "input_file"}:
         return dict(part)
     if part_type == "image":
-        return _agent_image_part(part)
+        return agent_image_part(part)
     return _input_image_part(part)
-
-
-def _agent_image_part(part: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Convert agent-core's ``{"type": "image", ...}`` part to a Responses ``input_image`` part.
-
-    The image is ``data_url``, or a ``source`` dict of type ``base64`` (``media_type`` and ``data``)
-    or ``url``. Without a usable image the part is dropped.
-    """
-    image_url = part.get("data_url")
-    source = part.get("source")
-    if not image_url and isinstance(source, dict):
-        if source.get("type") == "base64" and source.get("media_type") and source.get("data"):
-            image_url = f"data:{source['media_type']};base64,{source['data']}"
-        elif source.get("type") == "url":
-            image_url = source.get("url")
-    if not isinstance(image_url, str) or not image_url:
-        return None
-    return {"type": "input_image", "image_url": image_url}
 
 
 def _input_image_part(part: Any) -> Optional[dict[str, Any]]:

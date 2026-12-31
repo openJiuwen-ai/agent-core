@@ -25,6 +25,8 @@ generated: true
 | [agent_teams/observability](#module-agent_teams-observability) |
 | [agent_teams/rails](#module-agent_teams-rails) |
 | [agent_teams/security](#module-agent_teams-security) |
+| [browser-automation](#module-browser-automation) |
+| [context-engine](#module-context-engine) |
 | [core.runner.resources_manager](#module-core-runner-resources_manager) |
 | [core.session.tracer](#module-core-session-tracer) |
 | [core/common/logging](#module-core-common-logging) |
@@ -61,9 +63,16 @@ generated: true
 | [jiuwenswarm/agents/harness](#module-jiuwenswarm-agents-harness) |
 | [jiuwenswarm/extensions_v2/management](#module-jiuwenswarm-extensions_v2-management) |
 | [jiuwenswarm/server/runtime/agent_adapter](#module-jiuwenswarm-server-runtime-agent_adapter) |
+| [llm](#module-llm) |
+| [mcp](#module-mcp) |
+| [observability](#module-observability) |
 | [rsi/harness_rsi/evaluator](#module-rsi-harness_rsi-evaluator) |
+| [session](#module-session) |
+| [single-agent](#module-single-agent) |
+| [subagents](#module-subagents) |
 | [swarmflow](#module-swarmflow) |
 | [symphony](#module-symphony) |
+| [tooling](#module-tooling) |
 
 <a id="module-agent-evolving"></a>
 
@@ -311,6 +320,22 @@ generated: true
 |---|---|---|---|---|
 | [F_20261204_0218_permission-rail-shield-cutover](F_20261204_0218_permission-rail-shield-cutover.md) | F | core 权限判定面切换 agent_shield manager（P2 第二批） | GYHHelloworld | 无独立 D：无独立 D：方案与裁决以外部文档《shield整合-任务规划.md》第 6/8 章硬约束与《P1-shield整合设计.md》§0/§4.2（P1-4 小设计，2026-12-03 评审通过）为依据，属 P2 阶段既定方案实施。 |
 
+<a id="module-browser-automation"></a>
+
+## browser-automation
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+
+<a id="module-context-engine"></a>
+
+## context-engine
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+
 <a id="module-core-runner-resources_manager"></a>
 
 ## core.runner.resources_manager
@@ -533,6 +558,8 @@ generated: true
 | [F_20261209_1900_browser-query-deadlines](F_20261209_1900_browser-query-deadlines.md) | F | 浏览器 Query 的分档与共享截止时间 | ShowHsiang | 无独立 D：两仓按已确认方案直接实施，无独立设计文档。 |
 | [F_20261223_1318_extension-skill-register](F_20261223_1318_extension-skill-register.md) | F | 扩展事件 skill.register 与目录组合工具实现归档 | yangzequ | D-20261223-1055-extension-skill-register（非本仓或待定位） |
 | [F_20261223_2119_extension-rail-register](F_20261223_2119_extension-rail-register.md) | F | 扩展事件 rail.register 契约与 DeepAgent 装配拦截实现归档 | yangzequ | D-20261222-1956-extension-rail-register（非本仓或待定位） |
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+| [F_20261229_1732_subagent-execution-environment](F_20261229_1732_subagent-execution-environment.md) | F | Work 和 Code 子 Agent 继承主 Agent 的执行环境 | 聪 | [D-20261229-1608-subagent-execution-environment](../designs/active/D-20261229-1608-subagent-execution-environment/design.md) |
 | [F_20_react-iteration-limit](F_20261011_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
 | [F_21_browser-decision-observation-handoff](F_20261013_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
 | [F_21_cua-desktop-subagent](F_20261014_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |
@@ -689,6 +716,31 @@ generated: true
 |---|---|---|---|---|
 | [F_20261209_1010_subagent-compose-extension](F_20261209_1010_subagent-catalog-extension_subagent-compose-extension.md) | F | 扩展包通过 subagent.dispose 和 subagent.register 管理子代理 | 聪 | [D-20261204-1106-subagent-catalog-extension](../designs/active/D-20261204-1106-subagent-catalog-extension/design.md) |
 
+<a id="module-llm"></a>
+
+## llm
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+| [F_20261229_1821_chat-effort-templates](F_20261229_1821_chat-effort-templates.md) | F | 自定义 Chat 推理模板的实现与验证 | lizhiyuan | [D-20261229-1821-chat-effort-templates](../designs/active/D_20261229_1821_chat-effort-templates/design.md) |
+
+<a id="module-mcp"></a>
+
+## mcp
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+
+<a id="module-observability"></a>
+
+## observability
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+
 <a id="module-rsi-harness_rsi-evaluator"></a>
 
 ## rsi/harness_rsi/evaluator
@@ -696,6 +748,30 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_0218_permission-rail-shield-cutover](F_20261204_0218_permission-rail-shield-cutover.md) | F | core 权限判定面切换 agent_shield manager（P2 第二批） | GYHHelloworld | 无独立 D：无独立 D：方案与裁决以外部文档《shield整合-任务规划.md》第 6/8 章硬约束与《P1-shield整合设计.md》§0/§4.2（P1-4 小设计，2026-12-03 评审通过）为依据，属 P2 阶段既定方案实施。 |
+
+<a id="module-session"></a>
+
+## session
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+
+<a id="module-single-agent"></a>
+
+## single-agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+
+<a id="module-subagents"></a>
+
+## subagents
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1732_subagent-execution-environment](F_20261229_1732_subagent-execution-environment.md) | F | Work 和 Code 子 Agent 继承主 Agent 的执行环境 | 聪 | [D-20261229-1608-subagent-execution-environment](../designs/active/D-20261229-1608-subagent-execution-environment/design.md) |
 
 <a id="module-swarmflow"></a>
 
@@ -713,3 +789,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_1520_compose-experience](F_20261221_1520_compose-experience.md) | F | 编排经验与普通策略共用一次路由 | lin-xiaoyu | [D-20261221-1454-compose-experience](../designs/active/D-20261221-1454-compose-experience/design.md) |
+
+<a id="module-tooling"></a>
+
+## tooling
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261229_1205_responses-four-abilities](F_20261229_1205_responses-native-support_responses-four-abilities.md) | F | Responses phase 3: reasoning back, tools mid-task, tool images and files, stream updates | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |

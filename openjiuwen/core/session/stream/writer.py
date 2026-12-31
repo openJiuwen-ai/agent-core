@@ -6,7 +6,7 @@ from pydantic import BaseModel, ValidationError
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.core.common.logging import session_logger, LogEventType
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.session.stream.base import OutputSchema, TraceSchema, CustomSchema
 from openjiuwen.core.session.stream.emitter import StreamEmitter
 
@@ -23,7 +23,8 @@ class StreamWriter(Generic[T, S]):
         self._stream_emitter = stream_emitter
         self._schema_type = schema_type
 
-    async def write(self, stream_data: T) -> None:
+    async def write(self, stream_data: T) -> bool:
+        """Write one chunk; return False when the stream is already closed."""
         if stream_data is None:
             raise build_error(StatusCode.STREAM_WRITER_WRITE_STREAM_VALIDATION_ERROR,
                               stream_type=self._schema_type.__name__,
@@ -35,20 +36,17 @@ class StreamWriter(Generic[T, S]):
                               stream_type=self._schema_type.__name__,
                               stream_data=stream_data, reason=e)
         try:
-            await self._do_write(validated_data)
+            return await self._do_write(validated_data)
         except Exception as error:
             raise build_error(StatusCode.STREAM_WRITER_WRITE_STREAM_ERROR, cause=error, stream_data=stream_data,
                               reason=error)
 
-    async def _do_write(self, validated_data: S) -> None:
-        if self._stream_emitter and not self._stream_emitter.is_closed():
-            await self._stream_emitter.emit(validated_data)
-        else:
-            session_logger.warning(
-                "Stream message discarded, emitter already closed",
-                event_type=LogEventType.SESSION_STREAM_CHUNK,
-                metadata={"data_type": type(validated_data).__name__}
-            )
+    async def _do_write(self, validated_data: S) -> bool:
+        if self._stream_emitter.is_closed():
+            logger.warning("Stream message discarded, emitter already closed")
+            return False
+        await self._stream_emitter.emit(validated_data)
+        return True
 
 
 class OutputStreamWriter(StreamWriter[dict, OutputSchema]):

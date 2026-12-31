@@ -3,7 +3,7 @@
 
 """Persist and enforce team placement for shared organizations."""
 
-from sqlalchemy import Select, delete, exists, select
+from sqlalchemy import Select, delete, exists, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
@@ -23,6 +23,7 @@ from openjiuwen.agent_teams.organization.schema import (
     OrgTeamPlacementRecord,
     OrgTeamPlacementSource,
     OrgTeamPlacementState,
+    OrgTurnRoute,
 )
 
 DISSOLVING = "membership_dissolving"
@@ -184,6 +185,11 @@ class OrgTeamPlacementStore:
             organization.metadata_json = json_dumps(metadata)
             for row in rows:
                 row.state = OrgTeamPlacementState.PENDING_DETACH
+            await session.execute(update(OrgTurnRoute).where(
+                col(OrgTurnRoute.organization_id) == self.organization_id,
+                col(OrgTurnRoute.session_id) == self.session_id,
+                col(OrgTurnRoute.status).in_(("running", "waiting")),
+            ).values(status="expired"))
             await session.commit()
             return [OrgTeamPlacement.model_validate(row) for row in rows]
 

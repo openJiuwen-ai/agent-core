@@ -18,12 +18,18 @@ import anyio
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.execution_environment import execution_environment_overlay
 from openjiuwen.core.sys_operation.local.utils import InvokeData, OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.sys_operation.managed_shell import current_managed_shell, wait_for_cleanup
 from openjiuwen.core.sys_operation.local.windows_elevation import observed_launch
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.shell import BaseShellOperation, ShellType
+from openjiuwen.core.sys_operation.shell_discovery import (
+    available_bash as _available_bash,
+    available_sh as _available_sh,
+    git_bash_environment,
+)
 from openjiuwen.core.sys_operation.base import OperationMode
 from openjiuwen.core.sys_operation.registry import operation
 from openjiuwen.core.sys_operation.result import (
@@ -60,6 +66,27 @@ _POWERSHELL_TOKENS = (
     "$env:", "$psversiontable", "$null", "$true", "$false",
 )
 
+# Approved verbs (`Get-Verb`) plus the unapproved ones used by built-in *-Object cmdlets. Matching any
+# `word-word` name instead would also catch CLIs such as docker-compose, pre-commit and apt-get.
+_CMDLET_VERBS = (
+    "add", "approve", "assert", "backup", "block", "build", "checkpoint", "clear", "close", "compare",
+    "complete", "compress", "confirm", "connect", "convert", "convertfrom", "convertto", "copy", "debug",
+    "deny", "deploy", "disable", "disconnect", "dismount", "edit", "enable", "enter", "exit", "expand",
+    "export", "find", "foreach", "format", "get", "grant", "group", "hide", "import", "initialize",
+    "install", "invoke", "join", "limit", "lock", "measure", "merge", "mount", "move", "new", "open",
+    "optimize", "out", "ping", "pop", "protect", "publish", "push", "read", "receive", "redo", "register",
+    "remove", "rename", "repair", "request", "reset", "resize", "resolve", "restart", "restore", "resume",
+    "revoke", "save", "search", "select", "send", "set", "show", "skip", "sort", "split", "start", "step",
+    "stop", "submit", "suspend", "switch", "sync", "tee", "test", "trace", "unblock", "undo", "uninstall",
+    "unlock", "unprotect", "unpublish", "unregister", "update", "use", "wait", "watch", "where", "write",
+)
+_CMDLET_NAME_PATTERN = re.compile(rf"(?:{'|'.join(_CMDLET_VERBS)})-[a-z][a-z0-9]*(?=\s|$)", re.IGNORECASE)
+# `<<TAG ... TAG`, or up to the end when unterminated; `<<<` is a here-string and has no body.
+_HEREDOC_PATTERN = re.compile(
+    r"""(?<!<)<<-?[ \t]*(?P<quote>['"]?)(?P<tag>[A-Za-z_]\w*)(?P=quote)(?P<rest>[^\r\n]*)\r?\n"""
+    r""".*?(?:^[ \t]*(?P=tag)[ \t]*\r?$|\Z)""",
+    re.DOTALL | re.MULTILINE,
+)
 _PS_VARIABLE_PATTERN = re.compile(r"(^|[\s;(])\$[A-Za-z_][A-Za-z0-9_]*")
 # `$name = ...` assignments are PowerShell-only; bash assigns without the `$` sigil.
 _PS_ASSIGNMENT_PATTERN = re.compile(r"(^|[\s;(])\$[A-Za-z_][A-Za-z0-9_]*\s*[-+*/]?=(?!=)")
@@ -133,7 +160,7 @@ def _looks_like_powershell(command: str) -> bool:
         return True
     if _PS_ASSIGNMENT_PATTERN.search(command):
         return True
-    return False
+    return _has_cmdlet_segment(command)
 
 
 def _available_powershell() -> str:
@@ -148,67 +175,6 @@ def _available_powershell() -> str:
         if resolved:
             return resolved
     return "powershell"
-
-
-def _is_wsl_bash_path(path: str) -> bool:
-    normalized = os.path.normcase(os.path.normpath(path))
-    system_root = os.path.normcase(os.path.normpath(os.environ.get("SystemRoot") or r"C:\Windows"))
-    return normalized == os.path.join(system_root, "system32", "bash.exe") or (
-        "\\microsoft\\windowsapps\\bash.exe" in normalized
-    )
-
-
-def _git_bash_candidates() -> list[pathlib.Path]:
-    candidates: list[pathlib.Path] = []
-    env_path = os.environ.get("GIT_BASH") or os.environ.get("GIT_BASH_PATH")
-    if env_path:
-        candidates.append(pathlib.Path(env_path))
-
-    for root in (
-        os.environ.get("ProgramFiles"),
-        os.environ.get("ProgramFiles(x86)"),
-        os.environ.get("LocalAppData") and str(pathlib.Path(os.environ["LocalAppData"]) / "Programs"),
-    ):
-        if root:
-            candidates.append(pathlib.Path(root) / "Git" / "bin" / "bash.exe")
-
-    git_path = shutil.which("git")
-    if git_path:
-        git_exe = pathlib.Path(git_path)
-        # Typical layout: C:\Program Files\Git\cmd\git.exe -> ..\bin\bash.exe
-        candidates.append(git_exe.parent.parent / "bin" / "bash.exe")
-
-    return candidates
-
-
-def _available_git_bash() -> str | None:
-    if os.name != "nt":
-        return None
-    for candidate in _git_bash_candidates():
-        if candidate.exists():
-            return str(candidate)
-    return None
-
-
-def _available_bash(*, allow_wsl: bool = True) -> str | None:
-    if os.name == "nt":
-        git_bash = _available_git_bash()
-        if git_bash:
-            return git_bash
-    resolved = shutil.which("bash")
-    if resolved and (allow_wsl or not _is_wsl_bash_path(resolved)):
-        return resolved
-    return None
-
-
-def _available_sh() -> str | None:
-    if os.name == "nt":
-        for bash_path in (_available_git_bash(),):
-            if bash_path:
-                sh_path = pathlib.Path(bash_path).parent.parent / "usr" / "bin" / "sh.exe"
-                if sh_path.exists():
-                    return str(sh_path)
-    return shutil.which("sh")
 
 
 def _strip_matching_quotes(value: str) -> str:
@@ -277,6 +243,19 @@ def _segment_base_command(segment: str) -> str:
         return ""
     base = _strip_matching_quotes(tokens[0]).rsplit("/", maxsplit=1)[-1].rsplit("\\", maxsplit=1)[-1].lower()
     return base[:-4] if base.endswith(".exe") else base
+
+
+def _has_cmdlet_segment(command: str) -> bool:
+    """Return whether any command segment starts with a Verb-Noun cmdlet name."""
+    # Heredoc bodies are data: a line such as "Read-only mode" is not a cmdlet.
+    command = _HEREDOC_PATTERN.sub(lambda match: match.group("rest"), command)
+    for segment in _split_shell_segments(command):
+        # Match the raw text: a path such as ./start-server is a script, not a cmdlet.
+        match = _CMDLET_NAME_PATTERN.match(segment)
+        # An executable of that name on PATH (wait-on, test-storybook) is a CLI, not a cmdlet.
+        if match and shutil.which(match.group()) is None:
+            return True
+    return False
 
 
 def _looks_like_posix(command: str) -> bool:
@@ -447,7 +426,9 @@ class ShellOperation(BaseShellOperation):
         Returns:
             asyncio.subprocess.Process
         """
-        args, use_shell, _ = self._resolve_execution_plan(command, shell_type)
+        args, use_shell, shell_name = self._resolve_execution_plan(command, shell_type)
+        if os.name == "nt" and shell_name == "bash":
+            env = {**env, **git_bash_environment(args[0])}
 
         if background:
             stdout = asyncio.subprocess.DEVNULL
@@ -674,14 +655,11 @@ class ShellOperation(BaseShellOperation):
                     event_type=LogEventType.SYS_OP_ERROR,
                     metadata={"command": command[:200]},
                 )
-            if os.name == "nt":
-                system_encoding = self._detect_shell_encoding()
-                if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
-                    lang_encoding = self._get_lang_encoding(system_encoding)
-                    exec_env["LANG"] = f"C.{lang_encoding}"
+            code_page = self._uses_code_page(command, shell_type_enum)
+            self._set_windows_locale(exec_env, environment, code_page)
             # Apply policy and sandbox checks to the original, unmodified command.
             launch = command
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+            encoding, fallback_encoding = self._output_encodings(options, code_page)
             if (options or {}).get("observe_windows_elevation"):
                 if os.name != "nt" or shell_type_enum not in (ShellType.AUTO, ShellType.POWERSHELL):
                     return _create_exec_cmd_err("Windows elevation requires PowerShell")
@@ -690,8 +668,10 @@ class ShellOperation(BaseShellOperation):
                     return _create_exec_cmd_err("Expected one literal Start-Process with explicit -Verb RunAs")
                 shell_type_enum = ShellType.POWERSHELL
                 # The observation script writes UTF-8 JSON, not the console code page.
-                encoding = "utf-8"
+                encoding, fallback_encoding = "utf-8", None
             managed = current_managed_shell(self)
+            if managed is not None:
+                managed.fallback_encoding = fallback_encoding
             proc = await self._create_subprocess(launch, actual_cwd, exec_env, shell_type=shell_type_enum)
             if managed is not None:
                 try:
@@ -708,7 +688,8 @@ class ShellOperation(BaseShellOperation):
             else:
                 track_sid = _track_shell_process(proc)
                 try:
-                    process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
+                    process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout,
+                                                                    fallback_encoding=fallback_encoding)
                     invoke_data = await process_handler.invoke()
                 except BaseException:
                     terminate_shell_process(proc)
@@ -855,20 +836,17 @@ class ShellOperation(BaseShellOperation):
                     event_type=LogEventType.SYS_OP_ERROR,
                     metadata={"command": command[:200]},
                 )
-            if os.name == "nt":
-                system_encoding = self._detect_shell_encoding()
-                if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
-                    lang_encoding = self._get_lang_encoding(system_encoding)
-                    exec_env["LANG"] = f"C.{lang_encoding}"
+            code_page = self._uses_code_page(command, shell_type_enum)
+            self._set_windows_locale(exec_env, environment, code_page)
             process = await self._create_subprocess(
                 command, actual_cwd, exec_env, shell_type=shell_type_enum, stream=True,
             )
             track_sid = _track_shell_process(process)
 
             chunk_size = (options or {}).get("chunk_size", 1024)
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+            encoding, fallback_encoding = self._output_encodings(options, code_page)
             process_handler = OperationUtils.create_handler(process=process, chunk_size=chunk_size, encoding=encoding,
-                                                            timeout=timeout)
+                                                            timeout=timeout, fallback_encoding=fallback_encoding)
 
             def _stream_event_trans(stream_event_data: StreamEvent, data_idx: int) -> Optional[ExecuteCmdStreamResult]:
                 """Transform raw StreamEvent to structured ExecuteCmdStreamResult"""
@@ -1036,13 +1014,19 @@ class ShellOperation(BaseShellOperation):
                 )
 
             exec_env = OperationUtils.prepare_environment(environment)
+            code_page = self._uses_code_page(command, shell_type_enum)
+            self._set_windows_locale(exec_env, environment, code_page)
             process = await self._create_subprocess(
                 command, actual_cwd, exec_env, shell_type=shell_type_enum, background=True
             )
             track_sid = _track_shell_process(process)
 
             receipt = SHELL_PROCESS_REGISTRY.background_receipt(process)
-            process_handler = OperationUtils.create_handler(process=process)
+            encoding, fallback_encoding = (
+                self._output_encodings(None, code_page) if os.name == "nt" else ("utf-8", None)
+            )
+            process_handler = OperationUtils.create_handler(process=process, encoding=encoding,
+                                                            fallback_encoding=fallback_encoding)
             try:
                 pid, err = await process_handler.background(grace=grace)
             except BaseException:
@@ -1321,29 +1305,50 @@ class ShellOperation(BaseShellOperation):
         wrapper = self._BUFFERING_WRAPPERS.get(os_name)
         return wrapper(command) if wrapper else command
 
-    @staticmethod
-    def _detect_shell_encoding() -> str:
-        """Detect the shell output encoding for the current system.
-        """
-
-        try:
-            encoding = locale.getpreferredencoding(False)
-            return encoding if encoding else "utf-8"
-        except Exception:
-            return "utf-8"
+    def _uses_code_page(self, command: str, shell_type: ShellType) -> bool:
+        """Whether the shell that will run the command is cmd or PowerShell on Windows."""
+        return os.name == "nt" and self._resolve_execution_plan(command, shell_type)[2] not in ("bash", "sh")
 
     @staticmethod
-    def _get_lang_encoding(encoding: str) -> str:
-        """Convert encoding name to LANG-style encoding name using Python's codec registry.
+    def _set_windows_locale(
+            exec_env: Dict[str, str], environment: dict[str, str | None] | None, code_page: bool,
+    ) -> None:
+        """Set the locale that Git Bash and its tools use on Windows.
 
-        Args:
-            encoding: Python encoding name (e.g., 'cp936', 'gbk', 'utf-8')
-
-        Returns:
-            LANG-style encoding name (e.g., 'GBK', 'UTF-8')
+        Git Bash re-encodes the command line with the locale's charset, so a code
+        page locale would store heredoc text in that code page. Under cmd and
+        PowerShell the locale instead matches the code page their output is decoded
+        with. Locale variables set by the caller are kept.
         """
-        try:
-            info = codecs.lookup(encoding)
-            return info.name.upper()
-        except LookupError:
-            return encoding.upper()
+        if os.name != "nt":
+            return
+        explicit = {key.upper() for key in execution_environment_overlay(environment)}
+        if code_page:
+            charset = codecs.lookup(locale.getencoding()).name.upper()
+            if "LANG" not in explicit and charset != "UTF-8":
+                exec_env["LANG"] = f"C.{charset}"
+            return
+        for name in ("LC_ALL", "LC_CTYPE", "LANG"):
+            charset = exec_env.get(name, "").partition(".")[2].partition("@")[0]
+            if name not in explicit and charset.lower() not in ("utf-8", "utf8"):
+                exec_env.pop(name, None)
+        if "LANG" not in explicit:
+            exec_env.setdefault("LANG", "C.UTF-8")
+
+    @staticmethod
+    def _output_encodings(options: Optional[Dict[str, Any]], code_page: bool) -> tuple[str, str | None]:
+        """Return the output encoding and the fallback for lines that are not valid in it.
+
+        An encoding requested by the caller is used as is. Otherwise cmd and
+        PowerShell output is in the system code page. Git Bash output is UTF-8 with
+        the code page as fallback, because native programs ignore the UTF-8 locale.
+        """
+        requested = (options or {}).get("encoding")
+        if requested:
+            return requested, None
+        # Unlike getpreferredencoding(), getencoding() ignores Python's own UTF-8 mode.
+        if code_page:
+            return locale.getencoding(), None
+        if os.name == "nt":
+            return "utf-8", locale.getencoding()
+        return locale.getpreferredencoding(False) or "utf-8", None

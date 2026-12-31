@@ -197,13 +197,15 @@ def load_subagent_spec(
         subagent_dir: Directory that contains ``.subagent.json``.
         language: Language used to render the persona into the system prompt.
         origin: Optional origin label written onto the spec.
-        package_root: Root that the manifest's relative paths must stay inside;
-            defaults to ``subagent_dir``.
+        package_root: Root containing the declaration directory and its resources.
+            Defaults to ``subagent_dir``.
     """
     from openjiuwen.harness.resources.extension_loader import _load_agent_subtemplate
 
     directory = Path(subagent_dir).expanduser().resolve(strict=True)
     root = Path(package_root).expanduser().resolve(strict=True) if package_root is not None else directory
+    if not directory.is_relative_to(root):
+        raise ValueError(f"sub-agent path escapes the package root: {subagent_dir!r}")
     template = _load_agent_subtemplate(directory, package_root=root, allow_builtin_rails=True)
     spec = _adapt_agent_template_to_subagent_spec(template, BuildContext(language=language))
     update: dict[str, Any] = {}
@@ -218,6 +220,52 @@ def load_subagent_spec(
     if origin is not None:
         update["origin"] = origin
     return spec.model_copy(update=update) if update else spec
+
+
+def bind_subagent_resources(specs: list[SubAgentSpec], package_root: str | Path | None) -> None:
+    """Bind files on validated, private declarations before leaving the package handler."""
+    from openjiuwen.harness.manifest.builtin_elements import PACKAGE_SKILLS
+    from openjiuwen.harness.manifest.meta_elements import RAIL_FILE, TOOL_FILE
+
+    root = None
+
+    def resolve(raw: str, *, directory: bool = False) -> str:
+        nonlocal root
+        if package_root is None or not isinstance(raw, str) or not raw:
+            raise ValueError(f"Missing package root or resource path: {raw!r}")
+        if root is None:
+            root = Path(package_root).resolve(strict=True)
+        target = (root / raw).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"Subagent resource escapes the package root: {raw!r}")
+        if directory:
+            if not (target / "SKILL.md").is_file() or any(p.is_symlink() for p in target.rglob("*")):
+                raise ValueError(f"Invalid packaged skill: {raw!r}")
+        elif not target.is_file():
+            raise ValueError(f"Expected a file: {raw!r}")
+        return str(target)
+
+    for spec in specs:
+        for item in [*spec.tools, *(spec.rails or ())]:
+            kind = getattr(item, "type", None)
+            if kind in (RAIL_FILE, TOOL_FILE):
+                item.params["file_path"] = resolve(item.params.get("file_path"))
+            elif kind == PACKAGE_SKILLS:
+                # Legacy directory declarations already contain a mount rail.
+                item.params["skill_dirs"] = [resolve(path, directory=True) for path in item.params["skill_dirs"]]
+        directories = []
+        ordinary = []
+        for path in spec.skills or ():
+            if path.startswith("skills/"):
+                directories.append(resolve(path, directory=True))
+            else:
+                ordinary.append(path)
+        if directories:
+            if len({Path(path).name for path in directories}) != len(directories):
+                raise ValueError("Duplicate packaged skill directory name")
+            mount = RailSpec(type=PACKAGE_SKILLS, params={"skill_dirs": directories})
+            spec.rails = [*(spec.rails or ()), mount]
+            spec.skills = ordinary or None
 
 
 def _resolve_tools(specs: list[Any], *, language: str, ctx: BuildContext) -> list[Tool | ToolCard]:

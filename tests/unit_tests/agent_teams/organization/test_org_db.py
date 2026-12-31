@@ -42,6 +42,7 @@ async def test_org_db_context_creates_static_tables():
         )
     assert set(ORG_STATIC_TABLE_NAMES).issubset(table_names)
     assert "org_team_placement" not in table_names
+    assert "org_turn_route" not in table_names
     assert {"org_summary_team", "org_summary_execution"}.issubset(table_names)
     assert "read_at" not in message_columns
     assert "read_at" not in receipt_columns

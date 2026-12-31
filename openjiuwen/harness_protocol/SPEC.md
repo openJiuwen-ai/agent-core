@@ -123,6 +123,11 @@ provider `provider_session_id`、`turn_id`、`item_id`、`correlation_id` 和 `c
   channel，以及 DELTA/SNAPSHOT/FINAL operation；
 - `ItemLifecycleEvent`：`item_type="step"` 表示一次 Agent Loop 控制循环；工具调用、命令、文件变更、
   子 Agent 等使用各自 item type，仅作为 provider item 观测；
+  宿主声明 `HostCapability.MODEL_STREAM_OBSERVATION` 时，模型写出的每个输出项（reasoning、message、
+  function_call 等）是一组以其类型为 `item_type` 的 item 事件：STARTED，仅 function_call 以 UPDATED
+  分批携带参数，恰好一个 COMPLETED，`data["status"]` 说明结束方式；流中断、停止或 Turn 结束时也必须
+  关闭。文本与 reasoning 仍以 `OutputEvent` delta 交付，不在 item 中重复。仅 Responses 模式的模型
+  流式产生这些更新，使用 Chat Completions 或其他 API 时宿主收不到模型 item。未声明时不发出这些 item；
 - `UsageUpdatedEvent`：标准化 token usage，显式区分 DELTA/CUMULATIVE；
 - `ModelRequestEvent`：一次物理模型请求（请求消息、system instructions、工具定义、采样参数、回复、
   response id / finish reasons / time_to_first_chunk、本次 usage；usage 按 GenAI 约定，`input_tokens` 是整个 prompt，缓存命中

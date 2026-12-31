@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 
 import httpx
@@ -20,6 +21,7 @@ from openjiuwen.core.foundation.llm import (
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import DEFAULT_OPENAI_ACCOUNT_BASE_URL
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body, convert_messages
+from tests.unit_tests.fixtures.tiny_pdf import tiny_pdf
 
 _DATA_URL = "data:image/png;base64,iVBORw0KGgo="
 _REASONING = {
@@ -39,7 +41,9 @@ _ANSWER = {
     "phase": "final_answer",
     "content": [{"type": "output_text", "text": "It is 4.", "annotations": []}],
 }
-_PDF = {"type": "input_file", "filename": "report.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}
+# A whole PDF: one that can't be read goes as a note.
+_PDF_URL = "data:application/pdf;base64," + base64.b64encode(tiny_pdf("Q3 report")).decode()
+_PDF = {"type": "input_file", "filename": "report.pdf", "file_data": _PDF_URL}
 _RESPONSES_SSE = (
     "event: response.output_text.delta\n"
     'data: {"delta":"ok"}\n\n'

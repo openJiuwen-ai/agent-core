@@ -36,7 +36,7 @@ import hashlib
 from typing import Any, Container, Iterable, Mapping, Optional
 from urllib.parse import urlparse
 
-from openjiuwen.core.foundation.llm.schema.message import BaseMessage
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_ATTACHMENTS_METADATA, BaseMessage
 from openjiuwen.core.foundation.llm.utils.endpoint_profiles import responses_rules_for_origin
 
 RESPONSES_ITEMS_KEY = "responses_items"
@@ -101,13 +101,18 @@ def without_reply_items(messages: Any) -> Any:
 
 
 def reply_items_summary(metadata: Any) -> Any:
-    """``metadata`` with its saved reply items cut down to their count and types, for traces.
+    """Trace metadata without stored tool attachments and with saved reply items reduced to counts and types.
 
-    Any other value under the key (another version, or a damaged store) is cut down to its
-    ``version`` and the length of its ``items`` list (0 without one). Metadata without the key
+    Any other value under the reply items key (another version, or a damaged store) is cut down to
+    its ``version`` and the length of its ``items`` list (0 without one). Metadata without either key
     comes back as it is.
     """
-    if not isinstance(metadata, Mapping) or RESPONSES_ITEMS_KEY not in metadata:
+    if not isinstance(metadata, Mapping):
+        return metadata
+    if OPENJIUWEN_TOOL_ATTACHMENTS_METADATA in metadata:
+        metadata = dict(metadata)
+        del metadata[OPENJIUWEN_TOOL_ATTACHMENTS_METADATA]
+    if RESPONSES_ITEMS_KEY not in metadata:
         return metadata
     saved = metadata[RESPONSES_ITEMS_KEY]
     version = saved.get("version") if isinstance(saved, Mapping) else None

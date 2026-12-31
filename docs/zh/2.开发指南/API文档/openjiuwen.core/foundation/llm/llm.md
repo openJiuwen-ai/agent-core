@@ -252,6 +252,56 @@ class openjiuwen.core.foundation.llm.model_clients.base_model_client.BaseModelCl
 
 ---
 
+## apply_reasoning_plan(params: dict, plan: ReasoningPlan, *, override: bool = False) -> None
+
+下面两个函数返回的 `ReasoningPlan` 包含 SDK 参数、额外请求字段和警告。`apply_reasoning_plan` 直接更新 `params`，默认保留已有值。传入 `override=True` 可用计划中的值覆盖同名参数。
+
+---
+
+## build_anthropic_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+自定义 Anthropic Messages 接口调用此函数选择推理格式。请按接口要求选择模板，避免同时指定其他推理控制项。使用服务端默认值时跳过此调用。
+
+* `anthropic` 使用 `thinking.type=adaptive`，`anthropic-deepseek` 使用 `thinking.type=enabled`。两者都把档位写入 `output_config.effort`，保留顶层或 `extra_body` 中的 `output_config.format`。
+* `anthropic-zai` 使用 `thinking.type=enabled`，档位写入请求体顶层的 `reasoning_effort`。
+* `anthropic-budget` 使用 `thinking.type=enabled`，将无前导零的十进制字符串转换为整数 `thinking.budget_tokens`。预算须在 1024 至 999999999 之间，且小于请求的 `max_tokens`。
+* `anthropic-qwen` 仅用于关闭推理。传入 `value="false", disabled=True`，请求体顶层发送布尔值 `enable_thinking=false`。
+* `anthropic-qwen-budget` 将一至九位无前导零的正整数字符串转换为顶层整数 `thinking_budget`。该模板不支持关闭，也不添加 `thinking` 字段。
+
+`anthropic`、`anthropic-deepseek`、`anthropic-zai` 和 `anthropic-budget` 都用 `value="disabled", disabled=True` 关闭推理，只发送 `thinking.type=disabled`。其他档位值限 1–64 位 ASCII 字母、数字、点、连字符或下划线。无效模板或值触发 `MODEL_INVOKE_PARAM_ERROR`。
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_anthropic_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_anthropic_effort_plan("anthropic", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
+## build_chat_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+自定义 Chat Completions 接口可显式选择推理参数格式。模板不改变请求地址，也不按模型名改写档位。使用服务端默认值时跳过此调用，显式设置时避免同时指定其他推理控制项。
+
+* `openai`、`openrouter`、`string-thinking` 分别写入 `reasoning_effort`、`reasoning.effort`、`thinking`。关闭时传入服务端约定的值。
+* `deepseek`、`zai`、`qwen`、`together` 同时传入开关和 `reasoning_effort`。设置 `disabled=True` 时只发送开关，前两者要求 `value="disabled"`，后两者要求 `value="false"`。
+* `vllm` 仅用于关闭推理。传入 `value="false", disabled=True`，发送 `chat_template_kwargs.enable_thinking=false`，合并顶层和 `extra_body` 中的 `chat_template_kwargs`，保留其他选项。该开关优先于模型的自动推理配置 `reasoning`。
+* `thinking-budget` 将一至九位无前导零的正整数字符串转换为 `thinking_budget` 数字，不支持关闭。
+* 其他模板的值限 1–64 位 ASCII 字母、数字、点、连字符或下划线。无效输入触发 `MODEL_INVOKE_PARAM_ERROR`。
+
+下面的示例发送 `{"thinking":{"type":"enabled"},"reasoning_effort":"high"}`。
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_chat_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_chat_effort_plan("deepseek", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
 ## class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIModelClient
 
 ```
@@ -295,6 +345,12 @@ class openjiuwen.core.foundation.llm.model_clients.responses_model_client.Respon
 * **从不发送**：`n` 与思考预算（`thinking_budget`、`thinking.budget_tokens` 等）。
 
 类型不是 `function` 的工具（`web_search`、`mcp` 等）按原样发出；是否可用取决于 provider。
+
+工具图片（见工具 API 文档“工具结果中的图片”）在接受它的端点（OpenAI、ChatGPT 登录、OpenRouter、DeepSeek、Kimi、Qwen 与 MiniMax）上放入对应调用的 `function_call_output`，在其他端点上放在工具结果之后的用户消息中。每张图片发送前先按 provider 的限制调整（OpenAI 与 ChatGPT 登录还缩小到最长边 1750 像素）：缩小、转为 PNG，无法发送时替换为一条简短说明。provider 拒绝把图片放在工具结果中时，请求会把图片放在用户消息中再发送一次，此后客户端对该模型记住这一点。`extensions.responses.tool_image_placement`（默认 `"auto"`，或 `"inside"`、`"separate"`）按模型设置放置方式。
+
+工具返回的文件与视频（见工具 API 文档“工具结果中的文件、音频与视频”）在 provider 文档说明支持的地方放入对应调用的 `function_call_output`：OpenAI 与 ChatGPT 登录上为 OpenAI 所列的文件类型，OpenRouter 上为 PDF，MiniMax 上为视频。用户消息中，文件在 OpenAI、ChatGPT 登录、OpenRouter 与 GLM 上发送，音频在 OpenRouter、`qwen3.8-omni-flash` 与 `gpt-6.3-astra` 上发送，视频在 OpenRouter、MiniMax 与 `qwen3.8-omni-flash`（只接收视频链接）上发送。工具返回的音频（以及其他端点上的视频）按同样方式，放入紧跟工具结果之后的一条用户消息。在其他地方，以及文件无法读取、为空或超过 provider 的限制时，模型改为得到文件的文本或一条简短说明。若 provider 在请求打开时即拒绝工具返回的音频或视频（OpenRouter 对不接收它们的模型，OpenAI 以 `audio_too_large`），请求会把这些片段改为说明再发送一次，此后客户端记住这一点。ChatGPT 登录在响应流中报告 `audio_too_large`，因此在该登录上错误会直接抛出。Kimi 只接收 base64 图片，以链接给出的图片替换为一条说明。
+
+`init_model(api_mode=...)` 与 `ReActAgentConfig.configure_model_client(api_mode=...)` 用于选择模式；未设置时为 Chat Completions。Responses 模式下，GLM 的 Chat Completions 地址（`open.bigmodel.cn` 或 `api.z.ai` 上的 `.../paas/v4`）在构造客户端时即被拒绝，错误信息会给出 GLM 的 Responses 地址。`/responses` 返回 404 或 405 时，错误信息会提示检查 `api_base`。
 
 **参数**：
 

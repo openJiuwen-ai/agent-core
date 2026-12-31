@@ -119,6 +119,18 @@ boundary. Do not introduce Round aliases for these concepts.
     `AUTH_FALLBACK_REQUEST_TYPE` provider interaction before switching and
     announces the switch with an `AUTH_FALLBACK_EVENT_TYPE` provider event.
     Both names are the contract between providers and hosts.
+20. Model stream items are gated by `HostCapability.MODEL_STREAM_OBSERVATION`
+    and come only from a model in Responses mode: with Chat Completions or
+    another API a host that declares the capability gets none. Each output
+    item the model writes is one `ItemLifecycleEvent` sequence typed by the
+    item (`reasoning`, `message`, `function_call`, ...): STARTED, UPDATED only
+    for batched function-call arguments, and exactly one COMPLETED with
+    `data["status"]`, also when the stream breaks, is stopped or the turn
+    ends. Text and reasoning stay `OutputEvent`s. Without the capability,
+    hosts receive no model items or restart snapshots. Both `native` and
+    `native_v2` drop raw `llm_stream_event` frames even when the agent has
+    `stream_model_events` enabled. Every host still receives
+    `llm_stream_restart` as a `ProviderEvent`.
 
 ## Compatibility
 

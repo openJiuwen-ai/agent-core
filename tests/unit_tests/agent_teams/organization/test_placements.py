@@ -12,6 +12,8 @@ from openjiuwen.agent_teams.organization import (
     OrgTaskCreator,
     OrgTeamPlacementSource,
     OrgTeamPlacementState,
+    OrgTurnRoute,
+    OrgTurnRoutes,
     PostgresOrgDbContext,
     TeamOrganizationManager,
     set_process_org_db_context_resolver,
@@ -50,6 +52,39 @@ async def shared_org(active_organization_runtime, monkeypatch):
         yield org
     finally:
         set_process_org_db_context_resolver(None)
+
+
+@pytest.mark.asyncio
+async def test_turn_lookup_requires_an_unambiguous_organization(shared_org):
+    sid = shared_org.session_id
+    storage = shared_org.db_context
+    other = TeamOrganizationManager(organization_id="other", session_id=sid, db_context=storage)
+    await other.initialize()
+    await other.placements.reserve(team_id="team-b", node_id="b", source=OrgTeamPlacementSource.EXISTING)
+    routes = OrgTurnRoutes(storage)
+    for org, team, node in ((shared_org, "team-a", "a"), (other, "team-b", "b")):
+        await org.register_leader(team_id=team, leader_id=f"leader-{node}")
+        await org.placements.mark_ready(team_id=team, node_id=node)
+        route = OrgTurnRoute(session_id=sid, organization_id=org.organization_id, team_id=team,
+                             node_id=node, turn_request_id="r", source="direct")
+        await routes.start(route)
+        await routes.question(route, "ask", "i", 1)
+
+    with pytest.raises(ValueError, match="organization_id"):
+        await routes.active(sid)
+    with pytest.raises(ValueError, match="organization_id"):
+        await routes.find(sid, team_id="team-a")
+    assert [r.team_id for r in await routes.active(sid, organization_id="org")] == ["team-a"]
+    assert await routes.find(sid, organization_id="org", team_id="team-b") is None
+    assert (await routes.find(sid, organization_id="other", interaction_id="ask")).team_id == "team-b"
+    async with storage.sessions.write() as db:
+        db.add(OrgTurnRoute(session_id=sid, organization_id="org", team_id="team-a", node_id="old",
+                            turn_request_id="stale", source="direct"))
+        await db.commit()
+    assert await routes.find(sid, organization_id="org", turn_request_id="stale") is None
+    await shared_org.placements.begin_detach()
+    assert not await routes.active(sid, organization_id="org")
+    assert (await routes.find(sid, organization_id="other", interaction_id="ask")).node_id == "b"
 
 
 @pytest.mark.asyncio

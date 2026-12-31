@@ -814,7 +814,14 @@ class ContextEngine:
 
         @functools.wraps(processor_class)
         def register_processor_class(processor_class: type[ContextProcessor]):
-            cls._PROCESSOR_MAP[processor_class.processor_type()] = processor_class
+            processor_type = processor_class.processor_type()
+            existing = cls._PROCESSOR_MAP.get(processor_type)
+            if existing is not None and existing is not processor_class:
+                context_engine_logger.warning(
+                    "processor_type %s re-registered: %s replaced by %s",
+                    processor_type, existing.__name__, processor_class.__name__,
+                )
+            cls._PROCESSOR_MAP[processor_type] = processor_class
             return processor_class
 
         return register_processor_class
@@ -864,7 +871,7 @@ class ContextEngine:
 
         if history_messages is not None:
             context_id = context.context_id()
-            states[context_id]["messages"] = history_messages
+            states.setdefault(context_id, {})["messages"] = history_messages
 
         context.load_state(states)
 
