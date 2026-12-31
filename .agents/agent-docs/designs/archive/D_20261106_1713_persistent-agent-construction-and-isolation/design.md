@@ -19,7 +19,7 @@ related:
 - D-20261106-1713-persistent-agent-execution-and-confirmation
 - jiuwenswarm/D-20261106-1713-jiuwenmate-request-dispatch-and-control
 - D-20261106-1641-persistent-agent-execution-and-context
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-construction-and-isolation
 files: []
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md

@@ -15,7 +15,7 @@ modules:
 legacy_module_refs:
 - openjiuwen/harness/persistent_agent
 scope: 包含输入组装、会话状态白名单、检查点、轮转归档及关键词历史检索；不提供精确业务崩溃恢复或 Core 知识端口接入。
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1641-persistent-agent-execution-and-context
 files: []
 related:
 - D-20261106-1713-persistent-agent-construction-and-isolation

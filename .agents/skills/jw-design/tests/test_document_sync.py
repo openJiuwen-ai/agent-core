@@ -1627,3 +1627,54 @@ def test_terminal_legacy_fields_leave_no_blank_line(sync_module, tmp_path):
     doc = write_doc(tmp_path, "guide.md", "---\ntitle: Guide\nowner: Original\nowner_email: old@example.invalid\n---\n# Guide\n")
     sync_module.synchronize(tmp_path, document_identity(sync_module, "Editor"), paths=["guide.md"])
     assert "title: Guide\n---\n# Guide" in doc.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", [
+    "P_20261223_1030_local-record",
+    "module/P_20261223_1030_local-record",
+    "P_20261223_2185_invalid-time",
+    "P_20261223_missing-minute",
+    "P_20261223_1030_wrong-id",
+])
+def test_new_development_plans_template_path(sync_module, tmp_path, name):
+    """Check the new layout without imposing new precision on existing records."""
+    identifier = Path(name).name if not name.endswith("wrong-id") else "other"
+    fields = {"id": identifier, "type": "P", "author_pending": True, "modules": []}
+    content = "---\n" + yaml.safe_dump(fields) + "---\n# Record\n"
+    path = write_doc(tmp_path, "development-plans/" + name + ".md", content)
+    doc = sync_module.read_document(path, tmp_path)
+    if name == "P_20261223_1030_local-record":
+        assert sync_module.prepare_metadata(doc, None, None, False, preview=True)["id"] == identifier
+    else:
+        with pytest.raises(ValueError):
+            sync_module.prepare_metadata(doc, None, None, False, preview=True)
+
+
+def test_development_plans_historic_precision(sync_module, tmp_path):
+    path = write_doc(tmp_path, "development-plans/P_historical.md", "---\nid: old\ntype: P\n---\n# History\n")
+    doc = sync_module.read_document(path, tmp_path)
+    assert sync_module.prepare_metadata(doc, None, None, False, preview=True)["id"] == "old"
+
+
+@pytest.mark.parametrize("folder,kind", [
+    ("development-plans", "B"),
+    ("development-plans/module/development-plans", "P"),
+    ("development-plans", None),
+])
+def test_new_plan_sync_uses_flat_p_section(sync_module, tmp_path, folder, kind):
+    name = "P_20261223_1030_local-plan"
+    fields = {"id": name, "author_pending": True, "modules": []}
+    if kind:
+        fields["type"] = kind
+    text = "---\n" + yaml.safe_dump(fields) + "---\n# Plan\n"
+    path = write_doc(tmp_path, f"{folder}/{name}.md", text)
+    identity = document_identity(sync_module, "Writer")
+    if kind is None:
+        sync_module.synchronize(tmp_path, identity, path)
+        assert metadata(path)["type"] == "P"
+        assert name in (path.parent / "INDEX.md").read_text(encoding="utf-8")
+    else:
+        with pytest.raises(ValueError, match="development-plans"):
+            sync_module.synchronize(tmp_path, identity, path)
+        assert path.read_text(encoding="utf-8") == text
+        assert not (tmp_path / "INDEX.md").exists()

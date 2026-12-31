@@ -21,7 +21,7 @@ related:
 - D-20261106-1713-persistent-agent-output-and-file-handoff
 - jiuwenswarm/D-20261106-1713-jiuwenmate-request-dispatch-and-control
 - jiuwenswarm/D-20261106-1713-jiuwenmate-employee-permissions-and-approvals
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-execution-and-confirmation
 files: []
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
