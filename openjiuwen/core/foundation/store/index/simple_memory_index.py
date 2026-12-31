@@ -52,6 +52,7 @@ class SimpleMemoryIndex(BaseMemoryIndex):
     _IDS_SUFFIX = "ids"
 
     _BYTE_NUM_PER_ID = 24
+    _ID_DELIMITER = "\x1f"
 
     def __init__(
         self,
@@ -136,17 +137,42 @@ class SimpleMemoryIndex(BaseMemoryIndex):
 
     @staticmethod
     def _parse_all_ids(raw: str) -> list[str]:
-        n = len(raw) // SimpleMemoryIndex._BYTE_NUM_PER_ID
-        return [raw[i * SimpleMemoryIndex._BYTE_NUM_PER_ID:(i + 1) * SimpleMemoryIndex._BYTE_NUM_PER_ID]
-                for i in range(n)]
+        if not raw:
+            return []
+        if SimpleMemoryIndex._ID_DELIMITER in raw:
+            return [part for part in raw.split(SimpleMemoryIndex._ID_DELIMITER) if part]
+        bpid = SimpleMemoryIndex._BYTE_NUM_PER_ID
+        n = len(raw) // bpid
+        return [raw[i * bpid:(i + 1) * bpid] for i in range(n)]
 
     @staticmethod
     def _append_id(raw: str, mem_id: str) -> str:
-        return raw + mem_id
+        sep = SimpleMemoryIndex._ID_DELIMITER
+        bpid = SimpleMemoryIndex._BYTE_NUM_PER_ID
+        if not raw:
+            # Keep single legacy 24-char IDs byte-identical; prefix non-24-char IDs
+            # so _parse_all_ids never slices them into fixed 24-char chunks.
+            return mem_id if len(mem_id) == bpid else sep + mem_id
+        if sep in raw:
+            return raw + sep + mem_id
+        if len(raw) % bpid == 0 and len(mem_id) == bpid:
+            return raw + mem_id
+        existing = SimpleMemoryIndex._parse_all_ids(raw)
+        if not existing:
+            return mem_id if len(mem_id) == bpid else sep + mem_id
+        return sep.join([*existing, mem_id])
 
     @staticmethod
     def _remove_id(raw: str, mem_id: str) -> str:
+        sep = SimpleMemoryIndex._ID_DELIMITER
         bpid = SimpleMemoryIndex._BYTE_NUM_PER_ID
+        if sep in raw:
+            parts = [part for part in raw.split(sep) if part and part != mem_id]
+            if not parts:
+                return ""
+            if len(parts) == 1 and len(parts[0]) != bpid:
+                return sep + parts[0]
+            return sep.join(parts)
         total = len(raw) // bpid
         for i in range(total):
             s, e = i * bpid, (i + 1) * bpid
@@ -399,6 +425,8 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
 
+        self._validate_ids([m.id for m in memories])
+
         old_types_by_id: dict[str, str] = {}
         for m in memories:
             if m.id in old_types_by_id:
@@ -531,11 +559,23 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         results.sort(key=lambda x: x[1], reverse=True)
         return results[:top_k]
 
+    @classmethod
+    def _validate_ids(cls, ids: list[str]) -> None:
+        """Reject memory IDs containing the tracking-key delimiter before mutation."""
+        for mem_id in ids:
+            if cls._ID_DELIMITER in mem_id:
+                raise build_error(
+                    StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+                    memory_type="tracking index",
+                    error_msg=f"memory id must not contain delimiter character {cls._ID_DELIMITER!r}",
+                )
+
     async def update_memories(self, user_id: str, scope_id: str, memories: list[MemoryDoc]) -> None:
         """Update memories by deleting old ones then adding new ones."""
         if not memories:
             return
         ids = [m.id for m in memories]
+        self._validate_ids(ids)
         await self._preflight_tracking(
             user_id, scope_id, {memory.type for memory in memories}, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
         )
