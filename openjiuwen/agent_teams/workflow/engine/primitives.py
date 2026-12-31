@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import random
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Sequence, TypeVar, overload
@@ -882,6 +883,38 @@ def _with_retry_feedback(prompt: str, feedback: str | None) -> str:
     return f"{prompt}\n\n{feedback}" if feedback else prompt
 
 
+_RETRY_BACKOFF_MAX = 8.0
+
+
+def _retry_backoff_delay(rt, attempt: int) -> float:
+    """Jittered exponential backoff (seconds) to wait before retry ``attempt + 1``.
+
+    Backend/timeout failures must not hot-loop: transient upstream errors
+    (HTTP 429, 502/503, network blips) need a recovery window, and parallel()
+    branches failing at once would otherwise stampede the backend with
+    ``attempts x N`` immediate retries.
+    """
+    base = float(getattr(rt, "retry_backoff", 0.0) or 0.0)
+    if base <= 0.0:
+        return 0.0
+    ceiling = min(base * (2 ** (attempt - 1)), _RETRY_BACKOFF_MAX)
+    return ceiling * random.uniform(0.5, 1.0)
+
+
+async def _wait_retry_backoff(rt, delay: float) -> None:
+    """Sleep ``delay`` seconds, waking early when an external abort is signalled."""
+    if delay <= 0.0:
+        return
+    signal = getattr(rt, "abort_event", None)
+    if signal is None:
+        await asyncio.sleep(delay)
+        return
+    try:
+        await asyncio.wait_for(signal.event.wait(), timeout=delay)
+    except asyncio.TimeoutError:
+        pass
+
+
 async def _attempt_calls(
     rt, opts, json_schema, model, make_call, *, is_human: bool = False,
 ) -> _BackendCallResult:
@@ -903,7 +936,9 @@ async def _attempt_calls(
     retries up to ``rt.retries`` extra times; a ``skipped`` result short-circuits
     to a non-success with no retry, and so does a failed attempt that leaves a
     token ledger dry — the budget never refunds, so a retry can only fail
-    again (and a human turn would re-ask the person).
+    again (and a human turn would re-ask the person). Backend/timeout retries
+    wait a jittered exponential backoff (``rt.retry_backoff``); schema-validation
+    retries stay immediate so a misread schema can self-correct right away.
 
     ``make_call(feedback)`` receives the previous attempt's schema-validation
     error (``None`` on the first attempt and after backend errors) so a retry
@@ -975,6 +1010,8 @@ async def _attempt_calls(
             rt.log_sink(
                 f"[wf] agent {label!r} attempt {attempt}/{attempts} failed: {str(last_err)}"
             )
+            if attempt < attempts:
+                await _wait_retry_backoff(rt, _retry_backoff_delay(rt, attempt))
             continue
         # Token accounting here: the backend already billed this call to the
         # shared ledger as its model calls returned (``AgentBackend.bind_budget``);
