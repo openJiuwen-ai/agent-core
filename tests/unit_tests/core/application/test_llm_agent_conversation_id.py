@@ -8,6 +8,8 @@ import asyncio
 import pytest
 
 from openjiuwen.core.application.llm_agent.llm_agent import LLMAgent, create_llm_agent_config, ensure_conversation_id
+from openjiuwen.core.common.constants import constant as const
+from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.foundation.llm import BaseModelInfo, ModelConfig
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.legacy import ControllerAgent
@@ -473,4 +475,91 @@ async def test_release_failure_raised_before_the_await_does_not_skip_the_rest(mo
     result = await agent.invoke({"query": "a"})
 
     assert result == {"output": "ok"}
+    assert attempted == ["subscription", "context", "checkpoint", "callbacks"]
+
+class TestInterruptedTemporaryConversation:
+    @pytest.mark.asyncio
+    async def test_invoke_interrupt_keeps_generated_conversation_and_exposes_its_id(self, monkeypatch):
+        agent = _make_agent()
+        seen = []
+
+        async def interrupted_invoke(self, inputs, session=None):
+            seen.append(inputs["conversation_id"])
+            return [OutputSchema(type=const.INTERACTION, index=0, payload={"id": "questioner"})]
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(ControllerAgent, "invoke", interrupted_invoke)
+
+        result = await agent.invoke({"query": "weather"})
+
+        assert released == []
+        assert seen[0].startswith("session_")
+        assert result[0].payload["conversation_id"] == seen[0]
+
+    @pytest.mark.asyncio
+    async def test_stream_interrupt_keeps_generated_conversation_and_exposes_its_id(self, monkeypatch):
+        agent = _make_agent()
+        seen = []
+
+        async def interrupted_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
+            seen.append(inputs["conversation_id"])
+            yield OutputSchema(type=const.INTERACTION, index=0, payload={"id": "questioner"})
+
+        released = _record_release(monkeypatch, agent)
+        monkeypatch.setattr(LLMAgent, "_inner_stream", interrupted_inner_stream)
+
+        chunks = [chunk async for chunk in agent.stream({"query": "weather"})]
+
+        assert released == []
+        assert seen[0].startswith("session_")
+        assert chunks[0].payload["conversation_id"] == seen[0]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_invoke_still_completes_every_release_step(monkeypatch):
+    agent = _make_agent()
+    attempted = []
+    call_started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    let_cleanup_continue = asyncio.Event()
+
+    async def hanging_invoke(self, inputs, session=None):
+        call_started.set()
+        await asyncio.Event().wait()
+
+    async def slow_cleanup(conversation_id):
+        attempted.append("subscription")
+        cleanup_started.set()
+        await let_cleanup_continue.wait()
+
+    async def fake_clear_context(session_id=None, context_id=None):
+        attempted.append("context")
+
+    async def fake_release(conversation_id, force=False):
+        attempted.append("checkpoint")
+
+    async def fake_unregister_event(event):
+        attempted.append("callbacks")
+
+    monkeypatch.setattr(ControllerAgent, "invoke", hanging_invoke)
+    monkeypatch.setattr(agent.controller, "cleanup_conversation", slow_cleanup)
+    monkeypatch.setattr(agent.context_engine, "clear_context", fake_clear_context)
+    monkeypatch.setattr(Runner, "release", fake_release)
+    monkeypatch.setattr(Runner.callback_framework, "unregister_event", fake_unregister_event)
+
+    task = asyncio.create_task(agent.invoke({"query": "a"}))
+    await call_started.wait()
+    task.cancel()
+    await cleanup_started.wait()
+    # A second cancellation lands while cleanup is awaiting; the remaining
+    # steps must still run.
+    task.cancel()
+    let_cleanup_continue.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    for _ in range(100):
+        if len(attempted) == 4:
+            break
+        await asyncio.sleep(0.01)
     assert attempted == ["subscription", "context", "checkpoint", "callbacks"]

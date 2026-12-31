@@ -7,6 +7,7 @@ from datetime import timezone
 from typing import Dict, List, Any, AsyncIterator, Optional, Callable
 from uuid import uuid4
 
+from openjiuwen.core.common.constants import constant as const
 from openjiuwen.core.common.constants.enums import ControllerType
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import with_session
@@ -81,6 +82,24 @@ def ensure_conversation_id(inputs: Dict) -> Dict:
     return dict(inputs, conversation_id=f"session_{uuid4().hex}")
 
 
+def _expose_conversation_id(result: Any, conversation_id: str) -> bool:
+    """Tell the caller which temporary conversation an interruption is waiting on.
+
+    An interaction output means the controller saved resumable state for this
+    conversation. The generated id is attached to each interaction payload as
+    ``conversation_id`` so the caller can pass it back to resume. Returns
+    whether ``result`` is such an interruption.
+    """
+    items = result if isinstance(result, (list, tuple)) else [result]
+    interrupted = False
+    for item in items:
+        if not (isinstance(item, OutputSchema) and item.type == const.INTERACTION):
+            continue
+        interrupted = True
+        if isinstance(item.payload, dict):
+            item.payload.setdefault("conversation_id", conversation_id)
+    return interrupted
+
 
 def _extract_answer_output(result) -> str:
     """Extract answer type output from result, return empty string if not matching"""
@@ -146,8 +165,13 @@ class LLMAgent(ControllerAgent):
         """Drop everything a generated conversation id created for one call.
 
         Called from ``finally``: one failing step must neither skip the rest
-        nor replace the error that ended the call.
+        nor replace the error that ended the call. The steps run in their own
+        shielded task, so a cancellation raised while they are awaiting does
+        not cut the remaining steps off.
         """
+        await asyncio.shield(self._release_ephemeral_steps(conversation_id))
+
+    async def _release_ephemeral_steps(self, conversation_id: str) -> None:
         # Each step is passed as a thunk so that a failure raised while
         # resolving or calling it is caught as well.
         await self._release_step(
@@ -179,7 +203,9 @@ class LLMAgent(ControllerAgent):
         Note:
             Without a conversation_id the call runs in its own temporary
             conversation and leaves no state behind; pass one to continue a
-            conversation across calls.
+            conversation across calls. If the call stops for user input, the
+            interaction output's payload carries the generated conversation id
+            as ``conversation_id``; pass it back in ``inputs`` to resume.
 
         Returns:
             Execution result
@@ -192,10 +218,13 @@ class LLMAgent(ControllerAgent):
                 created_session_id = inputs["conversation_id"]
 
         # Fully delegate to ControllerAgent implementation
+        interrupted = False
         try:
             result = await super().invoke(inputs, session)
-        finally:
             if created_session_id is not None:
+                interrupted = _expose_conversation_id(result, created_session_id)
+        finally:
+            if created_session_id is not None and not interrupted:
                 await self._release_ephemeral_conversation(created_session_id)
 
         # A temporary conversation disappears at the end of the call, so memory
@@ -213,6 +242,13 @@ class LLMAgent(ControllerAgent):
         Args:
             inputs: Input data
             session: Session instance (if None, auto create)
+
+        Note:
+            Without a conversation_id the call runs in its own temporary
+            conversation and leaves no state behind; pass one to continue a
+            conversation across calls. If the call stops for user input, the
+            interaction chunk's payload carries the generated conversation id
+            as ``conversation_id``; pass it back in ``inputs`` to resume.
 
         Yields:
             Streaming output
@@ -251,8 +287,11 @@ class LLMAgent(ControllerAgent):
             # When external session is provided, agent's workflows need to be registered
         inner = self._inner_stream(inputs=inputs, session=agent_session, need_cleanup=need_cleanup,
                                    own_stream=own_stream, ephemeral=created_session_id is not None)
+        interrupted = False
         try:
             async for chunk in inner:
+                if created_session_id is not None and _expose_conversation_id(chunk, created_session_id):
+                    interrupted = True
                 yield chunk
         finally:
             # The inner generator owns the background task; closing it waits for
@@ -261,7 +300,7 @@ class LLMAgent(ControllerAgent):
                 await inner.aclose()
             except Exception:  # noqa: BLE001
                 logger.warning("Failed to close the stream of a temporary conversation", exc_info=True)
-            if created_session_id is not None:
+            if created_session_id is not None and not interrupted:
                 await self._release_ephemeral_conversation(created_session_id)
 
 
