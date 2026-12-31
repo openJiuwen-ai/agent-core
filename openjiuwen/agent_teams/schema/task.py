@@ -107,6 +107,9 @@ class TaskSummary(BaseModel):
     assignee_status: Optional[str] = None
     blocked_by: list[str] = Field(default_factory=list)
     parent_task_id: Optional[str] = None
+    requires_artifacts: list[str] = Field(default_factory=list)
+    waiting_on: Optional[str] = None
+    waiting_since: Optional[int] = None
     # Set when this subtask was derived from an older revision of its parent
     # (F_129): ``(parent revision now, revision it was based on)``.
     stale_against: Optional[tuple[int, int]] = None
@@ -136,6 +139,10 @@ class TaskDetail(BaseModel):
     blocked_by: list[str] = Field(default_factory=list)
     blocks: list[str] = Field(default_factory=list)
     parent_task_id: Optional[str] = None
+    requires_artifacts: list[str] = Field(default_factory=list)
+    waiting_on: Optional[str] = None
+    waiting_since: Optional[int] = None
+    artifact_validation: Optional[str] = None
     subtasks: list[str] = Field(default_factory=list)
     # Subtasks derived from an older revision of this task (F_129).
     stale_subtasks: list[str] = Field(default_factory=list)
@@ -195,6 +202,8 @@ class TaskGraphSpec:
     created_by: str | None = None
     # The parent's revision the subtask was derived from (F_129).
     parent_revision: int = 0
+    # #28: artifact paths this task requires from upstream deliverables.
+    requires_artifacts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +262,8 @@ class NewTaskSpec:
     parent_task_id: str | None = None
     created_by: str | None = None
     parent_revision: int = 0
+    # JSON-encoded artifact path list (or None), written verbatim.
+    requires_artifacts: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

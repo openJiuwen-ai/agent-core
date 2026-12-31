@@ -46,6 +46,9 @@ TEAM_TASK_LONG_TEXT_SPECS: tuple[tuple[str, bool], ...] = (
     ("summary", True),
     ("note", True),
     ("change_notes", True),
+    ("requires_artifacts", True),
+    ("waiting_on", True),
+    ("artifact_validation", True),
 )
 TEAM_MESSAGE_LONG_TEXT_SPECS: tuple[tuple[str, bool], ...] = (
     ("content", False),
@@ -283,6 +286,16 @@ class TeamTaskBase(SQLModel):
     # Edit notes (F_129 / D8): JSON list of ``{"revision", "note", "by"}``,
     # appended with the revision bump they describe. Kept as audit history.
     change_notes: Optional[str] = Field(default=None, nullable=True, sa_type=_TEAM_LONG_TEXT)
+    # #28 dependency readiness: JSON list of artifact paths this task requires
+    # from its upstream deliverables before it may unblock. None = no artifact
+    # requirement (native teams keep status-only dependency gating).
+    requires_artifacts: Optional[str] = Field(default=None, nullable=True, sa_type=_TEAM_LONG_TEXT)
+    # #28 waiting state: a member explicitly waits on an artifact or task.
+    # ``artifact:<path>`` or ``task:<id>``; cleared when the wait is satisfied.
+    waiting_on: Optional[str] = Field(default=None, nullable=True, sa_type=_TEAM_LONG_TEXT)
+    waiting_since: Optional[int] = Field(default=None, sa_type=BigInteger, nullable=True)
+    # #28 observability: last artifact validation result for this task (JSON).
+    artifact_validation: Optional[str] = Field(default=None, nullable=True, sa_type=_TEAM_LONG_TEXT)
     updated_at: Optional[int] = Field(default=None, sa_type=BigInteger, nullable=True)
 
     def brief(self) -> dict:

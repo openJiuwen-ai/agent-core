@@ -3,6 +3,7 @@
 
 """Task management tools: create, view, update, submit, claim, and complete."""
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from openjiuwen.agent_teams.message_template import task_links, unblocked_lines, upstream_lines
@@ -51,6 +52,11 @@ def _base_task_node_properties(t: Translator) -> dict[str, Any]:
             "type": "array",
             "items": {"type": "string"},
             "description": t("create_task", "task.depended_by"),
+        },
+        "requires_artifacts": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Artifact paths that must exist in the team outputs directory before this task can unblock",
         },
     }
 
@@ -772,6 +778,7 @@ class TaskCreateTool(TeamTool):
                     depends_on=tuple(spec.get("depends_on") or ()),
                     depended_by=tuple(spec.get("depended_by") or ()),
                     assignee=(spec.get("assignee") or "").strip() or None,
+                    requires_artifacts=tuple(spec.get("requires_artifacts") or ()),
                 )
                 for spec in tasks
             ]
@@ -1058,6 +1065,7 @@ class ScheduledTaskCreateTool(TeamTool):
                     assignee=(spec.get("assignee") or "").strip() or None,
                     reviewer=() if verify_disabled else tuple(_clean_reviewers(spec)),
                     max_review_rounds=spec.get("max_review_rounds"),
+                    requires_artifacts=tuple(spec.get("requires_artifacts") or ()),
                 )
                 for spec in tasks
             ]
@@ -1308,6 +1316,7 @@ class MemberSubtaskCreateTool(TeamTool):
                     parent_task_id=parent.task_id,
                     created_by=member_name,
                     parent_revision=parent.revision or 0,
+                    requires_artifacts=tuple(spec.get("requires_artifacts") or ()),
                 )
                 for spec in tasks
             ],
@@ -1594,6 +1603,12 @@ class ViewTaskToolV2(TeamTool):
                 lines.append(
                     f"Updated: {format_time_context(d['updated_at'], now_ms, language=self._language)}"
                 )
+            if d.get("requires_artifacts"):
+                lines.append(f"Requires artifacts: {', '.join(d['requires_artifacts'])}")
+            if d.get("waiting_on"):
+                lines.append(f"Waiting on: {d['waiting_on']}")
+            if d.get("artifact_validation"):
+                lines.append(f"Artifact validation: {d['artifact_validation']}")
             if d.get("blocked_by"):
                 lines.append(f"Blocked by: {', '.join(f'#{tid}' for tid in d['blocked_by'])}")
             if d.get("blocks"):
@@ -2325,7 +2340,14 @@ class MemberCompleteTaskTool(TeamTool):
     caller picks the ``desc_key`` instead of the class.
     """
 
-    def __init__(self, task_manager: TeamTaskManager, t: Translator, *, desc_key: str = "member_complete_task"):
+    def __init__(
+        self,
+        task_manager: TeamTaskManager,
+        t: Translator,
+        *,
+        desc_key: str = "member_complete_task",
+        team_outputs_dir: str | None = None,
+    ):
         super().__init__(
             ToolCard(
                 id="team.member_complete_task",
@@ -2334,22 +2356,34 @@ class MemberCompleteTaskTool(TeamTool):
             )
         )
         self.task_manager = task_manager
+        self.team_outputs_dir = (
+            team_outputs_dir.strip()
+            if isinstance(team_outputs_dir, str) and team_outputs_dir.strip()
+            else None
+        )
+        properties = {
+            "task_id": {
+                "type": "string",
+                "description": t("member_complete_task", "task_id"),
+            },
+            "summary": {
+                "type": "string",
+                "description": t("member_complete_task", "summary"),
+            },
+            "note": {
+                "type": "string",
+                "description": t("member_complete_task", "note"),
+            },
+        }
+        if self.team_outputs_dir:
+            properties["artifacts"] = {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": t("member_complete_task", "artifacts"),
+            }
         self.card.input_params = {
             "type": "object",
-            "properties": {
-                "task_id": {
-                    "type": "string",
-                    "description": t("member_complete_task", "task_id"),
-                },
-                "summary": {
-                    "type": "string",
-                    "description": t("member_complete_task", "summary"),
-                },
-                "note": {
-                    "type": "string",
-                    "description": t("member_complete_task", "note"),
-                },
-            },
+            "properties": properties,
             "required": ["task_id"],
         }
 
@@ -2383,6 +2417,9 @@ class MemberCompleteTaskTool(TeamTool):
 
         summary = (inputs.get("summary") or "").strip() or None
         note = (inputs.get("note") or "").strip() or None
+        artifact_error = self._validate_artifacts(inputs.get("artifacts"))
+        if artifact_error:
+            return ToolOutput(success=False, error=artifact_error)
         try:
             result = await self.task_manager.complete(task_id=task_id, summary=summary, note=note)
         except Exception as e:
@@ -2408,6 +2445,41 @@ class MemberCompleteTaskTool(TeamTool):
             },
         )
 
+    def _validate_artifacts(self, artifacts: Any) -> str | None:
+        """Validate declared deliverables before the task can complete."""
+        if artifacts is None:
+            return None
+        if not self.team_outputs_dir:
+            # The artifacts field is not exposed in the schema without a
+            # configured outputs directory; if a caller supplies it anyway,
+            # skip validation rather than trapping the model in a retry loop.
+            return None
+        if not isinstance(artifacts, list) or not artifacts:
+            return "Artifact validation failed: 'artifacts' must be a non-empty list of paths"
+        root = Path(self.team_outputs_dir).expanduser().resolve(strict=False)
+        errors: list[str] = []
+        for raw in artifacts:
+            if not isinstance(raw, str) or not raw.strip():
+                errors.append("empty artifact path")
+                continue
+            value = raw.strip()
+            candidate = Path(value).expanduser()
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                errors.append(f"{value}: file does not exist or is unreadable")
+                continue
+            if not resolved.is_relative_to(root):
+                errors.append(f"{value}: outside team outputs directory ({root})")
+                continue
+            if not resolved.is_file():
+                errors.append(f"{value}: not a regular file")
+        if errors:
+            return "Artifact validation failed: " + "; ".join(errors)
+        return None
+
     def render_for_llm(self, output: ToolOutput) -> str:
         if not output.success:
             return output.error or "Failed to complete task"
@@ -2421,6 +2493,65 @@ class MemberCompleteTaskTool(TeamTool):
         if self.task_manager.dispatch_mode == "scheduled":
             line += f"\n\n{_SCHEDULED_HANDOFF_NOTICE}"
         return line
+
+
+class WaitForArtifactTool(TeamTool):
+    """Register that the caller is waiting on an upstream artifact or task (#28).
+
+    The value is persisted on the caller's own task as ``waiting_on``:
+    ``artifact:<path>`` wakes on WORKSPACE_ARTIFACT_UPDATED, ``task:<id>``
+    wakes on TASK_COMPLETED. Passing an empty value clears the wait.
+    """
+
+    def __init__(self, task_manager: TeamTaskManager, t: Translator):
+        super().__init__(
+            ToolCard(
+                id="team.wait_for_artifact",
+                name="wait_for_artifact",
+                description=(
+                    "Register or clear an explicit wait on an artifact or upstream task so the "
+                    "runtime wakes you immediately when it arrives instead of polling."
+                ),
+            )
+        )
+        self.task_manager = task_manager
+        self.card.input_params = {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Your task ID"},
+                "waiting_on": {
+                    "type": "string",
+                    "description": "artifact:<path> or task:<task_id>; empty clears the wait",
+                },
+            },
+            "required": ["task_id"],
+        }
+
+    async def invoke(self, inputs: dict[str, Any], **kwargs) -> ToolOutput:
+        task_id = (inputs.get("task_id") or "").strip()
+        if not task_id:
+            return ToolOutput(success=False, error="'task_id' is required")
+        task = await self.task_manager.get(task_id)
+        if task is None:
+            return ToolOutput(success=False, error=f"Task '{task_id}' not found")
+        if task.assignee != self.task_manager.member_name:
+            return ToolOutput(
+                success=False,
+                error=f"Task '{task_id}' is not assigned to '{self.task_manager.member_name}'",
+            )
+        waiting_on = (inputs.get("waiting_on") or "").strip() or None
+        result = await self.task_manager.set_waiting_on(task_id, waiting_on)
+        if not result.ok:
+            return ToolOutput(success=False, error=result.reason)
+        return ToolOutput(success=True, data=result.data)
+
+    def render_for_llm(self, output: ToolOutput) -> str:
+        if not output.success:
+            return output.error or "Failed to set waiting state"
+        d = output.data or {}
+        if d.get("waiting_on"):
+            return f"Task #{d['task_id']} now waiting on {d['waiting_on']}"
+        return f"Task #{d['task_id']} wait cleared"
 
 
 class VerifyTaskTool(TeamTool):

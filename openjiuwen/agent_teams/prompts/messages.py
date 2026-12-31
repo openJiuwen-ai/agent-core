@@ -232,6 +232,11 @@ def format_member_line(
         TeamRole.PASSIVE_HUMAN.value,
     ):
         line += " [human]"
+    if member.get("role") in (
+        TeamRole.EXTERNAL_CLI.value,
+        TeamRole.HOST_MANAGED.value,
+    ):
+        line += " [delivers artifacts via runtime]"
     if desc:
         line += f" :: {desc}"
     return line
@@ -381,6 +386,7 @@ def build_team_info_text(
     team_info: dict[str, Any] | None,
     team_workspace_path: str | None = None,
     team_outputs_dir: str | None = None,
+    can_write_outputs: bool = True,
     language: str = "cn",
 ) -> str | None:
     """Render the team metadata body.
@@ -424,7 +430,15 @@ def build_team_info_text(
         lines.append(f"  - {labels['team_workspace_config_note']}")
     if outputs:
         lines.append(f"- {labels['team_outputs_dir']}: `{outputs}`")
-        lines.append(f"  - {labels['team_outputs_dir_purpose']}")
+        if can_write_outputs:
+            lines.append(f"  - {labels['team_outputs_dir_purpose']}")
+        elif language == "cn":
+            lines.append("  - 你的运行时不直接写宿主目录；产物请通过运行时文件投递通道交付，系统会同步到该目录")
+        else:
+            lines.append(
+                "  - Your runtime cannot write host paths directly; deliver artifacts through the "
+                "runtime's file-delivery channel and they will be projected into this directory"
+            )
     return "\n".join(lines) + "\n"
 
 

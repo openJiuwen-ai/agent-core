@@ -43,6 +43,7 @@ from openjiuwen.agent_teams.tools.tool_task import (
     TaskCreateTool,
     UpdateTaskTool,
     ViewTaskToolV2,
+    WaitForArtifactTool,
 )
 from openjiuwen.agent_teams.tools.tool_team import BuildTeamTool, CleanTeamTool
 
@@ -70,6 +71,7 @@ __all__ = [
     "TaskCreateTool",
     "UpdateTaskTool",
     "ViewTaskToolV2",
+    "WaitForArtifactTool",
     "SendMessageTool",
     "create_team_tools",
 ]

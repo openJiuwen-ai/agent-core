@@ -168,6 +168,7 @@ class TeamEvent:
     TASK_COMPLETED = "task_completed"
     TASK_CANCELLED = "task_cancelled"
     TASK_UNBLOCKED = "task_unblocked"
+    TASK_ARTIFACTS_MISSING = "task_artifacts_missing"
     TASK_RELEASED = "task_released"
     TASK_REVOKED = "task_revoked"
     TASK_LIST_DRAINED = "task_list_drained"
@@ -421,6 +422,13 @@ class TaskCancelledEvent(BaseEventMessage):
 class TaskUnblockedEvent(BaseEventMessage):
     """Event published when a task becomes unblocked"""
     task_id: str = Field(..., description="Task unique identifier")
+
+
+class TaskArtifactsMissingEvent(BaseEventMessage):
+    """Event published when an upstream task completes but required artifacts are missing (#28)."""
+    task_id: str = Field(..., description="Downstream task that remains blocked")
+    upstream_task_id: str = Field(..., description="Upstream task that completed")
+    missing_artifacts: list[str] = Field(default_factory=list, description="Missing artifact paths")
 
 
 class TaskReleasedEvent(BaseEventMessage):
@@ -833,6 +841,7 @@ _EVENT_TYPE_MAP: Dict[str, Type[BaseEventMessage]] = {  # event_type -> model cl
     TeamEvent.TASK_COMPLETED: TaskCompletedEvent,
     TeamEvent.TASK_CANCELLED: TaskCancelledEvent,
     TeamEvent.TASK_UNBLOCKED: TaskUnblockedEvent,
+    TeamEvent.TASK_ARTIFACTS_MISSING: TaskArtifactsMissingEvent,
     TeamEvent.TASK_RELEASED: TaskReleasedEvent,
     TeamEvent.TASK_REVOKED: TaskRevokedEvent,
     TeamEvent.TASK_SUBMITTED_FOR_REVIEW: TaskSubmittedForReviewEvent,

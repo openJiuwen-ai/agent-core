@@ -184,6 +184,8 @@ async def _terminate_task_in_session(
     task_id: str,
     new_status: TaskStatus,
     now: int,
+    *,
+    defer_unblock_ids: set[str] | None = None,
 ) -> Optional[tuple[TeamTaskBase, List[TeamTaskBase]]]:
     """Terminate a task and propagate dependency resolution downstream.
 
@@ -249,14 +251,13 @@ async def _terminate_task_in_session(
     task = result.scalar_one()
     team_logger.info("Task %s %s at %s", task_id, new_status.value, now)
 
-    dep_update_result = await session.execute(
-        update(task_dependency_model)
-        .where(
-            task_dependency_model.depends_on_task_id == task_id,
-            task_dependency_model.resolved.is_(False),
-        )
-        .values(resolved=True)
+    dep_update = update(task_dependency_model).where(
+        task_dependency_model.depends_on_task_id == task_id,
+        task_dependency_model.resolved.is_(False),
     )
+    if defer_unblock_ids:
+        dep_update = dep_update.where(task_dependency_model.task_id.notin_(defer_unblock_ids))
+    dep_update_result = await session.execute(dep_update.values(resolved=True))
     resolved_count = dep_update_result.rowcount or 0
     if resolved_count > 0:
         team_logger.info("Resolved %d dependencies for task %s", resolved_count, task_id)
@@ -265,6 +266,8 @@ async def _terminate_task_in_session(
         select(task_dependency_model.task_id).where(task_dependency_model.depends_on_task_id == task_id).distinct()
     )
     downstream_ids = {row[0] for row in downstream_result.all()}
+    if defer_unblock_ids:
+        downstream_ids -= set(defer_unblock_ids)
 
     refreshed = await _refresh_status_in_session(session, downstream_ids, now)
     return task, refreshed
@@ -307,6 +310,7 @@ async def _stage_new_tasks(
                 parent_task_id=spec.parent_task_id,
                 created_by=spec.created_by,
                 parent_revision=spec.parent_revision,
+                requires_artifacts=spec.requires_artifacts,
                 updated_at=now,
             )
         )
@@ -1276,6 +1280,67 @@ class TaskDao:
             await session.commit()
             return result.rowcount == 1
 
+    async def set_artifact_validation(self, task_id: str, value: str | None) -> bool:
+        """Record the latest artifact validation result for a task (#28)."""
+        team_task_model = _get_task_model()
+        async with self._sessions.write() as session:
+            result = await session.execute(
+                update(team_task_model)
+                .where(team_task_model.task_id == task_id)
+                .values(artifact_validation=value)
+            )
+            await session.commit()
+            return result.rowcount == 1
+
+    async def set_waiting_on(
+        self,
+        task_id: str,
+        waiting_on: str | None,
+        waiting_since: int | None,
+    ) -> bool:
+        """Persist or clear a task's explicit wait target (#28)."""
+        team_task_model = _get_task_model()
+        async with self._sessions.write() as session:
+            result = await session.execute(
+                update(team_task_model)
+                .where(team_task_model.task_id == task_id)
+                .values(waiting_on=waiting_on, waiting_since=waiting_since)
+            )
+            await session.commit()
+            return result.rowcount == 1
+
+    async def get_tasks_waiting_on(self, waiting_on: str) -> List[TeamTaskBase]:
+        """Return tasks whose explicit wait target matches ``waiting_on``."""
+        team_task_model = _get_task_model()
+        async with self._sessions.read() as session:
+            result = await session.execute(
+                select(team_task_model).where(team_task_model.waiting_on == waiting_on)
+            )
+            rows = result.scalars().all()
+        return [await self._hydrate_row_off_loop(row) for row in rows]
+
+    async def resolve_artifact_unblock(
+        self,
+        task_id: str,
+        upstream_task_id: str,
+    ) -> List[TeamTaskBase]:
+        """Mark one upstream edge resolved and refresh the downstream task."""
+        team_task_model = _get_task_model()
+        task_dependency_model = _get_task_dependency_model()
+        async with self._sessions.write() as session:
+            await session.execute(
+                update(task_dependency_model)
+                .where(
+                    task_dependency_model.task_id == task_id,
+                    task_dependency_model.depends_on_task_id == upstream_task_id,
+                    task_dependency_model.resolved.is_(False),
+                )
+                .values(resolved=True)
+            )
+            refreshed = await _refresh_status_in_session(session, [task_id], get_current_time())
+            await session.commit()
+            return refreshed
+
     async def insert_review_vote(
         self,
         *,
@@ -1820,6 +1885,8 @@ class TaskDao:
         *,
         summary: str | None = None,
         note: str | None = None,
+        artifact_validation: str | None = None,
+        defer_unblock_ids: set[str] | None = None,
     ) -> Optional[Dict]:
         """Complete a task atomically and unblock dependent tasks.
 
@@ -1834,6 +1901,7 @@ class TaskDao:
                 task_id=task_id,
                 new_status=TaskStatus.COMPLETED,
                 now=now,
+                defer_unblock_ids=defer_unblock_ids,
             )
             if outcome is None:
                 return None
@@ -1842,7 +1910,9 @@ class TaskDao:
                 task.summary = summary
             if note is not None:
                 task.note = note
-            if summary is not None or note is not None:
+            if artifact_validation is not None:
+                task.artifact_validation = artifact_validation
+            if summary is not None or note is not None or artifact_validation is not None:
                 session.add(task)
             await session.commit()
             return {"task": task, "unblocked_tasks": unblocked}

@@ -70,6 +70,7 @@ SHARED_TOOLS: set[str] = {
     # "get_team_info",           # Get team information
     # "get_member",              # Get member information
     "view_task",  # View tasks (unified - supports get/list/claimable)
+    "wait_for_artifact",  # Register an explicit wait on an artifact/task for event wake-up
     # Messaging tools
     "send_message",  # Send a message (point-to-point or broadcast)
     "workspace_meta",  # Workspace lock management and version history

@@ -1526,7 +1526,15 @@ class TeamRuntimeManager:
 
         if entry.passive_tool_executor is None:
             language = getattr(agent.blueprint, "language", None) if getattr(agent, "blueprint", None) else None
-            entry.passive_tool_executor = PassiveToolExecutor(backend, language=language or "cn")
+            build_context = getattr(agent, "build_context", None)
+            team_outputs_dir = (
+                getattr(build_context, "team_outputs_dir", None) if build_context is not None else None
+            )
+            entry.passive_tool_executor = PassiveToolExecutor(
+                backend,
+                language=language or "cn",
+                team_outputs_dir=team_outputs_dir,
+            )
         executor = entry.passive_tool_executor
 
         output = await executor.execute(payload.sender, payload.tool_name, payload.tool_args)

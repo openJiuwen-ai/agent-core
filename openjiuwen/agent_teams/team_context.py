@@ -549,8 +549,40 @@ class TeamContextTracker:
             },
             team_workspace_path=self._team_workspace_path,
             team_outputs_dir=self._team_outputs_dir,
+            can_write_outputs=await self._member_can_write_outputs(),
             language=self._language,
         )
+
+    async def _member_can_write_outputs(self) -> bool:
+        """Whether this member writes the shared outputs directory directly.
+
+        External CLI / host-managed / passive members deliver files through
+        their runtime's projection channel instead of host paths (#28 P1).
+        """
+        if self._role in (TeamRole.HOST_MANAGED, TeamRole.PASSIVE_HUMAN):
+            return False
+        backend = self._team_backend
+        name = self._member_name
+        if backend is None or not name:
+            return True
+        checker = getattr(backend, "is_external_cli_agent", None)
+        if checker is not None:
+            try:
+                if await checker(name):
+                    return False
+            except Exception:  # noqa: BLE001 - capability probe is best effort
+                pass
+        db = getattr(backend, "db", None)
+        team_name = getattr(backend, "team_name", None)
+        if db is not None and team_name:
+            try:
+                member = await db.member.get_member(name, team_name)
+                role = getattr(member, "role", None)
+                if role in (TeamRole.EXTERNAL_CLI.value, TeamRole.HOST_MANAGED.value, TeamRole.PASSIVE_HUMAN.value):
+                    return False
+            except Exception:  # noqa: BLE001
+                pass
+        return True
 
     async def _roster_block(self, baseline: dict[str, Any], updated: dict[str, Any]) -> str | None:
         """Render a roster snapshot the first time, deltas after that.

@@ -283,3 +283,175 @@ async def test_view_task_get_shows_summary_and_note(caller_task_manager):
 
     assert "Summary: short" in text
     assert "Note: long" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_artifacts_must_exist_inside_team_outputs(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    report = outputs / "report.md"
+    report.write_text("verified", encoding="utf-8")
+    task = await caller_task_manager.add(title="With artifact", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": ["report.md"]})
+
+    assert result.success, result.error
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.COMPLETED.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_missing_artifact_rejects_completion(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    task = await caller_task_manager.add(title="Missing artifact", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": ["report.md"]})
+
+    assert not result.success
+    assert "Artifact validation failed" in (result.error or "")
+    assert "report.md" in (result.error or "")
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_artifact_outside_team_outputs_rejects_completion(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret", encoding="utf-8")
+    task = await caller_task_manager.add(title="Outside artifact", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": [str(outside)]})
+
+    assert not result.success
+    assert "outside team outputs directory" in (result.error or "")
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.IN_PROGRESS.value
+
+
+# ---------------------------------------------------------------------------
+# #4924 P2: schema gating, traversal / directory rejection, factory injection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.level1
+def test_artifacts_schema_exposed_only_with_outputs_dir(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    without_dir = MemberCompleteTaskTool(caller_task_manager, make_translator("en"))
+    with_dir = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    assert "artifacts" not in without_dir.card.input_params["properties"]
+    assert "artifacts" in with_dir.card.input_params["properties"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_artifacts_skipped_when_outputs_dir_not_configured(caller_task_manager):
+    task = await caller_task_manager.add(title="No outputs dir", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(caller_task_manager, make_translator("en"))
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": ["missing.md"]})
+
+    assert result.success, result.error
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.COMPLETED.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_relative_traversal_artifact_rejected(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    (tmp_path / "outside.md").write_text("secret", encoding="utf-8")
+    task = await caller_task_manager.add(title="Traversal", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": ["../outside.md"]})
+
+    assert not result.success
+    assert "outside team outputs directory" in (result.error or "")
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_directory_artifact_rejected(caller_task_manager, tmp_path):
+    outputs = tmp_path / "outputs"
+    (outputs / "subdir").mkdir(parents=True)
+    task = await caller_task_manager.add(title="Directory artifact", content="...")
+    await caller_task_manager.assign(task.task_id, HUMAN_NAME)
+    tool = MemberCompleteTaskTool(
+        caller_task_manager,
+        make_translator("en"),
+        team_outputs_dir=str(outputs),
+    )
+
+    result = await tool.invoke({"task_id": task.task_id, "artifacts": ["subdir"]})
+
+    assert not result.success
+    assert "not a regular file" in (result.error or "")
+    assert (await caller_task_manager.get(task.task_id)).status == TaskStatus.IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_create_team_tools_injects_team_outputs_dir(db, tmp_path):
+    from types import SimpleNamespace
+
+    from openjiuwen.agent_teams.tools.team import TeamBackend
+    from openjiuwen.agent_teams.tools.tool_factory import create_team_tools
+
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    backend = TeamBackend(
+        team_name=TEAM_NAME,
+        member_name=OTHER_NAME,
+        is_leader=False,
+        db=db,
+        messager=AsyncMock(spec=Messager),
+        dispatch_mode="scheduled",
+    )
+    parent_agent = SimpleNamespace(
+        build_context=SimpleNamespace(team_outputs_dir=str(outputs))
+    )
+
+    tools = create_team_tools(
+        role="teammate",
+        agent_team=backend,
+        dispatch_mode="scheduled",
+        parent_agent=parent_agent,
+    )
+
+    complete = next(tool for tool in tools if tool.card.name == "member_complete_task")
+    assert complete.team_outputs_dir == str(outputs)
+    assert "artifacts" in complete.card.input_params["properties"]

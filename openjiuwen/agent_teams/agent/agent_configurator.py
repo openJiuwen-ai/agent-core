@@ -1425,6 +1425,10 @@ class AgentConfigurator:
         self.team_backend = agent_team
         self.task_manager = agent_team.task_manager
         self.message_manager = agent_team.message_manager
+        if hasattr(self.task_manager, "team_outputs_dir"):
+            self.task_manager.team_outputs_dir = (
+                spec.build_context.team_outputs_dir if spec.build_context is not None else None
+            )
 
         if self.workspace_manager:
             agent_team.register_cleanup_path(self.workspace_manager.workspace_path)

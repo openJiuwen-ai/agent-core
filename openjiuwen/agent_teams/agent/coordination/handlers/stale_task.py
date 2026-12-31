@@ -33,6 +33,7 @@ Scheduled dispatch keeps the legacy ``updated_at`` claim sweep — see
 
 from __future__ import annotations
 
+import os
 import time
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -79,8 +80,12 @@ class StaleTaskHandler(BaseCoordinationHandler):
     ) -> None:
         super().__init__(host, blueprint, infra, poll_ctrl)
         spec = blueprint.spec
-        self._idle_claim_seconds = float(spec.stale_claim_idle_timeout)
-        self._idle_pending_seconds = float(spec.stale_pending_idle_timeout)
+        self._idle_claim_seconds = self._env_seconds(
+            "SWARM_STALE_CLAIM_IDLE_TIMEOUT", spec.stale_claim_idle_timeout
+        )
+        self._idle_pending_seconds = self._env_seconds(
+            "SWARM_STALE_PENDING_IDLE_TIMEOUT", spec.stale_pending_idle_timeout
+        )
         # task_id -> wall-clock seconds when we last fired a stale-claim
         # nudge. Throttles follow-up nudges only; whether a task *is* stale
         # is decided by the member's idle clock (``idle_seconds()``), which
@@ -95,6 +100,18 @@ class StaleTaskHandler(BaseCoordinationHandler):
         # when the task leaves the set.
         self._stale_claim_streak: dict[str, int] = {}
         self._escalated_claims: set[str] = set()
+
+    @staticmethod
+    def _env_seconds(name: str, default: float) -> float:
+        raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            return float(default)
+        try:
+            value = float(str(raw).strip())
+        except ValueError:
+            team_logger.warning("Ignoring invalid %s=%r", name, raw)
+            return float(default)
+        return value if value > 0 else float(default)
 
     async def on_poll_task(self, event: InnerEventMessage) -> None:
         """Periodic task-board sweep: flag stale CLAIMED + leader stale PENDING."""
