@@ -14,7 +14,7 @@ from openjiuwen.core.context_engine.base import ContextWindow, ContextWindowChan
 from openjiuwen.core.context_engine.context.context import SessionModelContext
 from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
 from openjiuwen.core.kv_cache import KVCacheAffinityConfig
-from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ProviderType
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ProviderType
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage, SystemMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.tool import ToolInfo
@@ -331,6 +331,48 @@ async def test_affinity_stream_adds_session_agent_hint_kwargs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_responses_invoke_receives_session_id_without_affinity() -> None:
+    session = Session(session_id="responses-session")
+    context = _FakeContext(window=_window([]), change=None)
+    llm = _FakeNonAffinityLLM()
+    llm.model_client_config = ModelClientConfig(
+        client_provider=ProviderType.OpenAIAccount,
+        api_base="https://example.test/v1",
+    )
+    agent = _agent(enable_affinity=False)
+    agent.set_llm(llm)
+
+    result = await agent._railed_model_call(_ctx(agent, session, context))
+
+    assert result.content == "ok"
+    assert llm.invoke_kwargs["session_id"] == "responses-session"
+    assert "parent_session_id" not in llm.invoke_kwargs
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_receives_session_id_without_affinity() -> None:
+    session = Session(session_id="responses-stream-session")
+    context = _FakeContext(window=_window([]), change=None)
+    llm = _FakeNonAffinityLLM()
+    llm.model_client_config = ModelClientConfig(
+        client_provider=ProviderType.OpenAI,
+        api_key="test-key",
+        api_base="https://example.test/v1",
+        api_mode=LLMApiMode.Responses,
+    )
+    agent = _agent(enable_affinity=False)
+    agent.set_llm(llm)
+    callback_context = _ctx(agent, session, context)
+    callback_context.extra["_streaming"] = True
+
+    result = await agent._railed_model_call(callback_context)
+
+    assert result.content == "ok"
+    assert llm.stream_kwargs["session_id"] == "responses-stream-session"
+    assert "parent_session_id" not in llm.stream_kwargs
+
+
+@pytest.mark.asyncio
 async def test_non_affinity_model_does_not_receive_session_hint_kwargs() -> None:
     session = Session(session_id="sess_affinity")
     context = _FakeContext(window=_window([]), change=None)
@@ -343,6 +385,26 @@ async def test_non_affinity_model_does_not_receive_session_hint_kwargs() -> None
     assert result.content == "ok"
     assert "session_id" not in llm.invoke_kwargs
     assert "parent_session_id" not in llm.invoke_kwargs
+
+
+@pytest.mark.asyncio
+async def test_chat_model_does_not_receive_session_id_without_affinity() -> None:
+    session = Session(session_id="chat-session")
+    context = _FakeContext(window=_window([]), change=None)
+    llm = _FakeNonAffinityLLM()
+    llm.model_client_config = ModelClientConfig(
+        client_provider=ProviderType.OpenAI,
+        api_key="test-key",
+        api_base="https://example.test/v1",
+        api_mode=LLMApiMode.ChatCompletions,
+    )
+    agent = _agent(enable_affinity=False)
+    agent.set_llm(llm)
+
+    result = await agent._railed_model_call(_ctx(agent, session, context))
+
+    assert result.content == "ok"
+    assert "session_id" not in llm.invoke_kwargs
 
 
 @pytest.mark.asyncio

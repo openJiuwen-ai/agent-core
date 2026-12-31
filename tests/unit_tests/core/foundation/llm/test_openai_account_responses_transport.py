@@ -11,6 +11,7 @@ import pytest
 from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth import DEFAULT_OPENAI_ACCOUNT_BASE_URL
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     OpenAIAccountResponsesError,
+    build_headers,
     build_request_body,
     iter_sse_events,
     ResponsesStreamParser,
@@ -21,6 +22,13 @@ from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccou
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.tool.schema import ToolInfo
+
+
+def test_build_headers_skips_non_ascii_session_id():
+    headers = build_headers(access_token="access-token", session_id="会话-1")
+
+    assert "session_id" not in headers
+    assert "x-client-request-id" not in headers
 
 
 def test_build_request_body_converts_messages_and_tools():
