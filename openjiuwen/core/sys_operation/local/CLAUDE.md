@@ -43,7 +43,7 @@ Streaming is useful for long-running code where output is needed incrementally; 
 
 ### Concurrency: Read-Write Locks
 
-`FsOperation` uses `filelock.AsyncReadWriteLock`, backed by per-file SQLite lock databases in the system temporary directory. The lock database path is a stable hash of the normalized target path, so independent processes coordinate on the same lock:
+`FsOperation` uses `HybridAsyncReadWriteLock`, which drives one synchronous `filelock.ReadWriteLock` per lock from the dedicated single-thread executor described below (every acquire and release lands on that worker thread, which is what filelock's per-thread ownership rule requires), backed by per-file SQLite lock databases in the system temporary directory. The lock database path is a stable hash of the normalized target path, so independent processes coordinate on the same lock:
 
 - **Multiple readers** allowed simultaneously
 - **Exclusive writer** blocks readers and other writers
