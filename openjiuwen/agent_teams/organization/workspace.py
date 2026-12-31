@@ -60,7 +60,6 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
         self.organization_config = config or OrganizationWorkspaceConfig()
         self.shared = organization_shared_workspace_root(session_id) is not None
         self._shared_locks: dict[str, _SharedLock] = {}
-        self._git_mutex = asyncio.Lock()
         root = str(organization_workspace_dir(organization_id, session_id)) if self.shared else (
             self.organization_config.root_path or str(organization_workspace_dir(organization_id, session_id))
         )
@@ -261,11 +260,7 @@ class OrganizationWorkspaceManager(TeamWorkspaceManager):
 
     async def auto_commit_for_actor(self, relative_path: str, *, team_id: str, member_name: str) -> str | None:
         """Commit one change with an organization-wide actor identity."""
-        # File locks permit concurrent writes to different files, but Git has
-        # one shared index. Serialize add/commit so one actor never commits
-        # another actor's staged change.
-        async with self._git_mutex:
-            return await super().auto_commit(relative_path, f"{team_id}/{member_name}")
+        return await super().auto_commit(relative_path, f"{team_id}/{member_name}")
 
     @staticmethod
     def _safe_segment(value: str) -> str:
