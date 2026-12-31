@@ -314,6 +314,13 @@ class SchemaUtils:
         Returns:
             Python type or typing construct
         """
+        # When ``enum`` is present, use typing.Literal so pydantic enforces
+        # the exact set of allowed values during the fallback validation path.
+        if "enum" in schema:
+            enum_values = schema["enum"]
+            if enum_values:
+                return typing.Literal[tuple(enum_values)]
+
         schema_type = schema.get("type")
 
         # Infer type if not explicitly specified
