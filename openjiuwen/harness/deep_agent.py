@@ -132,6 +132,7 @@ from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbi
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
     InputDispatchMode,
+    InteractionControlLock,
     InteractionEvent,
     InteractionOutputStream,
     InteractionPhase,
@@ -433,7 +434,7 @@ class DeepAgent(BaseAgent):
         self._interaction_emit_tasks: set[asyncio.Task[Any]] = set()
         self._interaction_round_forwarded: Optional[asyncio.Event] = None
         self._interaction_start_lock = asyncio.Lock()
-        self._interaction_control_lock = asyncio.Lock()
+        self._interaction_control_lock = InteractionControlLock()
         self._interaction_send_lock = asyncio.Lock()
         self._interaction_wakeup = asyncio.Event()
         self._interaction_started = False
@@ -5107,6 +5108,7 @@ class DeepAgent(BaseAgent):
                     event_manager=self._event_manager,
                     control_lock=self._interaction_control_lock,
                     has_output_stream=self.has_output_stream,
+                    resume_output=self._interaction_output.resume_goal_output,
                     cancel_active_round=self._cancel_active_round,
                     emit_event=self._emit_interaction_event,
                     notify_work=self._notify_work,
@@ -5319,7 +5321,8 @@ class DeepAgent(BaseAgent):
     ) -> Optional[InteractionOutputStream]:
         """Claim the sole output reader for this interaction.
 
-        Returns ``None`` when another consumer already holds the lease.
+        Returns ``None`` when another consumer already holds the lease. A goal
+        can take over a finished stream while the old reader drains its tail.
 
         If an ACTIVE goal exists, missing goal work is ensured even when this
         call does not obtain the lease, so an already-attached reader continues
@@ -5500,9 +5503,15 @@ class DeepAgent(BaseAgent):
     async def _attach_output_locked(
         self, *, background_request_id: str | None = None,
     ) -> Optional[InteractionOutputStream]:
+        previous = self._interaction_output.current_lease()
+        resume_goal = False
+        if background_request_id is None and previous is not None and previous.finishing:
+            goal = self._load_goal_record_locked()
+            resume_goal = goal is not None and goal.status in (GoalStatus.PAUSED, GoalStatus.BLOCKED, GoalStatus.ACTIVE)
         lease = await self._interaction_output.attach(
             allow_background_rounds=background_request_id is not None or self._background_turn_wakeup is None,
             background_request_id=background_request_id,
+            resume_goal=resume_goal,
         )
         return InteractionOutputStream(self, lease) if lease is not None else None
 
@@ -5797,7 +5806,7 @@ class DeepAgent(BaseAgent):
 
     async def _close_idle_output_if_finished(self) -> None:
         """End an ordinary response stream after its final queued round."""
-        async with self._interaction_control_lock:
+        async with self._interaction_control_lock.when_idle():
             if not self._is_interaction_running():
                 return
             lease = self._interaction_output.current_lease()

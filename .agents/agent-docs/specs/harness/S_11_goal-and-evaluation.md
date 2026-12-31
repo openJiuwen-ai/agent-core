@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/goal/`（5 文件） |
-| 最近一次修订日期 | 2026-11-12 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联 feature | N/A |
 
 ## 范围 / 边界
@@ -118,10 +118,14 @@ class GoalStopConfig:
 
 错误 / 返回语义：
 
-- `pause` / `resume` / `clear` 无 active goal → 返回 `None`（不抛）。
-- 已 COMPLETED / BLOCKED 的 goal 再 `set` → 语义由 `GoalOperationError` 承载。
+- `pause` / `resume` / `clear` 在没有目标记录时返回 `None`。
+- 已有目标记录时，`set` 需要确认覆盖，否则抛出 `GoalOperationError`。
+- `resume` 将暂停或阻塞的目标恢复到 `ACTIVE`。当前轮尚未结束时沿用原版本，让其正常提交评估。
+  恢复落盘期间保留当前前台流，成功后撤销尚未确认的结束。若读者已经退出或只有专用后台流，
+  则等待宿主重新调用 `attach_output()`，此时不排入新任务。落盘期间关停也不会排入新任务。
+  监督循环在轮末重新检查目标状态，按需补排下一轮。输出流交接见 [S_02](S_02_deep-agent-architecture.md)。
 - `apply_assessment(COMPLETE)` → status 置 `COMPLETED`；`BLOCKED` → 置 `BLOCKED`；
-  `CONTINUE` → 保持 `ACTIVE`（并累计 attempt）。
+  `CONTINUE` 保留当前的 `ACTIVE` 或 `PAUSED` 状态，暂停期间不排下一轮。
 
 ## 数据结构
 
@@ -132,7 +136,7 @@ class GoalStopConfig:
 | `goal_id` / `session_id` | set 时 | — | 主键对 |
 | `objective` | set 时 | — | 目标文本 |
 | `status` | set 时 `ACTIVE` | pause/complete/blocked | 四态见上 |
-| `revision` | set / resume 时递增 | — | 目标修订 |
+| `revision` | 创建时为 0，恢复时若没有在途轮次则递增 | — | 目标修订 |
 | `attempt_count` | `begin_attempt` | clear | 受 max_attempts |
 | `token_usage` | `accumulate_usage` | clear | TokenUsage 四字段 |
 | `last_assessment` / `last_stop_reason` | `apply_assessment` | clear | 评估快照 |
@@ -143,7 +147,7 @@ class GoalStopConfig:
 | `GoalAssessmentStatus` | 动作 |
 |---|---|
 | `COMPLETE` | 置 `COMPLETED`，`stop_reason="goal_completed"` 类 |
-| `CONTINUE` | 保持 `ACTIVE`，推进 attempt |
+| `CONTINUE` | 保持当前状态，仅在 `ACTIVE` 时续跑 |
 | `BLOCKED` | 置 `BLOCKED`，`stop_reason` 记录阻塞原因 |
 
 ## 第二个宿主：NativeHarness

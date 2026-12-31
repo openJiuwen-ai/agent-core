@@ -7,6 +7,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -27,7 +28,14 @@ from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.moa import MoAConfig
 from openjiuwen.harness.rails.task_completion_rail import TaskCompletionRail
-from openjiuwen.harness.schema.interaction import RoundWorkItem
+from openjiuwen.harness.schema.interaction import (
+    InteractionControlLock,
+    InteractionOutputStream,
+    OutputLease,
+    OutputLeaseManager,
+    RoundOutcome,
+    RoundWorkItem,
+)
 from tests.unit_tests.fixtures.mock_llm import create_text_response, create_tool_call_response
 from tests.unit_tests.harness.moa.helpers import agent as create_moa_test_agent
 
@@ -265,6 +273,326 @@ async def _close_agent(agent: DeepAgent) -> None:
     await agent.stop()
     agent.ability_manager.teardown_tools()
     await Runner.stop()
+
+
+@asynccontextmanager
+async def _first_goal_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop_during_resume: bool = False,
+) -> AsyncIterator[tuple[DeepAgent, Session, InteractionOutputStream, asyncio.Event]]:
+    """Hold the first round between its CONTINUE assessment and final cleanup."""
+    script = _ScriptModel(["continue", "complete"])
+    agent = _make_agent(monkeypatch, script)
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    run_round = agent.run_one_round
+
+    async def hold_first_round(work: RoundWorkItem, task_id: str, session: Session) -> RoundOutcome:
+        outcome = await run_round(work, task_id, session)
+        if not ready.is_set():
+            ready.set()
+            await release.wait()
+        return outcome
+
+    monkeypatch.setattr(agent, "run_one_round", hold_first_round)
+    await Runner.start()
+    try:
+        session = await _start_agent(agent)
+        stream = await agent.attach_output()
+        assert stream is not None
+        await agent.goal_manager.set("Verify two steps")
+        async with asyncio.timeout(20):
+            await ready.wait()
+            yield agent, session, stream, release
+        assert not agent.event_manager.has_pending_work()
+        if stop_during_resume:
+            assert not agent.has_output_stream()
+            assert script.main_calls == 2
+            return
+        record = await agent.goal_manager.get()
+        assert record.status is GoalStatus.COMPLETED
+        assert record.attempt_count == 2
+        assert script.main_calls == 4
+    finally:
+        release.set()
+        await _close_agent(agent)
+
+
+@pytest.mark.asyncio
+async def test_resume_during_round_cleanup_keeps_existing_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _first_goal_boundary(monkeypatch) as (agent, _, stream, release):
+        paused = await agent.goal_manager.pause()
+        assert await agent.attach_output() is None
+        resumed = await agent.goal_manager.resume()
+        assert resumed.revision == paused.revision
+        assert not agent.event_manager.has_pending_work()
+        release.set()
+        assert [item async for item in stream]
+
+
+def _watch_stream_finish(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    finished = asyncio.Event()
+    finish = OutputLeaseManager.finish_current
+
+    async def finish_stream(output: OutputLeaseManager) -> None:
+        await finish(output)
+        finished.set()
+
+    monkeypatch.setattr(OutputLeaseManager, "finish_current", finish_stream)
+    return finished
+
+
+@pytest.mark.asyncio
+async def test_resume_attaches_while_previous_reader_drains(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _first_goal_boundary(monkeypatch) as (agent, _, old_stream, release):
+        finished = _watch_stream_finish(monkeypatch)
+        await agent.goal_manager.pause()
+        release.set()
+        await finished.wait()
+        stream = await agent.attach_output()
+        assert stream is not None
+        assert await agent.attach_output() is None
+        await agent.goal_manager.resume()
+        assert [item async for item in old_stream]
+        assert [item async for item in stream]
+
+
+@pytest.mark.asyncio
+async def test_resume_reuses_reader_after_idle_finish_between_get_and_resume(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _first_goal_boundary(monkeypatch) as (agent, _, stream, release):
+        finished = _watch_stream_finish(monkeypatch)
+        await agent.goal_manager.pause()
+        assert await agent.attach_output() is None
+        assert (await agent.goal_manager.get()).status is GoalStatus.PAUSED
+        release.set()
+        # No control request is queued while the host awaits unrelated work.
+        await finished.wait()
+        await agent.goal_manager.resume()
+        assert [item async for item in stream]
+
+
+@pytest.mark.parametrize("stop", [False, True])
+@pytest.mark.asyncio
+async def test_resume_commit_holds_reader_until_commit_or_stop(monkeypatch: pytest.MonkeyPatch, stop: bool) -> None:
+    saving = asyncio.Event()
+    saved = asyncio.Event()
+    observing = asyncio.Event()
+    next_item = OutputLeaseManager.next_item
+
+    async def watch_reader(output: OutputLeaseManager, lease: OutputLease) -> Any:
+        if lease.finishing and not lease.queue:
+            observing.set()
+        return await next_item(output, lease)
+
+    async with _first_goal_boundary(monkeypatch, stop_during_resume=stop) as (agent, session, stream, release):
+        finished = _watch_stream_finish(monkeypatch)
+        await agent.goal_manager.pause()
+        assert await agent.attach_output() is None
+        release.set()
+        await finished.wait()
+        commit = session.commit
+
+        async def hold_commit() -> None:
+            saving.set()
+            await saved.wait()
+            await commit()
+
+        async def read_stream() -> None:
+            assert [item async for item in stream]
+
+        monkeypatch.setattr(session, "commit", hold_commit)
+        monkeypatch.setattr(OutputLeaseManager, "next_item", watch_reader)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(agent.goal_manager.resume())
+            await saving.wait()
+            reader = group.create_task(read_stream())
+            try:
+                await observing.wait()
+                assert not reader.done()
+                if stop:
+                    await agent.stop()
+                    async with asyncio.timeout(2):
+                        await reader
+            finally:
+                saved.set()
+
+
+@pytest.mark.asyncio
+async def test_resume_after_stream_end_waits_for_new_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _first_goal_boundary(monkeypatch) as (agent, _, stream, release):
+        await agent.goal_manager.pause()
+        assert await agent.attach_output() is None
+        release.set()
+        assert [item async for item in stream]
+        assert not agent.has_output_stream()
+        await agent.goal_manager.resume()
+        assert not agent.event_manager.has_pending_work()
+        new_stream = await agent.attach_output()
+        assert new_stream is not None
+        assert [item async for item in new_stream]
+
+
+@pytest.mark.asyncio
+async def test_idle_close_yields_to_queued_goal_resume(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An attach that found a live reader must not lose it before get → resume."""
+    saving = asyncio.Event()
+    saved = asyncio.Event()
+    attaching = asyncio.Event()
+    closing = asyncio.Event()
+    when_idle = InteractionControlLock.when_idle
+
+    @asynccontextmanager
+    async def observe_idle(lock: InteractionControlLock) -> AsyncIterator[None]:
+        closing.set()
+        async with when_idle(lock):
+            yield
+
+    async with _first_goal_boundary(monkeypatch) as (agent, session, stream, release):
+        commit = session.commit
+
+        async def pause_commit() -> None:
+            saving.set()
+            await saved.wait()
+            await commit()
+
+        async def resume() -> None:
+            attaching.set()
+            assert await agent.attach_output() is None
+            assert (await agent.goal_manager.get()).status is GoalStatus.PAUSED
+            await agent.goal_manager.resume()
+
+        monkeypatch.setattr(InteractionControlLock, "when_idle", observe_idle)
+        monkeypatch.setattr(session, "commit", pause_commit)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(agent.goal_manager.pause())
+            try:
+                await saving.wait()
+                group.create_task(resume())
+                await attaching.wait()
+                release.set()
+                await closing.wait()
+            finally:
+                saved.set()
+        assert [item async for item in stream]
+
+
+@pytest.mark.parametrize("close_early", [True, False])
+@pytest.mark.asyncio
+async def test_finished_output_cannot_consume_or_close_next_stream(close_early: bool) -> None:
+    output = OutputLeaseManager()
+    old = await output.attach()
+    assert old is not None
+    await output.emit("tail")
+    await output.finish_current()
+    assert await output.attach() is None
+    current = await output.attach(resume_goal=True)
+    assert current is not None
+    await output.emit("late", expected_token=old.token)
+    await output.emit("next")
+    async with asyncio.timeout(5):
+        if not close_early:
+            assert await output.next_item(old) == "tail"
+            assert await output.next_item(old) is None
+        assert not await output.detach(old.token)
+        assert old.closed.is_set()
+        assert output.current_token() == current.token
+        await output.finish_current()
+        assert await output.next_item(current) == "next"
+        assert await output.next_item(current) is None
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_buffered_tail_and_only_observes_final_end() -> None:
+    output = OutputLeaseManager()
+    lease = await output.attach()
+    assert lease is not None
+    await output.emit("first")
+    await output.finish_current()
+    async with output.resume_goal_output() as ready:
+        assert ready
+    await output.emit("second")
+    await output.finish_current()
+    async with asyncio.timeout(5):
+        assert await output.next_item(lease) == "first"
+        assert await output.next_item(lease) == "second"
+        assert await output.next_item(lease) is None
+    async with output.resume_goal_output() as ready:
+        assert not ready
+
+
+@pytest.mark.asyncio
+async def test_failed_resume_releases_reader_after_drain() -> None:
+    output = OutputLeaseManager()
+    lease = await output.attach()
+    assert lease is not None
+    await output.finish_current()
+    waiting = asyncio.Event()
+
+    async def read_end() -> None:
+        waiting.set()
+        assert await output.next_item(lease) is None
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            async with output.resume_goal_output() as ready:
+                assert ready
+                reader = group.create_task(read_end())
+                await waiting.wait()
+                assert not reader.done()
+                raise RuntimeError("commit failed")
+    assert lease.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_reopen_background_or_shutdown_output() -> None:
+    output = OutputLeaseManager()
+    lease = await output.attach(background_request_id="background")
+    assert lease is not None
+    async with output.resume_goal_output() as ready:
+        assert not ready
+    await output.finish_current()
+    async with output.resume_goal_output() as ready:
+        assert not ready
+    assert lease.finishing
+    await output.shutdown()
+    async with output.resume_goal_output() as ready:
+        assert not ready
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_current_and_draining_readers() -> None:
+    output = OutputLeaseManager()
+    old = await output.attach()
+    assert old is not None
+    await output.emit("tail")
+    await output.finish_current()
+    current = await output.attach(resume_goal=True)
+    assert current is not None
+    await output.shutdown()
+    assert old.closed.is_set() and current.closed.is_set()
+    assert await output.next_item(old) is None
+    assert await output.attach() is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_control_does_not_prevent_idle_close() -> None:
+    lock = InteractionControlLock()
+    waiting = asyncio.Event()
+
+    async def request() -> None:
+        waiting.set()
+        async with lock:
+            pytest.fail("The cancelled request must not acquire the lock")
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        async with lock:
+            task = group.create_task(request())
+            await waiting.wait()
+            task.cancel()
+        async with lock.when_idle():
+            assert lock.locked()
+    assert not lock.locked()
 
 
 @pytest.mark.parametrize("entrypoint", ["invoke", "stream"])

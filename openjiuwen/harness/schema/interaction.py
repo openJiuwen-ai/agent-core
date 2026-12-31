@@ -12,18 +12,19 @@ from __future__ import annotations
 import asyncio
 import copy
 import uuid
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from enum import Enum
-from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
+from weakref import WeakValueDictionary
 
 from openjiuwen.core.session.stream import OutputSchema
 
 if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
-
-_OUTPUT_END = object()
 
 
 class InteractionPhase(str, Enum):
@@ -199,6 +200,40 @@ class RoundOutcome:
     waiting_for_input: bool | None = None
 
 
+class InteractionControlLock(asyncio.Lock):
+    """Let queued control requests settle before the supervisor closes idle output."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending = 0
+        self._drained = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        self._pending += 1
+        self._drained.clear()
+        try:
+            return await super().acquire()
+        finally:
+            self._pending -= 1
+            if not self._pending:
+                self._drained.set()
+
+    @asynccontextmanager
+    async def when_idle(self) -> AsyncIterator[None]:
+        # A host can reuse a reader, inspect the goal, then resume. Each step
+        # reacquires this lock. Do not close that reader between queued steps.
+        while True:
+            await super().acquire()
+            if not self._pending:
+                break
+            self.release()
+            await self._drained.wait()
+        try:
+            yield
+        finally:
+            self.release()
+
+
 @dataclass
 class OutputLease:
     """The one host currently allowed to consume interaction output."""
@@ -209,6 +244,9 @@ class OutputLease:
     allow_background_rounds: bool = True
     background_request_id: str | None = None
     execution_context: Context | None = None
+    queue: deque[Any] = field(default_factory=deque, repr=False, compare=False)
+    readable: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    resuming: bool = False
 
 
 class InteractionOutputStream:
@@ -246,12 +284,12 @@ class InteractionOutputStream:
 
 
 class OutputLeaseManager:
-    """Own the queue and atomically attach/detach its single consumer."""
+    """Route new output to one reader while earlier readers drain their own tails."""
 
     def __init__(self) -> None:
-        self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._lock = asyncio.Lock()
         self._lease: Optional[OutputLease] = None
+        self._draining: WeakValueDictionary[str, OutputLease] = WeakValueDictionary()
         self._closed = False
 
     def has_consumer(self) -> bool:
@@ -268,11 +306,22 @@ class OutputLeaseManager:
         return lease.token if lease is not None else None
 
     async def attach(
-        self, *, allow_background_rounds: bool = True, background_request_id: str | None = None,
+        self,
+        *,
+        allow_background_rounds: bool = True,
+        background_request_id: str | None = None,
+        resume_goal: bool = False,
     ) -> Optional[OutputLease]:
         async with self._lock:
-            if self._closed or self.has_consumer():
+            if self._closed:
                 return None
+            previous = self.current_lease()
+            if previous is not None:
+                if not resume_goal or not previous.finishing or previous.resuming:
+                    return None
+                # Keep the old tail readable. A late detach must not cancel
+                # work belonging to the resumed goal's new reader.
+                self._draining[previous.token] = previous
             lease = OutputLease(
                 token=uuid.uuid4().hex, closed=asyncio.Event(),
                 allow_background_rounds=allow_background_rounds,
@@ -284,91 +333,95 @@ class OutputLeaseManager:
 
     async def detach(self, token: str, *, discard_buffer: bool = True) -> bool:
         async with self._lock:
-            lease = self._lease
-            if lease is None or lease.token != token:
+            current = self.current_token() == token
+            lease = self._lease if current else self._draining.pop(token, None)
+            if lease is None:
                 return False
-            self._lease = None
+            if current:
+                self._lease = None
             lease.closed.set()
+            lease.readable.set()
             if discard_buffer:
-                self._drain_queue()
-            return True
+                lease.queue.clear()
+            # Only the active reader can discard scheduled work or abort a round.
+            return current
 
     async def finish_current(self) -> None:
-        """End the current stream after already-forwarded chunks drain."""
+        """Request an end after buffered chunks drain. A goal may still resume."""
         async with self._lock:
             lease = self._lease
             if lease is None or lease.closed.is_set() or lease.finishing:
                 return
             lease.finishing = True
-            self._queue.put_nowait(_OUTPUT_END)
+            lease.readable.set()
+
+    @asynccontextmanager
+    async def resume_goal_output(self) -> AsyncIterator[bool]:
+        """Hold a foreground reader's end until the goal commit settles.
+
+        The caller holds the control lock. Never hold the output lock across
+        persistence: shutdown must be able to close and wake this reader.
+        """
+        async with self._lock:
+            lease = self.current_lease()
+            if lease is not None and lease.background_request_id is None:
+                lease.resuming = True
+            else:
+                lease = None
+        if lease is None:
+            yield False
+            return
+        committed = False
+        try:
+            yield True
+            committed = True
+        finally:
+            async with self._lock:
+                lease.resuming = False
+                if committed and self._lease is lease:
+                    lease.finishing = False
+                lease.readable.set()
 
     async def emit(self, item: Any, *, expected_token: Optional[str] = None) -> None:
         async with self._lock:
-            if self._closed or not self.has_consumer():
+            lease = self.current_lease()
+            if self._closed or lease is None or lease.finishing:
                 return
-            if expected_token is not None and self.current_token() != expected_token:
+            if expected_token is not None and lease.token != expected_token:
                 return
-            if self._lease is not None and self._lease.finishing:
-                return
-            self._queue.put_nowait(item)
+            lease.queue.append(item)
+            lease.readable.set()
 
     async def next_item(self, lease: OutputLease) -> Optional[Any]:
-        async with self._lock:
-            if self._lease is not lease or lease.closed.is_set():
-                return None
-
-        queue_task = asyncio.create_task(self._queue.get())
-        close_task = asyncio.create_task(lease.closed.wait())
-        wait_tasks = {queue_task, close_task}
-        try:
-            done, pending = await asyncio.wait(
-                wait_tasks, return_when=asyncio.FIRST_COMPLETED
-            )
-        except asyncio.CancelledError:
-            # The caller that owned this lease has disappeared.  A detached
-            # queue_task must not survive and steal the next lease's first
-            # output item.
-            for task in wait_tasks:
-                if not task.done():
-                    task.cancel()
-            for task in wait_tasks:
-                with suppress(asyncio.CancelledError, Exception):
-                    await task
-            raise
-        for task in pending:
-            task.cancel()
-        for task in pending:
-            with suppress(asyncio.CancelledError):
-                await task
-
-        if close_task in done or lease.closed.is_set():
-            if queue_task in done:
-                with suppress(Exception):
-                    queue_task.result()
-            return None
-        item = queue_task.result()
-        if item is _OUTPUT_END:
+        while True:
             async with self._lock:
-                if self._lease is lease:
-                    self._lease = None
+                if lease.closed.is_set():
+                    return None
+                if self._lease is not lease and self._draining.get(lease.token) is not lease:
+                    return None
+                if lease.queue:
+                    return lease.queue.popleft()
+                if lease.finishing and not lease.resuming:
+                    if self._lease is lease:
+                        self._lease = None
+                    else:
+                        self._draining.pop(lease.token, None)
                     lease.closed.set()
-            return None
-        return item
+                    return None
+                lease.readable.clear()
+            await lease.readable.wait()
 
     async def shutdown(self) -> None:
         async with self._lock:
             self._closed = True
-            if self._lease is not None:
-                self._lease.closed.set()
-                self._lease = None
-            self._drain_queue()
-
-    def _drain_queue(self) -> None:
-        while True:
-            try:
-                self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
+            for lease in (self._lease, *self._draining.values()):
+                if lease is None:
+                    continue
+                lease.closed.set()
+                lease.readable.set()
+                lease.queue.clear()
+            self._lease = None
+            self._draining.clear()
 
 
 __all__ = [
