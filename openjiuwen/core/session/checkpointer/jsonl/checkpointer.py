@@ -56,6 +56,7 @@ from openjiuwen.core.session.checkpointer.jsonl.engine import (
     DEFAULT_FSYNC,
     DEFAULT_MAX_SEGMENT_BYTES,
     DEFAULT_MAX_SEGMENT_EVENTS,
+    RecoverResult,
     SessionEngineBrokenError,
     SingleSessionJsonlEngine,
     SnapshotRequiredError,
@@ -486,6 +487,12 @@ class JsonlCheckpointer(Checkpointer):
             fsync=opts.fsync,
         )
 
+    async def _recover_engine(
+        self, session_id: str, create_engine: Callable[[], SingleSessionJsonlEngine]
+    ) -> RecoverResult:
+        """Create the local engine and recover its session in one worker dispatch."""
+        return await SingleSessionJsonlEngine.recover_new(session_id, create_engine)
+
     async def _get_handle(self, session_id: str) -> _SessionHandle:
         """Fetch/create the pool handle and count one user. No await after the counter is bumped."""
         while True:
@@ -536,9 +543,7 @@ class JsonlCheckpointer(Checkpointer):
             # Resolve mounted paths, acquire the lock and scan without an event
             # loop round trip between filesystem operations.
             emit_timing("jsonl_load_start", session_id=handle.session_id)
-            result = await SingleSessionJsonlEngine.recover_new(
-                handle.session_id, lambda: handle.create_engine(self._new_engine)
-            )
+            result = await self._recover_engine(handle.session_id, lambda: handle.create_engine(self._new_engine))
             emit_timing("jsonl_replay_start", session_id=handle.session_id)
             handle.entities = _replay(result.records)
             emit_timing("jsonl_replay_end", session_id=handle.session_id)

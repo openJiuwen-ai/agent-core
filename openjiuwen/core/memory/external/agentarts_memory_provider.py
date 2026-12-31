@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import inspect
 import json
 from typing import Any
 
@@ -86,6 +88,7 @@ class AgentArtsMemoryProvider(MemoryProvider):
         assistant_id: str | None = None,
         session_mapping_store: BaseKVStore | None = None,
         verify_ssl: bool = True,
+        sync_turn_enabled: bool = True,
     ):
         self._base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self._api_key = api_key
@@ -100,6 +103,7 @@ class AgentArtsMemoryProvider(MemoryProvider):
         self._initialized = False
         self._consecutive_failures = 0
         self._verify_ssl = verify_ssl
+        self._sync_turn_enabled = sync_turn_enabled
 
     @property
     def name(self) -> str:
@@ -172,8 +176,17 @@ class AgentArtsMemoryProvider(MemoryProvider):
             "query": query,
             "top_k": min(int(top_k), _MAX_TOP_K),
             "min_score": _DEFAULT_MIN_SCORE if args.get("min_score") is None else args["min_score"],
-            "rerank": False,
         }
+        # rerank / only_actived 仅在装机的 SDK 版本支持时才传（0.1.6 无这两个字段）。
+        # dataclass 走 fields() 探测；普通类（如非 dataclass 的 SDK/替身实现）探测
+        # 构造函数签名：显式可作 kwarg 的形参或 **kwargs（后者视为支持）。
+        # 其余过滤条件（actor_id / strategy_type / start_time / end_time）无条件透传，
+        # 与修复前行为一致：签名不兼容时由构造函数自身报 TypeError，绝不静默放宽范围。
+        supported = self._supported_filter_kwargs(MemorySearchFilter)
+        if "rerank" in supported:
+            filter_kwargs["rerank"] = False
+        if args.get("only_actived") is not None and "only_actived" in supported:
+            filter_kwargs["only_actived"] = args["only_actived"]
         if actor_id:
             filter_kwargs["actor_id"] = actor_id
         if args.get("strategy_type") is not None:
@@ -182,9 +195,37 @@ class AgentArtsMemoryProvider(MemoryProvider):
             filter_kwargs["start_time"] = args["start_time"]
         if args.get("end_time") is not None:
             filter_kwargs["end_time"] = args["end_time"]
-        if args.get("only_actived") is not None:
-            filter_kwargs["only_actived"] = args["only_actived"]
         return MemorySearchFilter(**filter_kwargs)
+
+    @staticmethod
+    def _supported_filter_kwargs(filter_cls: Any) -> frozenset[str]:
+        """Names the filter constructor accepts as keyword arguments.
+
+        Dataclasses are probed via ``dataclasses.fields`` (SDK 0.1.6 lacks
+        ``rerank`` / ``only_actived`` and must not receive them). Plain classes
+        are probed via ``__init__`` signature: keyword-capable parameter names
+        plus, when ``**kwargs`` is present, the two probed option names
+        (preserves the pre-capability-check passthrough). A signature that
+        cannot be inspected is treated as fully supporting them — the
+        constructor itself fails loudly on an incompatible name instead of
+        silently widening the search scope.
+        """
+        optional = ("rerank", "only_actived")
+        if dataclasses.is_dataclass(filter_cls):
+            return frozenset(f.name for f in dataclasses.fields(filter_cls))
+        try:
+            signature = inspect.signature(filter_cls.__init__)
+        except (TypeError, ValueError):
+            return frozenset(optional)
+        names: set[str] = set()
+        for name, param in signature.parameters.items():
+            if name == "self":
+                continue
+            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                names.add(name)
+        if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
+            names.update(optional)
+        return frozenset(names)
 
     async def _search(self, query: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         client = self._get_client()
@@ -314,6 +355,8 @@ class AgentArtsMemoryProvider(MemoryProvider):
         return memory_session_id
 
     async def sync_turn(self, user_msg: str, assistant_msg: str, **kwargs: Any) -> None:
+        if not self._sync_turn_enabled:
+            return
         logger.info("[AgentArtsMemoryProvider] sync_turn with params: %s", json.dumps(kwargs))
         if not user_msg or not assistant_msg:
             return

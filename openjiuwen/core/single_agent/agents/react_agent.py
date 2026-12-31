@@ -4465,7 +4465,7 @@ class ReActAgent(BaseAgent):
         *,
         final: bool = False,
     ) -> None:
-        """Append this iteration's increment without ever failing the run.
+        """Append the increment. Authoritative backends may require durable writes.
 
         A failed write leaves the storage baseline where it was, so the next
         round's increment covers both rounds.
@@ -4477,7 +4477,9 @@ class ReActAgent(BaseAgent):
             result = save(iteration, query, final=final)
             if inspect.isawaitable(result):
                 await result
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "fatal_checkpoint_error", False) is True:
+                raise
             logger.warning(
                 "[ReActAgent] failed to persist agent step session_id=%s iteration=%s final=%s",
                 session.get_session_id() if hasattr(session, "get_session_id") else "",
@@ -4489,7 +4491,11 @@ class ReActAgent(BaseAgent):
     async def _end_agent_steps(
         self, session, *, interrupted: bool, preserve_resume: bool = False,
     ) -> None:
-        """Close step records without masking the exception that got us here."""
+        """Close step records without masking the exception that got us here.
+
+        Authoritative backends (``fatal_checkpoint_error=True``) fail loudly:
+        the write error propagates instead of being downgraded to a warning.
+        """
         end = getattr(session, "end_agent_steps", None)
         if not callable(end):
             return
@@ -4505,7 +4511,9 @@ class ReActAgent(BaseAgent):
             )
             if inspect.isawaitable(result):
                 await asyncio.shield(result)
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as exc:
+            if getattr(exc, "fatal_checkpoint_error", False) is True:
+                raise
             logger.warning(
                 "[ReActAgent] failed to close agent steps session_id=%s interrupted=%s",
                 session.get_session_id() if hasattr(session, "get_session_id") else "",

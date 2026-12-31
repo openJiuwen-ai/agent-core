@@ -1,0 +1,10 @@
+# docker build named context "agent-core" 的传输排除（见
+# jiuwenswarm docker/Dockerfile.sessionlog：COPY --from=agent-core）。
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+report/
+.coverage
+htmlcov/
