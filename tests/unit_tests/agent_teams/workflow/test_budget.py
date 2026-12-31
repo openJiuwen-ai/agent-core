@@ -799,6 +799,7 @@ async def test_attempt_calls_retries_when_budget_still_has_headroom():
         raise _BackendErr(f"try {calls}")
 
     rt = Runtime(backend=None, journal=None, budget=BudgetLedger(total=10_000))
+    rt.retry_backoff_s = 0.0
     out = await _p._attempt_calls(rt, {"label": "t"}, None, None, make_call)
 
     assert calls == 3  # 1 + rt.retries (2)

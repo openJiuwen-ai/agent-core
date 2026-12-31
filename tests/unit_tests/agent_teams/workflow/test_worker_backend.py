@@ -40,8 +40,8 @@ SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "requi
 
 async def run(args):
     phase("Do")
-    a = await agent("compute the answer", label="compute", schema=SCHEMA)
-    b = await agent("free narration", label="free")
+    a = await agent("compute the answer", label="compute", schema=SCHEMA, options={"retry_backoff_s": 0})
+    b = await agent("free narration", label="free", options={"retry_backoff_s": 0})
     return {"a": a, "b": b}
 '''
 
@@ -603,7 +603,7 @@ META = {"name": "wk", "description": "worker flow", "phases": [{"title": "Do"}]}
 
 async def run(args):
     phase("Do")
-    return await agent("fail me", label="broken")
+    return await agent("fail me", label="broken", options={"retry_backoff_s": 0})
 ''',
     )
     backend = _FailingWorkerBackend(model=None)
