@@ -6,8 +6,12 @@ Tests for callback framework registration and decorators.
 import pytest
 
 from openjiuwen.core.runner.callback import (
+    AsyncCallbackFramework,
     ChainAction,
     ChainResult,
+    ConditionalFilter,
+    EventFilter,
+    FilterAction,
 )
 
 
@@ -624,3 +628,260 @@ async def test_on_decorator_with_handlers(framework):
     result = await framework.trigger_chain("event")
     assert result.action == ChainAction.CONTINUE
     assert "error: Test error" in handler_calls
+
+
+@pytest.mark.asyncio
+async def test_unregister_last_callback_removes_empty_event_and_auxiliary_state():
+    """Unregistering the final callback must leave zero zombie keys across repeated cycles."""
+    fw = AsyncCallbackFramework(enable_metrics=True)
+
+    for idx in range(50):
+        event = f"ephemeral_agent_{idx}_BEFORE_MODEL_CALL"
+
+        async def cb(value: int = 1):
+            return value
+
+        async def rollback(context):
+            return None
+
+        await fw.register(
+            event,
+            cb,
+            filters=[EventFilter()],
+            rollback_handler=rollback,
+        )
+        fw.add_circuit_breaker(event, cb, failure_threshold=3)
+        await fw.trigger(event, value=1)
+        await fw.unregister(event, cb)
+
+    assert len(fw.callbacks) == 0
+    assert len(fw.chains) == 0
+    assert len(fw.callback_filters) == 0
+    assert len(fw.circuit_breakers) == 0
+    assert fw.list_events() == []
+    stats = fw.get_statistics()
+    assert stats["total_events"] == 0
+    assert stats["total_callbacks"] == 0
+    assert stats["total_chains"] == 0
+    assert stats["total_filters"] == 0
+    assert stats["metrics_collected"] == 0
+    assert fw.has_subscribers("ephemeral_agent_0_BEFORE_MODEL_CALL") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["namespace", "tags"])
+async def test_bulk_unregister_removes_empty_events_and_auxiliary_state(mode: str):
+    """unregister_namespace and unregister_by_tags clean empty events and auxiliary tables."""
+    fw = AsyncCallbackFramework(enable_metrics=True)
+
+    async def keep_cb(value: int = 1):
+        return value
+
+    async def drop_cb(value: int = 1):
+        return value
+
+    async def rollback(context):
+        return None
+
+    await fw.register(
+        "shared_event",
+        keep_cb,
+        namespace="keep_ns",
+        tags={"keep"},
+        filters=[EventFilter()],
+        rollback_handler=rollback,
+    )
+    fw.add_circuit_breaker("shared_event", keep_cb, failure_threshold=3)
+
+    await fw.register(
+        "shared_event",
+        drop_cb,
+        namespace="drop_ns",
+        tags={"drop"},
+        filters=[EventFilter()],
+        rollback_handler=rollback,
+    )
+    fw.add_circuit_breaker("shared_event", drop_cb, failure_threshold=3)
+
+    await fw.register(
+        "ephemeral_event",
+        drop_cb,
+        namespace="drop_ns",
+        tags={"drop"},
+        filters=[EventFilter()],
+        rollback_handler=rollback,
+    )
+    fw.add_circuit_breaker("ephemeral_event", drop_cb, failure_threshold=3)
+
+    await fw.trigger("shared_event", value=1)
+    await fw.trigger("ephemeral_event", value=1)
+
+    if mode == "namespace":
+        await fw.unregister_namespace("drop_ns")
+    else:
+        await fw.unregister_by_tags({"drop"})
+
+    assert "ephemeral_event" not in fw.callbacks
+    assert "ephemeral_event" not in fw.chains
+    assert fw.has_subscribers("ephemeral_event") is False
+    assert fw.list_events() == ["shared_event"]
+    assert len(fw.list_callbacks("shared_event")) == 1
+    assert keep_cb in fw.callback_filters
+    assert drop_cb not in fw.callback_filters
+    assert "shared_event:keep_cb" in fw.circuit_breakers
+    assert "shared_event:drop_cb" not in fw.circuit_breakers
+    assert "ephemeral_event:drop_cb" not in fw.circuit_breakers
+    assert fw.get_metrics("shared_event", "keep_cb")
+    assert not fw.get_metrics("shared_event", "drop_cb")
+    assert not fw.get_metrics("ephemeral_event", "drop_cb")
+    stats = fw.get_statistics()
+    assert stats["total_events"] == 1
+    assert stats["total_chains"] == 1
+    assert stats["total_filters"] == 1
+    assert stats["metrics_collected"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["namespace", "tags"])
+async def test_bulk_unregister_skips_pending_filtered_callback(framework, mode):
+    """An in-flight trigger must skip a removed callback even after its filter is gone."""
+
+    async def first():
+        if mode == "namespace":
+            await framework.unregister_namespace("drop")
+        else:
+            await framework.unregister_by_tags({"drop"})
+        return "first"
+
+    async def pending():
+        return "pending"
+
+    await framework.register("evt", first, priority=10)
+    await framework.register(
+        "evt", pending, namespace="drop", tags={"drop"}, filters=[ConditionalFilter(lambda *_: False)]
+    )
+    assert pending in framework.callback_filters
+    assert await framework.trigger("evt") == ["first"]
+    assert pending not in framework.callback_filters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["namespace", "tags"])
+async def test_bulk_unregister_preserves_shared_chain_registration(framework, mode):
+    """Removing a plain registration must leave the same callable's chain entry intact."""
+
+    async def shared(**kwargs):
+        return "shared"
+
+    async def other(*args, **kwargs):
+        return "other"
+
+    async def rollback(context):
+        pass
+
+    async def on_error(error, context):
+        pass
+
+    await framework.register("evt", shared, namespace="drop", tags={"drop"})
+    kept = await framework.register(
+        "evt", shared, namespace="keep", tags={"keep"}, rollback_handler=rollback, error_handler=on_error
+    )
+    await framework.register("evt", other, namespace="keep", tags={"keep"}, rollback_handler=rollback)
+
+    if mode == "namespace":
+        await framework.unregister_namespace("drop")
+    else:
+        await framework.unregister_by_tags({"drop"})
+
+    result = await framework.trigger_chain("evt")
+    assert result.context.results == ["shared", "other"]
+    chain = framework.chains["evt"]
+    assert chain.callbacks[0] is kept
+    assert chain.rollback_handlers[shared] is rollback
+    assert chain.error_handlers[shared] is on_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_breaker", [False, True], ids=["single", "replaced"])
+async def test_unregister_clears_open_circuit_breaker_filter_for_future_callback(framework, replace_breaker):
+    """An open breaker must not skip a new callback with the same event and name."""
+
+    async def cb():
+        raise RuntimeError("trip the breaker")
+
+    await framework.register("ev", cb)
+    framework.add_circuit_breaker("ev", cb, failure_threshold=1, timeout=60.0)
+    await framework.trigger("ev")
+    breaker = framework.circuit_breakers["ev:cb"]
+    assert (await breaker.filter("ev", cb)).action == FilterAction.SKIP
+
+    if replace_breaker:
+        framework.add_circuit_breaker("ev", cb)
+        assert framework.circuit_breakers["ev:cb"] is not breaker
+        assert framework.get_statistics()["total_filters"] == 1
+
+    await framework.unregister("ev", cb)
+    assert framework.has_subscribers("ev") is False
+    assert framework.get_statistics()["total_filters"] == 0
+
+    async def replacement():
+        return "ok"
+
+    replacement.__name__ = cb.__name__
+    await framework.register("ev", replacement)
+    assert await framework.trigger("ev") == ["ok"]
+
+
+@pytest.mark.asyncio
+async def test_unregister_event_preserves_shared_callback_filter_on_other_event(framework, conditional_filter):
+    """The shared filter must still gate the surviving event until its removal."""
+
+    async def shared_cb(enabled=False):
+        return enabled
+
+    await framework.register("ev_a", shared_cb, filters=[conditional_filter])
+    await framework.register("ev_b", shared_cb, filters=[conditional_filter])
+    await framework.unregister_event("ev_a")
+    assert shared_cb in framework.callback_filters
+    assert await framework.trigger("ev_b") == []
+    assert await framework.trigger("ev_b", enabled=True) == [True]
+
+    await framework.unregister_event("ev_b")
+    assert shared_cb not in framework.callback_filters
+
+
+@pytest.mark.asyncio
+async def test_unregister_preserves_shared_filter_and_same_name_sibling_metrics():
+    """Shared callback filters and same-name sibling metrics stay intact until last removal."""
+    fw = AsyncCallbackFramework(enable_metrics=True)
+
+    async def shared_cb(value: int = 1):
+        return value
+
+    await fw.register("ev_a", shared_cb, filters=[EventFilter()])
+    await fw.register("ev_b", shared_cb, filters=[EventFilter()])
+    await fw.unregister("ev_a", shared_cb)
+    assert "ev_a" not in fw.callbacks
+    assert shared_cb in fw.callback_filters
+    await fw.unregister("ev_b", shared_cb)
+    assert shared_cb not in fw.callback_filters
+
+    def _make_same_name_cb(offset: int):
+        async def handler(value: int = 1):
+            return value + offset
+
+        return handler
+
+    h1 = _make_same_name_cb(1)
+    h2 = _make_same_name_cb(2)
+    await fw.register("same_name_ev", h1)
+    await fw.register("same_name_ev", h2)
+    await fw.trigger("same_name_ev", value=1)
+
+    await fw.unregister("same_name_ev", h1)
+    assert "same_name_ev" in fw.callbacks
+    assert fw.get_metrics("same_name_ev", "handler")
+
+    await fw.unregister("same_name_ev", h2)
+    assert "same_name_ev" not in fw.callbacks
+    assert not fw.get_metrics("same_name_ev", "handler")
