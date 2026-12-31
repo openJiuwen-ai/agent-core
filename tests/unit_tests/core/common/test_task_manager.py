@@ -1142,6 +1142,146 @@ class TestEventBus:
         await asyncio.sleep(0.2)
         assert "good" in calls
 
+    @pytest.mark.asyncio
+    async def test_lifecycle_event_order_created_before_running_and_completed(self, manager):
+        """TASK_CREATED must be emitted before TASK_RUNNING and TASK_COMPLETED even when on_created yields."""
+        events = []
+
+        async def on_created(**kwargs):
+            await asyncio.sleep(0)
+            task = kwargs["task"]
+            events.append(("created", task.status))
+
+        async def on_running(**kwargs):
+            task = kwargs["task"]
+            events.append(("running", task.status))
+
+        async def on_completed(**kwargs):
+            task = kwargs["task"]
+            events.append(("completed", task.status))
+
+        await manager.on_created(on_created)
+        await manager.on_running(on_running)
+        await manager.on_completed(on_completed)
+        try:
+            async def short_task():
+                await asyncio.sleep(0)
+                return "done"
+
+            async with manager.task_group():
+                await manager.create_task(short_task())
+        finally:
+            await manager.off(TaskManagerEvents.TASK_CREATED, on_created)
+            await manager.off(TaskManagerEvents.TASK_RUNNING, on_running)
+            await manager.off(TaskManagerEvents.TASK_COMPLETED, on_completed)
+
+        assert events == [
+            ("created", TaskStatus.PENDING),
+            ("running", TaskStatus.RUNNING),
+            ("completed", TaskStatus.COMPLETED),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_create_task_cleans_up_if_created_event_cancelled(self, manager):
+        """If TASK_CREATED emission is cancelled, the task is unregistered and its coroutine is closed."""
+        async def cancelling_on_created(**kwargs):
+            raise asyncio.CancelledError()
+
+        await manager.on_created(cancelling_on_created)
+        try:
+            async def never_runs():
+                return "nope"
+
+            coro = never_runs()
+            async with manager.task_group():
+                with pytest.raises(asyncio.CancelledError):
+                    await manager.create_task(coro, task_id="cancelled-on-create")
+
+            assert not manager.registry.contains("cancelled-on-create")
+            assert coro.cr_frame is None
+        finally:
+            await manager.off(TaskManagerEvents.TASK_CREATED, cancelling_on_created)
+
+    @pytest.mark.asyncio
+    async def test_created_event_cancelled_finalizes_task_and_unblocks_waiters(self, manager):
+        """A task abandoned while TASK_CREATED is cancelled ends CANCELLED, is done, and wakes waiters."""
+        seen = {}
+        terminal = []
+
+        async def cancelling_on_created(**kwargs):
+            seen["task"] = kwargs["task"]
+            raise asyncio.CancelledError()
+
+        async def on_cancelled(**kwargs):
+            terminal.append((kwargs["task"].task_id, kwargs["task"].status))
+
+        await manager.on_created(cancelling_on_created)
+        await manager.on_cancelled(on_cancelled)
+        try:
+            async def never_runs():
+                return "nope"
+
+            coro = never_runs()
+            async with manager.task_group():
+                with pytest.raises(asyncio.CancelledError):
+                    await manager.create_task(coro, task_id="cancelled-finalized")
+        finally:
+            await manager.off(TaskManagerEvents.TASK_CREATED, cancelling_on_created)
+            await manager.off(TaskManagerEvents.TASK_CANCELLED, on_cancelled)
+
+        task = seen["task"]
+        assert task.status == TaskStatus.CANCELLED
+        assert task.is_terminal
+        assert task.finished_at is not None
+        assert await asyncio.wait_for(task.wait(), 1) is None
+        assert terminal == [("cancelled-finalized", TaskStatus.CANCELLED)]
+        assert not manager.registry.contains("cancelled-finalized")
+        assert coro.cr_frame is None
+
+    @pytest.mark.asyncio
+    async def test_created_event_error_finalizes_task_as_failed(self, manager):
+        """A task abandoned because a TASK_CREATED subscriber failed ends FAILED and is done."""
+        seen = {}
+        terminal = []
+
+        original_trigger = manager._trigger_event
+
+        async def failing_on_created(event_type, task):
+            # Subscriber Exceptions are swallowed by the callback framework, so
+            # fail the emission itself to exercise the cleanup path.
+            if event_type == TaskManagerEvents.TASK_CREATED:
+                seen["task"] = task
+                raise RuntimeError("created emission failed")
+            await original_trigger(event_type, task)
+
+        manager._trigger_event = failing_on_created
+
+        async def on_failed(**kwargs):
+            terminal.append((kwargs["task"].task_id, kwargs["task"].status))
+
+        await manager.on_failed(on_failed)
+        try:
+            async def never_runs():
+                return "nope"
+
+            coro = never_runs()
+            async with manager.task_group():
+                with pytest.raises(RuntimeError, match="created emission failed"):
+                    await manager.create_task(coro, task_id="failed-finalized")
+        finally:
+            manager._trigger_event = original_trigger
+            await manager.off(TaskManagerEvents.TASK_FAILED, on_failed)
+
+        task = seen["task"]
+        assert task.status == TaskStatus.FAILED
+        assert isinstance(task.exception, RuntimeError)
+        assert task.finished_at is not None
+        with pytest.raises(RuntimeError, match="created emission failed"):
+            await asyncio.wait_for(task.wait(), 1)
+        assert terminal == [("failed-finalized", TaskStatus.FAILED)]
+        assert not manager.registry.contains("failed-finalized")
+        assert coro.cr_frame is None
+
 
 class TestEdgeCases:
     """Edge cases and boundary conditions"""
