@@ -1,4 +1,7 @@
-"""run_agent / run_agent_streaming 在智能体执行失败时仍要收尾会话（C-RN-03 回归用例）。"""
+"""run_agent / run_agent_streaming 在智能体执行失败时仍要收尾会话。
+
+回归用例对应 .agents/agent-docs/bugfix/runner/B_20261231_1102_agent-session-teardown-on-run-failure.md。
+"""
 
 import pytest
 

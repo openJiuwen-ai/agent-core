@@ -74,6 +74,7 @@ generated: true
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
+| [runner](#module-runner) |
 | [sandbox](#module-sandbox) |
 | [session](#module-session) |
 | [symphony](#module-symphony) |
@@ -680,6 +681,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1248_optional-otlp-exporter](observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
+
+<a id="module-runner"></a>
+
+## runner
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261231_1102_agent-session-teardown-on-run-failure](runner/B_20261231_1102_agent-session-teardown-on-run-failure.md) | B | Runner 在智能体执行失败或流提前关闭时未执行会话收尾 | litu | 无独立 D：恢复 Runner 管理的 AgentSession 在异常路径上既有的 post_run 收尾契约，不改变公开接口或数据格式。 |
 
 <a id="module-sandbox"></a>
 
