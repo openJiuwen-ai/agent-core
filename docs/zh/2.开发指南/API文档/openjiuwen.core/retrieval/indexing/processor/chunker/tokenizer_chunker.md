@@ -20,6 +20,8 @@ TokenizerChunker(chunk_size: int, chunk_overlap: int, tokenizer: Any, language: 
 * **splitter_config**(dict, 可选)：传递给 SentenceSplitter 的其他参数。默认值：None。
 * **kwargs**：可变参数，用于传递其他额外的配置参数。
 
+长句先完整分词，再按 token 窗口切分，不会先按分词器的模型长度上限截断源文本。模型上限约束有效窗口大小，而非保留的源文本总量。完整编码一个句子可能比仅保留前缀占用更多内存；此过程不是流式分词。
+
 ### chunk_text
 
 ```python
