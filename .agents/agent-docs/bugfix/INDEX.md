@@ -74,6 +74,7 @@ generated: true
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
+| [runner](#module-runner) |
 | [sandbox](#module-sandbox) |
 | [session](#module-session) |
 | [symphony](#module-symphony) |
@@ -684,6 +685,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1248_optional-otlp-exporter](observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
+
+<a id="module-runner"></a>
+
+## runner
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261229_2126_mcp-server-remove-readd](core_runtime/B_20261229_2126_mcp-server-remove-readd.md) | B | MCP 服务注销期间重新注册导致新工具丢失 | xry | 无独立 D：修复 ToolMgr 同一服务的注册与注销竞态，沿用既有接口和按服务 ID 加锁的方式。 |
 
 <a id="module-sandbox"></a>
 

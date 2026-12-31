@@ -123,6 +123,62 @@ async def test_add_tool_server_serializes_concurrent_calls_for_same_server_id() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+async def test_readd_waits_for_same_server_removal(outcome: str) -> None:
+    mgr = ToolMgr()
+    cfg = _make_server_config()
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def disconnect() -> None:
+        started.set()
+        await resume.wait()
+        if outcome == "failure":
+            raise RuntimeError("disconnect failed")
+
+    def make_client(config: McpServerConfig) -> AsyncMock:
+        client = AsyncMock()
+        client.connect.return_value = True
+        client.list_tools.return_value = [_make_tool_card("alpha", config.server_id, config.server_name)]
+        return client
+
+    old = make_client(cfg)
+    old.disconnect.side_effect = disconnect
+    new = make_client(cfg)
+    new.call_tool.return_value = "new"
+    other = _make_server_config(server_id="srv-2")
+
+    with patch.object(mgr, "_create_client", return_value=old):
+        original = await mgr.add_tool_server(cfg)
+
+    with patch.object(mgr, "_create_client", side_effect=lambda c: new if c == cfg else make_client(c)):
+        removal = asyncio.create_task(mgr.remove_tool_server(cfg.server_id))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        readd = asyncio.create_task(mgr.add_tool_server(cfg))
+        try:
+            await asyncio.sleep(0)  # Let the queued registration attempt to acquire the lock.
+            # A different ID sharing the same name must still be able to register.
+            await asyncio.wait_for(mgr.add_tool_server(other), timeout=2)
+            new.connect.assert_not_awaited()
+            if outcome == "cancel":
+                removal.cancel()
+        finally:
+            resume.set()
+            removed, added = await asyncio.wait_for(asyncio.gather(removal, readd, return_exceptions=True), timeout=2)
+
+    if outcome == "cancel":
+        assert isinstance(removed, asyncio.CancelledError)
+    else:
+        assert removed == [original[0].id]
+    assert added == original
+    assert mgr.get_mcp_client(cfg.server_id) is new
+    assert sorted(mgr.get_mcp_server_ids(cfg.server_name)) == [cfg.server_id, other.server_id]
+    tool = mgr.get_mcp_tool("alpha", cfg.server_id, session=None)
+    assert tool is not None
+    assert await tool.invoke({}) == {"result": "new"}
+
+
+@pytest.mark.asyncio
 async def test_add_tool_server_registers_distinct_server_ids_independently() -> None:
     """Different server_ids must keep using independent locks and registrations."""
     mgr = ToolMgr()

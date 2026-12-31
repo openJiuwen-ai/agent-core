@@ -42,16 +42,11 @@ class ToolMgr:
         self._mcp_server_name_to_ids: dict[str, list[str]] = {}
         self._mcp_server_resources: dict[str, McpServerResource] = {}
         self._sys_op_resources: dict[str, SysOpToolResource] = {}
-        # Per-server_id locks serialize concurrent ``add_tool_server`` calls
-        # for the same logical server. Multiple agents (e.g. team members
-        # sharing a DeepAgentSpec) can race here when started together; the
-        # first caller registers the resource and later callers find it
-        # already-present and return the cached cards instead of crashing
-        # with "already exist tool".
+        # Serialize registration and removal for each logical server.
         self._mcp_server_locks: dict[str, asyncio.Lock] = {}
 
     def _mcp_server_lock(self, server_id: str) -> asyncio.Lock:
-        """Return the lock guarding registration of a given server_id."""
+        """Return the lock guarding registration and removal of a given server_id."""
         lock = self._mcp_server_locks.get(server_id)
         if lock is None:
             lock = asyncio.Lock()
@@ -224,26 +219,29 @@ class ToolMgr:
         return deepcopy(resource.tool_ids) if resource else []
 
     async def remove_tool_server(self, server_id: str, ignore_not_exist: bool = True) -> list[str]:
-        mcp_server_resource = self._mcp_server_resources.pop(server_id, None)
-        if not mcp_server_resource:
-            if not ignore_not_exist:
-                raise build_error(
-                    StatusCode.RESOURCE_MCP_SERVER_REMOVE_ERROR, server_id=server_id, reason="server is not exist"
-                )
-            else:
-                return []
-        try:
-            await mcp_server_resource.client.disconnect()
-        except Exception as e:
-            logger.warn(f"remove tool server discount {str(e)}, server_id={server_id}")
-        finally:
-            self._inner_remove_mcp_tools(mcp_server_resource.tool_ids)
-            ids = self._mcp_server_name_to_ids.get(mcp_server_resource.config.server_name)
-            if ids and server_id in ids:
-                ids.remove(server_id)
-            if not ids:
-                self._mcp_server_name_to_ids.pop(mcp_server_resource.config.server_name)
-        return mcp_server_resource.tool_ids
+        # A new registration can reuse the same tool IDs. Keep it out until
+        # the old client's disconnect and tool cleanup have both finished.
+        async with self._mcp_server_lock(server_id):
+            mcp_server_resource = self._mcp_server_resources.pop(server_id, None)
+            if not mcp_server_resource:
+                if not ignore_not_exist:
+                    raise build_error(
+                        StatusCode.RESOURCE_MCP_SERVER_REMOVE_ERROR, server_id=server_id, reason="server is not exist"
+                    )
+                else:
+                    return []
+            try:
+                await mcp_server_resource.client.disconnect()
+            except Exception as e:
+                logger.warning("MCP server disconnect failed: %s, server_id=%s", e, server_id)
+            finally:
+                self._inner_remove_mcp_tools(mcp_server_resource.tool_ids)
+                ids = self._mcp_server_name_to_ids.get(mcp_server_resource.config.server_name)
+                if ids and server_id in ids:
+                    ids.remove(server_id)
+                if not ids:
+                    self._mcp_server_name_to_ids.pop(mcp_server_resource.config.server_name)
+            return mcp_server_resource.tool_ids
 
     def add_sys_operation_tools(self, sys_op_id: str, tool_ids: list[str]) -> None:
         """Register tools associated with a SysOperation."""
