@@ -108,7 +108,10 @@ def _parse_nonnegative(value: Any, field_name: str) -> tuple[int | None, str | N
         digits = text[1:] if text.startswith("+") else text
         if not digits.isdigit():
             return None, f"{field_name}_is_not_an_integer"
-        integer = int(text)
+        try:
+            integer = int(text)
+        except ValueError:
+            return None, f"{field_name}_is_not_an_integer"
         return (integer, None) if integer >= 0 else (None, f"{field_name}_is_negative")
     return None, f"{field_name}_is_not_an_integer"
 

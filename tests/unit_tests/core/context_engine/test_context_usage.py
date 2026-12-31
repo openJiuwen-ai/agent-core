@@ -1,6 +1,8 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+from types import SimpleNamespace
+
 from openjiuwen.core.context_engine import (
     CacheAggregationKey,
     ContextCategory,
@@ -347,6 +349,28 @@ def test_provider_miss_is_reported_as_authoritative_quality() -> None:
     )
 
     assert result.data_quality == "authoritative"
+
+
+def test_unparseable_provider_digits_are_excluded_from_cache_totals() -> None:
+    # Superscript digits pass str.isdigit(), but int() cannot parse them.
+    usage = SimpleNamespace(input_tokens="+100", cache_read_tokens="²")
+    normalized = request_usage_from_metadata(usage)
+
+    assert normalized.input_tokens == 100
+    assert normalized.cache_read_tokens is None
+    assert normalized.invalid_reason == "cache_read_tokens_is_not_an_integer"
+    assert normalized.status == "invalid"
+    assert normalized.hit_rate is None
+
+    result = SessionKVCacheAggregator().record(
+        request_id="invalid-digits",
+        scope_key=CacheAggregationKey("session", "provider", "model"),
+        usage=normalized,
+    )
+    assert result.calls_partial == 1
+    assert result.calls_observed == 0
+    assert result.input_tokens_total == 0
+    assert result.weighted_hit_rate is None
 
 
 def test_invalid_provider_cache_usage_is_not_clamped_into_a_miss() -> None:
