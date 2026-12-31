@@ -8,11 +8,10 @@ fake server, on the plain call path and on the streaming path. Both modes must
 make the same tool call, show the model the same conversation, give the same
 answer, and never send the other protocol's keys.
 
-The last two tests cover MCP content. A browser screenshot reaches a Chat
-model as an image. The last test records a known gap as it is today: an MCP
-tool's audio and file content reaches the model as text with the base64 data
-inside. Both stub the MCP session through the client's private ``_session``,
-so no MCP server runs.
+MCP tests check that a Chat model receives a browser screenshot as an image.
+Tool audio and files reach the model as notes or native parts, without base64
+in tool text. The tests stub the MCP session through the client's private
+``_session``. The last test checks where the agent retains a tool's PDF.
 """
 
 from __future__ import annotations
@@ -31,9 +30,20 @@ from PIL import Image
 
 from openjiuwen.core.context_engine.context_engine import ContextEngine
 from openjiuwen.core.foundation.llm import AssistantMessage, Model, ModelClientConfig, ModelRequestConfig
-from openjiuwen.core.foundation.tool import LocalFunction, McpServerConfig, McpToolCard, StdioClient, ToolCard
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_ATTACHMENTS_METADATA
+from openjiuwen.core.foundation.tool import (
+    LocalFunction,
+    McpServerConfig,
+    McpToolCard,
+    StdioClient,
+    ToolCard,
+    make_tool_attachment,
+    tool_output_with_attachments,
+)
+from openjiuwen.core.foundation.tool.base import EMPTY_SUCCESS_TEXT
 from openjiuwen.core.foundation.tool.mcp.base import MCPTool
 from openjiuwen.core.runner import Runner
+from openjiuwen.core.single_agent.agents import react_agent
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.tools.base_tool import ToolOutput
@@ -43,6 +53,7 @@ from tests.unit_tests.fixtures.fake_llm_servers import (  # noqa: F401  (fake_mo
     FakeToolCall,
     fake_model_server,
 )
+from tests.unit_tests.fixtures.tiny_pdf import tiny_pdf
 
 _SYSTEM_PROMPT = "You are a camera bot."
 _QUERY = "Take a picture of a cat."
@@ -50,7 +61,7 @@ _IMAGE_URL = "data:image/png;base64,iVBORw0KGgo="
 _ANSWER = "A cat sits on a mat."
 _CAMERA_PARAMS = {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]}
 _AUDIO_BASE64 = "UklGRiQAAABXQVZF"  # the start of a WAV file
-_PDF_BASE64 = "JVBERi0xLjQK"  # the start of a PDF file
+_PDF_BASE64 = base64.b64encode(tiny_pdf("")).decode()  # a page with no text, as a scan has
 
 # Top-level request keys that only one protocol uses.
 _CHAT_ONLY_KEYS = frozenset(
@@ -359,12 +370,29 @@ async def test_browser_screenshot_reaches_chat_as_an_image(fake_model_server, ru
     ]
 
 
+_AUDIO_NOTE = "[Audio fetch_files.wav (audio/wav) not attached: this model can't take audio here.]"
+_FILE_NOTE = (
+    "[File report.pdf (application/pdf) not attached: this model can't take files here, and it has no text to show.]"
+)
+
+
 @pytest.mark.asyncio
-async def test_mcp_audio_and_file_reach_chat_as_base64_text_today(fake_model_server, runner):
-    # Known gap, recorded as it is: an MCP tool's audio and file content
-    # becomes tool text with the base64 data inside, and no audio or file part
-    # reaches the model. A later change replaces the data with extracted text
-    # or a note and updates this test.
+@pytest.mark.parametrize(
+    ("api_mode", "api_base", "expected"),
+    [
+        pytest.param(None, None, f"{EMPTY_SUCCESS_TEXT}\n\n{_AUDIO_NOTE}\n\n{_FILE_NOTE}", id="chat"),
+        pytest.param("responses", "https://api.openai.com/v1", [
+            {"type": "input_text", "text": f"{EMPTY_SUCCESS_TEXT}\n\n{_AUDIO_NOTE}"},
+            {"type": "input_text", "text": "File loaded from mcp: file:///report.pdf"},
+            {"type": "input_file", "filename": "report.pdf", "file_data": f"data:application/pdf;base64,{_PDF_BASE64}"},
+        ], id="responses_openai"),
+    ],
+)
+async def test_mcp_audio_and_file_reach_the_model_as_a_note_or_the_file(
+    fake_model_server, runner, api_mode, api_base, expected,
+):
+    # Audio becomes a note everywhere; the PDF (a page with no text) a note, or the file itself
+    # where the provider takes files in tool results. No base64 data reaches the tool text.
     client = StdioClient(
         McpServerConfig(
             server_id="recorder", server_name="recorder", server_path="stdio://recorder", client_type="stdio",
@@ -381,27 +409,77 @@ async def test_mcp_audio_and_file_reach_chat_as_base64_text_today(fake_model_ser
     )
     client._session = SimpleNamespace(call_tool=AsyncMock(return_value=files))
     card = McpToolCard(
-        id="recorder_fetch_files_gap",
+        id=f"recorder_fetch_files_{api_mode or 'chat'}",
         name="fetch_files",
         server_name="recorder",
         description="Fetch a recording and a report.",
         input_params={"type": "object", "properties": {}},
     )
-    agent = _agent("mcp_files_gap_agent", None)
+    agent = _agent(f"mcp_files_agent_{api_mode or 'chat'}", api_mode, api_base)
     Runner.resource_mgr.add_tool(MCPTool(client, card), tag=agent.card.id)
     agent.ability_manager.add(card)
     fake_model_server.add_reply(tool_calls=[FakeToolCall(name="fetch_files")])
     fake_model_server.add_reply(text="I cannot open these.")
     try:
-        await _answer(agent, "Fetch the recording and the report.", streaming=False, conversation_id="mcp_files_gap")
+        await _answer(
+            agent, "Fetch the recording and the report.", streaming=False, conversation_id=f"mcp_files_{api_mode}"
+        )
     finally:
         Runner.resource_mgr.remove_tool(card.id)
 
     last_request = fake_model_server.requests[-1].body
-    kind, call_id, text = _conversation(last_request)[-1]
-    assert (kind, call_id) == ("tool result", "call_1")
-    assert _AUDIO_BASE64 in text and _PDF_BASE64 in text
-    keys: set[str] = set()
-    types: set[str] = set()
-    _keys_and_types(last_request, keys, types)
-    assert not types & {"input_audio", "audio", "file", "input_file"}
+    assert _conversation(last_request)[-1] == ("tool result", "call_1", expected)
+    assert _AUDIO_BASE64 not in json.dumps(last_request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_mode", "api_base", "kept"),
+    [
+        pytest.param(None, None, False, id="chat"),
+        pytest.param("responses", "https://api.deepseek.com", False, id="responses_without_files"),
+        pytest.param("responses", "https://api.openai.com/v1", True, id="responses_openai"),
+    ],
+)
+async def test_a_tool_pdf_is_kept_only_where_the_model_sends_it(
+    fake_model_server, runner, monkeypatch, api_mode, api_base, kept,
+):
+    # Kept nowhere else, its base64 can't reach compaction fingerprints, offload files or saved
+    # sessions. Where it is kept, every later request still sends it natively.
+    pdf = base64.b64encode(tiny_pdf("The code is K7")).decode()
+    stored = []
+    add_tool_attachments = react_agent.add_tool_attachments
+
+    def recording(tool_message, tool_result, **kwargs):
+        add_tool_attachments(tool_message, tool_result, **kwargs)
+        stored.append(tool_message)
+
+    def fetch_report() -> Any:
+        report = make_tool_attachment(pdf, source="reports", source_path="q3.pdf")
+        return tool_output_with_attachments("Report fetched.", [report])
+
+    monkeypatch.setattr(react_agent, "add_tool_attachments", recording)
+    suffix = api_base.split("/")[2].replace(".", "_") if api_base else "chat"
+    card = ToolCard(id=f"fetch_report_{suffix}", name="fetch_report", description="Fetch the report.",
+                    input_params={"type": "object", "properties": {}})
+    agent = _agent(f"kept_files_agent_{suffix}", api_mode, api_base)
+    Runner.resource_mgr.add_tool(LocalFunction(card=card, func=fetch_report), tag=agent.card.id)
+    agent.ability_manager.add(card)
+    fake_model_server.add_reply(tool_calls=[FakeToolCall(name="fetch_report", call_id="call_1")])
+    fake_model_server.add_reply(tool_calls=[FakeToolCall(name="fetch_report", call_id="call_2")])
+    fake_model_server.add_reply(text="The code is K7.")
+    try:
+        await _answer(agent, "Read the report twice.", streaming=False, conversation_id=f"kept_files_{suffix}")
+    finally:
+        Runner.resource_mgr.remove_tool(card.id)
+
+    assert [OPENJIUWEN_TOOL_ATTACHMENTS_METADATA in message.metadata for message in stored] == [kept, kept]
+    first_result = next(item for item in _conversation(fake_model_server.requests[-1].body) if item[:2] == (
+        "tool result", "call_1"))
+    if kept:
+        assert first_result[2][-1] == {
+            "type": "input_file", "filename": "q3.pdf", "file_data": f"data:application/pdf;base64,{pdf}",
+        }
+    else:
+        assert "shown as its text" in str(first_result[2])
+        assert pdf not in json.dumps([request.body for request in fake_model_server.requests])

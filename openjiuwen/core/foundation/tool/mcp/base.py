@@ -1,14 +1,14 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from pydantic import Field, BaseModel
 
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
-from openjiuwen.core.foundation.tool.attachments import make_tool_image
+from openjiuwen.core.foundation.tool.attachments import make_tool_attachment, make_tool_image
 from openjiuwen.core.foundation.tool.base import (
     EMPTY_SUCCESS_TEXT,
     Input,
@@ -73,6 +73,10 @@ def extract_mcp_tool_result_content(
     plus data-URL image items, which the multimodal tool-result pipeline
     delivers to the model.
 
+    Audio blocks and binary embedded resources (PDFs, ...) always become
+    attachment items in ``multimodal``, never base64 in the text: the agent
+    shows the model a file's text or a note where it can't take them.
+
     Explicit MCP errors return ``McpToolResult(success=False)`` with the
     converted content and server error text preserved.
     """
@@ -82,6 +86,7 @@ def extract_mcp_tool_result_content(
 
     text_parts = []
     images = []
+    attachments = []
     for item in content:
         text = getattr(item, "text", None)
         if text is not None:
@@ -90,12 +95,29 @@ def extract_mcp_tool_result_content(
 
         mime_type = getattr(item, "mimeType", None) or getattr(item, "mime_type", None)
         data = getattr(item, "data", None)
+        resource = getattr(item, "resource", None)
+        if data is None and getattr(resource, "blob", None) is not None:
+            # An embedded binary resource: an attachment, like audio, not base64 in the text.
+            mime_type = getattr(resource, "mimeType", None) or mime_type
+            data = resource.blob
         if data is not None:
-            if mime_type and str(mime_type).startswith("image/"):
+            mime_type = str(mime_type).lower() if mime_type else None  # types are case-insensitive
+            if mime_type and mime_type.startswith("image/"):
                 if include_image_content:
                     images.append((str(mime_type), data))
                 else:
                     text_parts.append(f"[image content: {mime_type}, {len(str(data))} base64 chars]")
+                continue
+            if mime_type or resource is not None:
+                source_path = str(getattr(resource, "uri", "") or "") or tool_name or "mcp_tool"
+                attachment = _mcp_attachment(data, mime_type, source_path)
+                if isinstance(attachment, str):
+                    text_parts.append(attachment)
+                elif attachment["type"] == "image" and not include_image_content:
+                    # Bytes without a type that turn out to be an image stay out like any other image.
+                    text_parts.append(f"[image content: {attachment['mime_type']}, {len(str(data))} base64 chars]")
+                else:
+                    attachments.append(attachment)
                 continue
             if len(content) == 1:
                 return preserve_mcp_tool_result_status(tool_result, data)
@@ -115,19 +137,31 @@ def extract_mcp_tool_result_content(
 
     text = "\n\n".join(text_parts)
 
-    if images:
-        note = f"{len(images)} image(s) attached as multimodal input."
+    if images or attachments:
+        image_count = len(images) + sum(item["type"] == "image" for item in attachments)
+        if image_count:
+            note = f"{image_count} image(s) attached as multimodal input."
+            text = f"{text}\n\n{note}" if text else note
         result = McpToolResult(
             data={
-                "content": f"{text}\n\n{note}" if text else note,
+                # The agent adds each attachment's text or note (see message_attachments).
+                "content": text,
                 "multimodal": [
                     make_tool_image(data, mime_type=mime_type, source="mcp", source_path=tool_name or "mcp_tool")
                     for mime_type, data in images
-                ],
+                ] + attachments,
             }
         )
         return preserve_mcp_tool_result_status(tool_result, result)
     return preserve_mcp_tool_result_status(tool_result, text)
+
+
+def _mcp_attachment(data: Any, mime_type: Optional[str], source_path: str) -> Union[dict[str, Any], str]:
+    """An attachment item for MCP audio or a binary resource; a short note when the data can't be used."""
+    try:
+        return make_tool_attachment(str(data), mime_type=mime_type or None, source="mcp", source_path=source_path)
+    except BaseError as error:
+        return f"[{mime_type or 'binary'} content not shown: {error.message}]"
 
 
 class McpServerConfig(BaseModel):

@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Tupl
 
 from pydantic import BaseModel, ValidationError, field_validator
 
-from openjiuwen.core.foundation.tool.attachments import make_tool_image
+from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.foundation.tool.attachments import make_tool_attachment, make_tool_image
 from openjiuwen.core.foundation.tool.base import Tool, ToolCard
 from openjiuwen.core.foundation.tool.execution import ToolExecution
 from openjiuwen.core.foundation.tool.schema import ToolOutput
@@ -68,7 +69,11 @@ class ClientToolResult(BaseModel):
         content: Text, or content blocks: ``{"type": "text", "text": ...}`` and
             images as ``{"type": "image", "data_url": "data:image/png;base64,..."}``
             or ``{"type": "image", "source": {"type": "base64", "media_type":
-            "image/png", "data": ...}}``.
+            "image/png", "data": ...}}``. Files, audio and video come the same
+            way (``"file"``, ``"audio"``, ``"video"``), or in OpenAI's shapes:
+            ``{"type": "file", "file": {"filename": ..., "file_data": "data:..."}}``
+            and ``{"type": "input_audio", "input_audio": {"data": ..., "format": "wav"}}``.
+            A block without data is shown to the model as JSON.
         is_error: The client ran the call and it failed.
         data: Structured result for rails and hosts; not shown to the model.
     """
@@ -128,7 +133,7 @@ class ClientToolResult(BaseModel):
         )
 
 
-_BLOCK_TYPES = ("text", "image", "image_url")
+_BLOCK_TYPES = ("text", "image", "image_url", "file", "audio", "video", "input_audio")
 _ENVELOPE_KEYS = frozenset({"status", "content", "is_error", "data"})
 
 
@@ -209,11 +214,12 @@ def default_client_output(result: ClientToolResult, tool_name: str = "") -> Tool
     tool message. A failed call is a normal failed result (``success=False``)
     with ``data["status"]`` and ``data["retryable"]`` for rails and hosts.
     """
-    text, images = _split_content(result.content)
+    label = f"{tool_name} result" if tool_name else "client tool result"
+    text, images, attachments = _split_content(result.content, label)
     data: Dict[str, Any] = {"content": text}
-    if images:
-        label = f"{tool_name} result" if tool_name else "client tool result"
-        data["multimodal"] = [make_tool_image(url, source="client", source_path=label) for url in images]
+    if images or attachments:
+        image_items = [make_tool_image(url, source="client", source_path=label) for url in images]
+        data["multimodal"] = image_items + attachments
     if result.data is not None:
         data["result"] = result.data
     if not result.failed:
@@ -252,6 +258,10 @@ class ClientTool(Tool):
 
         Return a ``ToolOutput``, or text or another value that replaces the
         text of the default output. May be a coroutine.
+
+        The default runs in a worker thread; an override runs on the event loop.
+        :func:`default_client_output` reads a PDF's text, which takes time, so an
+        override that calls it should do so with ``asyncio.to_thread``.
         """
         return default_client_output(result, tool_name=self.card.name)
 
@@ -266,11 +276,12 @@ def _json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _split_content(content: Union[str, ContentBlocks]) -> Tuple[str, List[str]]:
+def _split_content(content: Union[str, ContentBlocks], label: str) -> Tuple[str, List[str], List[Dict[str, Any]]]:
     if isinstance(content, str):
-        return content, []
+        return content, [], []
     texts: List[str] = []
     images: List[str] = []
+    attachments: List[Dict[str, Any]] = []
     for block in content:
         block_type = block.get("type")
         if block_type == "text":
@@ -281,9 +292,41 @@ def _split_content(content: Union[str, ContentBlocks]) -> Tuple[str, List[str]]:
                 images.append(url)
             else:
                 texts.append("[image omitted: only base64 data images are supported]")
+        elif block_type in _ATTACHMENT_BLOCK_TYPES:
+            attachment = _attachment(block, label)
+            if isinstance(attachment, str):
+                texts.append(attachment)
+            else:
+                attachments.append(attachment)
         else:
             texts.append(_json_text(block))
-    return "\n".join(text for text in texts if text), images
+    return "\n".join(text for text in texts if text), images, attachments
+
+
+# Blocks that carry a file, audio or video: they become attachments, never base64 in the text.
+_ATTACHMENT_BLOCK_TYPES = ("file", "audio", "video", "input_audio")
+
+
+def _attachment(block: Dict[str, Any], label: str) -> Union[Dict[str, Any], str]:
+    """An attachment item for a file, audio or video block; a short note when its data can't be used.
+
+    A block without data (a file listed by name, say) is no attachment: it is shown as JSON, as any
+    other block.
+    """
+    file = block.get("file") if isinstance(block.get("file"), dict) else {}
+    audio = block.get("input_audio") if isinstance(block.get("input_audio"), dict) else {}
+    source = block.get("source") if isinstance(block.get("source"), dict) else {}
+    data = block.get("data_url") or file.get("file_data") or audio.get("data")
+    mime_type = block.get("mime_type") or (f"audio/{audio['format']}" if audio.get("format") else None)
+    if not data and source.get("type") == "base64":
+        data, mime_type = source.get("data"), source.get("media_type") or mime_type
+    filename = block.get("filename") or file.get("filename")
+    if not isinstance(data, str) or not data:
+        return _json_text(block)
+    try:
+        return make_tool_attachment(data, mime_type=mime_type, filename=filename, source="client", source_path=label)
+    except BaseError as error:
+        return f"[{block.get('type')} omitted: {error.message}]"
 
 
 def _image_data_url(block: Dict[str, Any]) -> str:

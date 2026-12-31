@@ -342,6 +342,40 @@ async def test_responses_logs_leave_out_saved_reply_items(monkeypatch):
     assert reply.metadata["responses_items"]["items"][0]["encrypted_content"] == "gAAAA-sealed"
 
 
+# The logs leave out a tool's stored files too: the PDF's base64 stays in the session, out of log files.
+# A tool message may come as a dict (Model.invoke takes both).
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["message", "dict"])
+async def test_responses_logs_leave_out_stored_tool_files(monkeypatch, shape):
+    from openjiuwen.core.foundation.llm import AssistantMessage, ToolCall, ToolMessage
+    from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_ATTACHMENTS_METADATA
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return _sse(_OK_STREAM) if len(bodies) == 1 else httpx.Response(429, json=_OPENROUTER_429)
+
+    bodies = _use_mock_transport(monkeypatch, handler)
+    stored = [{"type": "file", "filename": "q3.pdf", "data_url": "data:application/pdf;base64,JVBERi0xLjQK"}]
+    metadata = {OPENJIUWEN_TOOL_ATTACHMENTS_METADATA: stored}
+    fields = {"content": "Report fetched.", "tool_call_id": "call_1", "metadata": metadata}
+    report = ToolMessage(**fields) if shape == "message" else {"role": "tool", **fields}
+    call = ToolCall(id="call_1", type="function", name="fetch_report", arguments="{}")
+    history = [UserMessage(content="Fetch the report."), AssistantMessage(content="", tool_calls=[call]), report]
+    model = _model()
+    with patch("openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger") as logger:
+        await model.invoke(history)
+        with pytest.raises(BaseError):
+            await model.invoke(history)
+
+    success = _info_calls(logger, "Responses API response received.")
+    error = [call.kwargs for call in logger.error.call_args_list]
+    assert len(success) == len(error) == 1
+    for logged in (str(success[0]), str(error[0])):
+        assert "Report fetched." in logged
+        assert "JVBERi0xLjQK" not in logged
+    kept = report.metadata if shape == "message" else report["metadata"]
+    assert kept[OPENJIUWEN_TOOL_ATTACHMENTS_METADATA] == stored
+
+
 @pytest.mark.asyncio
 async def test_account_invoke_logs_success():
     bodies: list[dict] = []

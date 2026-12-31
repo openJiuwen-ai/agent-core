@@ -453,7 +453,9 @@ class SseClient(McpClient):
                 self._session.call_tool(tool_name, arguments=arguments),
                 timeout=self._resolve_timeout(timeout),
             )
-            result_content = extract_mcp_tool_result_content(
+            # Off the event loop: reading a PDF's text takes time.
+            result_content = await asyncio.to_thread(
+                extract_mcp_tool_result_content,
                 tool_result,
                 include_image_content=self._include_image_content,
                 tool_name=tool_name,

@@ -74,6 +74,11 @@ from openjiuwen.core.foundation.llm.schema.config import (
 )
 from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_IMAGE_CALL_IDS_METADATA
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.message_attachments import (
+    add_tool_attachments,
+    observation_dump,
+    tool_attachment_rules,
+)
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
@@ -3018,11 +3023,18 @@ class ReActAgent(BaseAgent):
         )
 
         tool_names = {call.id: call.name for call in tool_calls}
-        for _, tool_message in results:
+        # A tool's attachments keep their data only where the model's provider sends them; elsewhere it reads
+        # their text or a note.
+        model_client_config = getattr(self._llm, "model_client_config", None) or self._config.model_client_config
+        rules = tool_attachment_rules(model_client_config)
+        keep = rules if rules is not None else False
+        for tool_result, tool_message in results:
             if tool_message is not None:
+                # A result's files, audio and video: text or a note in the tool message (see message_attachments).
+                add_tool_attachments(tool_message, tool_result, keep=keep)
                 await context.add_messages(tool_message)
                 if cast(ReActAgentConfig, self._config).on_max_iterations != "error":
-                    observation = tool_message.model_dump(mode="json")
+                    observation = observation_dump(tool_message)
                     observation["name"] = observation.get("name") or tool_names.get(tool_message.tool_call_id)
                     ctx.extra.setdefault("_iteration_observations", []).append(observation)
 
@@ -4084,7 +4096,7 @@ class ReActAgent(BaseAgent):
             elif isinstance(message, AssistantMessage):
                 tool_names.update({call.id: call.name for call in message.tool_calls or []})
             elif isinstance(message, ToolMessage):
-                observation = message.model_dump(mode="json")
+                observation = observation_dump(message)
                 observation["name"] = observation.get("name") or tool_names.get(message.tool_call_id)
                 observations.append(observation)
         return observations
