@@ -5,7 +5,7 @@
 
 import errno
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -47,6 +47,74 @@ def test_unexpected_open_failure_does_not_execute_the_command(terminal):
     module.os.open.side_effect = PermissionError(errno.EACCES, "denied")
     with pytest.raises(PermissionError):
         module.main()
+    module.os.execv.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EACCES, errno.EROFS])
+def test_read_only_retry_detaches_before_exec(terminal, monkeypatch, code):
+    monkeypatch.setattr(module.sys, "argv", ["helper.py", "/bin/true"])
+    module.os.open.side_effect = [OSError(code, "write denied"), 7]
+    order = Mock()
+    order.attach_mock(module.os.open, "open")
+    order.attach_mock(terminal, "ioctl")
+    order.attach_mock(module.os.close, "close")
+    order.attach_mock(module.os.execv, "exec")
+    module.main()
+    flags = module.os.O_NOCTTY | module.os.O_NONBLOCK
+    assert order.mock_calls == [
+        call.open("/dev/tty", module.os.O_RDWR | flags, mode=0o600),
+        call.open("/dev/tty", module.os.O_RDONLY | flags, mode=0o600),
+        call.ioctl(7, 123),
+        call.close(7),
+        call.exec("/bin/true", ["/bin/true"]),
+    ]
+
+
+@pytest.mark.parametrize("code", [errno.ENXIO, errno.ENODEV, errno.ENOENT])
+def test_read_only_retry_finds_no_terminal(terminal, monkeypatch, code):
+    monkeypatch.setattr(module.sys, "argv", ["helper.py", "/bin/true"])
+    module.os.open.side_effect = [OSError(errno.EPERM, "write denied"), OSError(code, "no tty")]
+    module.main()
+    assert module.os.open.call_count == 2
+    terminal.assert_not_called()
+    module.os.close.assert_not_called()
+    module.os.execv.assert_called_once_with("/bin/true", ["/bin/true"])
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.EACCES, errno.EROFS, errno.EIO])
+def test_read_only_retry_propagates_last_error(terminal, code):
+    first = OSError(errno.EPERM, "write denied")
+    last = OSError(code, "retry failed")
+    module.os.open.side_effect = [first, last]
+    with pytest.raises(OSError) as caught:
+        module.main()
+    assert caught.value is last
+    assert last.__context__ is first
+    terminal.assert_not_called()
+    module.os.close.assert_not_called()
+    module.os.execv.assert_not_called()
+
+
+def test_unrelated_open_error_is_not_retried(terminal):
+    module.os.open.side_effect = OSError(errno.EMFILE, "too many files")
+    with pytest.raises(OSError) as caught:
+        module.main()
+    assert caught.value.errno == errno.EMFILE
+    module.os.open.assert_called_once()
+    terminal.assert_not_called()
+    module.os.close.assert_not_called()
+    module.os.execv.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.ENXIO])
+def test_read_only_ioctl_failure_stops_exec(terminal, code):
+    module.os.open.side_effect = [OSError(errno.EACCES, "write denied"), 7]
+    terminal.side_effect = OSError(code, "detach failed")
+    with pytest.raises(OSError, match="detach failed"):
+        module.main()
+    assert module.os.open.call_count == 2
+    terminal.assert_called_once_with(7, 123)
+    module.os.close.assert_called_once_with(7)
     module.os.execv.assert_not_called()
 
 

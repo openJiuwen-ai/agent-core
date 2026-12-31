@@ -9,13 +9,24 @@ import signal
 import sys
 
 
+def _open_terminal() -> int:
+    flags = os.O_NOCTTY | os.O_NONBLOCK
+    try:
+        return os.open("/dev/tty", os.O_RDWR | flags, mode=0o600)
+    except OSError as exc:
+        if exc.errno not in {errno.EPERM, errno.EACCES, errno.EROFS}:
+            raise
+        # A sandbox may deny write access before the kernel checks for a controlling tty.
+        return os.open("/dev/tty", os.O_RDONLY | flags, mode=0o600)
+
+
 def detach_terminal() -> None:
     """Drop only this non-session-leader's controlling terminal."""
     import fcntl
     import termios
 
     try:
-        terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK, mode=0o600)
+        terminal = _open_terminal()
     except OSError as exc:
         if exc.errno not in {errno.ENXIO, errno.ENODEV, errno.ENOENT}:
             raise
