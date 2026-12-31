@@ -259,6 +259,25 @@ class TestPromptAssemble:
         formatted5 = template5.format({"name": "Bob", "age": 20})
         self.assert_equal("Hi Bob", formatted5.content)
 
+    def test_template_format_resolves_nested_input(self):
+        template = PromptTemplate(content="Hello {{user.name}} from {{user.profile.city}}.")
+        formatted = template.format({"user": {"name": "Ada", "profile": {"city": "London"}}})
+
+        assert formatted.to_messages() == [UserMessage(content="Hello Ada from London.")]
+        assert template.content == "Hello {{user.name}} from {{user.profile.city}}."
+
+    def test_template_format_resolves_nested_input_in_message_parts(self):
+        template = PromptTemplate(content=[
+            UserMessage(content=[{"type": "text", "text": "{{user.name}} ({{user}})"}]),
+        ])
+        user = {"name": "Ada"}
+
+        formatted = template.format({"user": user})
+
+        assert formatted.to_messages() == [
+            UserMessage(content=[{"type": "text", "text": f"Ada ({user})"}]),
+        ]
+
     def test_dictable_variable_initialization(self):
         data = {"text": "Hello {{name}}", "info": {"age": "{{age}}"}}
         var = DictableVariable(data=data)

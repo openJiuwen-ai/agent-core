@@ -60,6 +60,7 @@ class PromptTemplate(BaseModel):
         Replaces all placeholders in the prompt template content with the provided keywords
         and returns a new PromptTemplate instance with the interpolated content.
         Placeholders are identified by the configured prefix and suffix.
+        Dotted placeholders such as `{{user.name}}` can read nested values from supplied inputs.
         If keywords is None or empty, the original prompt template is returned unchanged.
         """
         if not keywords:
