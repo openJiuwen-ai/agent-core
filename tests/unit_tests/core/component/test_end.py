@@ -182,6 +182,61 @@ async def test_end_transform():
     assert expect_result == streams
 
 
+@pytest.mark.parametrize("response_mode", [None, "streaming"])
+async def test_end_replays_repeated_stream_placeholder(response_mode):
+    flow = Workflow()
+    flow.set_start_comp("start", Start(), inputs_schema={"value": "${value}"})
+    flow.add_workflow_comp("source", StreamCompNode("source"), inputs_schema={"value": "${start.value}"})
+    flow.set_end_comp(
+        "end", End({"responseTemplate": "{{v}} / {{v}}"}),
+        stream_inputs_schema={"v": "${source.value}"}, response_mode=response_mode,
+    )
+    flow.add_connection("start", "source")
+    flow.add_stream_connection("source", "end")
+
+    session = create_workflow_session()
+    if response_mode is None:
+        result = await flow.invoke({"value": 1}, session)
+        assert result.result == {"response": "12 / 12"}
+    else:
+        stream = flow.stream({"value": 1}, session, stream_modes=[BaseStreamMode.OUTPUT])
+        frames = [(frame.index, frame.payload["response"]) async for frame in stream]
+        assert frames == [(0, 1), (1, 2), (2, " / "), (3, 1), (4, 2)]
+
+
+async def test_end_replays_nested_stream_without_reading_ahead():
+    session = MagicMock(spec=Session)
+    session.get_env.return_value = 1
+    end = End({"responseTemplate": "{{item.text}}{{item.text}}{{item.text}}"})
+    produced = []
+
+    async def source():
+        for value in ("A", "B"):
+            produced.append(value)
+            yield value
+
+    stream = end.transform({"item": {"text": source()}}, session, None)
+    first = await anext(stream)
+    assert produced == ["A"]
+    rest = [frame.payload["response"] async for frame in stream]
+    assert [first.payload["response"], *rest] == ["A", "B"] * 3
+
+
+async def test_end_replay_is_scoped_to_each_field_and_render():
+    session = MagicMock(spec=Session)
+    session.get_env.return_value = 1
+    end = End({"responseTemplate": "{{a}}:{{b}}/{{b}}:{{a}}"})
+
+    async def chunks(*values):
+        for value in values:
+            yield value
+
+    first = await end.collect({"a": chunks("A"), "b": chunks(0, 1)}, session, None)
+    second = await end.collect({"a": chunks(), "b": chunks("B")}, session, None)
+    assert first == {"response": "A:01/01:A"}
+    assert second == {"response": ":B/B:"}
+
+
 async def test_simple_output_schema_workflow():
     # flow1: start -> a -> end
     flow = Workflow()
