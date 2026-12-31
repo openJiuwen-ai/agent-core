@@ -124,6 +124,22 @@ class DbBasedKVStore(BaseKVStore):
             return base64.b64decode(encoded)
         return value
 
+    def _unwrap_stored_value(self, raw: str | bytes) -> str | bytes:
+        """Return the caller-facing value for a stored payload.
+
+        Mirrors get()'s exclusive-envelope handling so bulk reads (mget,
+        get_by_prefix, pipeline) match single-key reads: exclusive_set
+        stores a JSON envelope {EXCLUSIVE_VALUE_KEY, EXCLUSIVE_EXPIRY_KEY,
+        EXCLUSIVE_VALUE_TYPE_KEY} whose inner value is decoded per the
+        stored type marker, so bytes round-trip like the single-key path."""
+        try:
+            result_dict = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return self._decode_value(raw)
+        if isinstance(result_dict, dict) and EXCLUSIVE_EXPIRY_KEY in result_dict:
+            return self._decode_exclusive_value(result_dict)
+        return self._decode_value(raw)
+
     async def set(self, key: str, value: str | bytes):
         await self._create_table_if_not_exist()
         encoded_value = self._encode_value(value)
@@ -203,15 +219,7 @@ class DbBasedKVStore(BaseKVStore):
             rec = (await session.execute(stmt)).scalar_one_or_none()
             if rec is None:
                 return None
-            try:
-                result_dict = json.loads(rec.value)
-                if not isinstance(result_dict, dict):
-                    return rec.value
-                if EXCLUSIVE_EXPIRY_KEY in result_dict:
-                    return self._decode_exclusive_value(result_dict)
-            except json.JSONDecodeError:
-                pass
-            return self._decode_value(rec.value)
+            return self._unwrap_stored_value(rec.value)
 
     async def exists(self, key: str) -> bool:
         await self._create_table_if_not_exist()
@@ -237,7 +245,7 @@ class DbBasedKVStore(BaseKVStore):
             rows = (await session.execute(stmt)).scalars().all()
             result: Dict[str, str | bytes] = {}
             for rec in rows:
-                result[rec.key] = self._decode_value(rec.value)
+                result[rec.key] = self._unwrap_stored_value(rec.value)
             return result
 
     async def delete_by_prefix(
@@ -288,7 +296,7 @@ class DbBasedKVStore(BaseKVStore):
             rows = (await session.execute(stmt)).scalars().all()
             lookup: Dict[str, str | bytes] = {}
             for rec in rows:
-                lookup[rec.key] = self._decode_value(rec.value)
+                lookup[rec.key] = self._unwrap_stored_value(rec.value)
             return [lookup.get(k) for k in keys]
 
     async def batch_delete(self, keys: List[str], batch_size: Optional[int] = None) -> int:
@@ -384,7 +392,7 @@ class DbBasedKVStore(BaseKVStore):
                         rows = (await session.execute(stmt)).scalars().all()
                         for rec in rows:
                             get_results[rec.key] = (
-                                self._decode_value(rec.value)
+                                self._unwrap_stored_value(rec.value)
                             )
 
                     # Batch exists operations
