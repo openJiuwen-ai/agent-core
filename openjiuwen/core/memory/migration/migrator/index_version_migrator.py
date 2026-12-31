@@ -92,118 +92,79 @@ class IndexVersionMigrator:
                 error_msg=f"Unsupported operation type: {type(operation).__name__}"
             )
     
+    @staticmethod
+    async def _collect_scope_memories(
+        index: BaseMemoryIndex, user_id: str, scope_id: str, batch_size: int = 100
+    ) -> list:
+        """Paginate through all memories in a scope before mutating the index."""
+        all_documents = []
+        offset = 0
+        while True:
+            documents = await index.list_memories(user_id, scope_id, offset, batch_size)
+            if not documents:
+                break
+            all_documents.extend(documents)
+            offset += batch_size
+        return all_documents
+
+    @classmethod
+    async def _update_scope_memories(
+        cls,
+        index: BaseMemoryIndex,
+        transform_doc,
+        batch_size: int = 100,
+    ) -> None:
+        scopes = await index.list_user_scopes()
+        for user_id, scope_id in scopes:
+            all_documents = await cls._collect_scope_memories(index, user_id, scope_id, batch_size)
+            for start in range(0, len(all_documents), batch_size):
+                batch = all_documents[start:start + batch_size]
+                for doc in batch:
+                    transform_doc(doc)
+                doc_ids = [doc.id for doc in batch]
+                await index.delete_memories(user_id, scope_id, doc_ids)
+                await index.add_memories(user_id, scope_id, batch)
+
     async def _apply_rename_field(self, index: BaseMemoryIndex, operation: RenameMemoryDocFieldOperation) -> None:
         """
         Apply field rename operation.
         """
-        # Get all user-scope combinations
-        scopes = await index.list_user_scopes()
-        
-        for user_id, scope_id in scopes:
-            # Process documents in batches
-            offset = 0
-            batch_size = 100
-            
-            while True:
-                documents = await index.list_memories(user_id, scope_id, offset, batch_size)
-                if not documents:
-                    break
-                
-                # Transform documents
-                for doc in documents:
-                    if operation.old_field_name in doc.fields:
-                        doc.fields[operation.new_field_name] = doc.fields.pop(operation.old_field_name)
-                
-                # Update documents
-                doc_ids = [doc.id for doc in documents]
-                await index.delete_memories(user_id, scope_id, doc_ids)
-                await index.add_memories(user_id, scope_id, documents)
-                offset += batch_size
+        def _rename(doc):
+            if operation.old_field_name in doc.fields:
+                doc.fields[operation.new_field_name] = doc.fields.pop(operation.old_field_name)
+
+        await self._update_scope_memories(index, _rename)
 
     async def _apply_transform_field(self, index: BaseMemoryIndex, operation: TransformMemoryDocFieldOperation) -> None:
         """
         Apply field value transformation operation.
         """
-        # Get all user-scope combinations
-        scopes = await index.list_user_scopes()
+        def _transform(doc):
+            if operation.field_name in doc.fields:
+                doc.fields[operation.field_name] = operation.transform_func(doc.fields[operation.field_name])
 
-        for user_id, scope_id in scopes:
-            # Process documents in batches
-            offset = 0
-            batch_size = 100
-
-            while True:
-                documents = await index.list_memories(user_id, scope_id, offset, batch_size)
-                if not documents:
-                    break
-
-                # Transform documents
-                for doc in documents:
-                    if operation.field_name in doc.fields:
-                        doc.fields[operation.field_name] = operation.transform_func(doc.fields[operation.field_name])
-
-                # Update documents
-                doc_ids = [doc.id for doc in documents]
-                await index.delete_memories(user_id, scope_id, doc_ids)
-                await index.add_memories(user_id, scope_id, documents)
-                offset += batch_size
+        await self._update_scope_memories(index, _transform)
 
     async def _apply_add_field(self, index: BaseMemoryIndex, operation: AddMemoryDocFieldOperation) -> None:
         """
         Apply add field operation.
         """
-        # Get all user-scope combinations
-        scopes = await index.list_user_scopes()
+        def _add(doc):
+            if operation.field_name not in doc.fields:
+                if callable(operation.default_value_or_func):
+                    default_value = operation.default_value_or_func()
+                else:
+                    default_value = operation.default_value_or_func
+                doc.fields[operation.field_name] = default_value
 
-        for user_id, scope_id in scopes:
-            # Process documents in batches
-            offset = 0
-            batch_size = 100
-
-            while True:
-                documents = await index.list_memories(user_id, scope_id, offset, batch_size)
-                if not documents:
-                    break
-
-                # Transform documents
-                for doc in documents:
-                    if operation.field_name not in doc.fields:
-                        if callable(operation.default_value_or_func):
-                            default_value = operation.default_value_or_func()
-                        else:
-                            default_value = operation.default_value_or_func
-                        doc.fields[operation.field_name] = default_value
-
-                # Update documents
-                doc_ids = [doc.id for doc in documents]
-                await index.delete_memories(user_id, scope_id, doc_ids)
-                await index.add_memories(user_id, scope_id, documents)
-                offset += batch_size
+        await self._update_scope_memories(index, _add)
 
     async def _apply_remove_field(self, index: BaseMemoryIndex, operation: RemoveMemoryDocFieldOperation) -> None:
         """
         Apply remove field operation.
         """
-        # Get all user-scope combinations
-        scopes = await index.list_user_scopes()
+        def _remove(doc):
+            if operation.field_name in doc.fields:
+                del doc.fields[operation.field_name]
 
-        for user_id, scope_id in scopes:
-            # Process documents in batches
-            offset = 0
-            batch_size = 100
-
-            while True:
-                documents = await index.list_memories(user_id, scope_id, offset, batch_size)
-                if not documents:
-                    break
-
-                # Transform documents
-                for doc in documents:
-                    if operation.field_name in doc.fields:
-                        del doc.fields[operation.field_name]
-
-                # Update documents
-                doc_ids = [doc.id for doc in documents]
-                await index.delete_memories(user_id, scope_id, doc_ids)
-                await index.add_memories(user_id, scope_id, documents)
-                offset += batch_size
+        await self._update_scope_memories(index, _remove)
