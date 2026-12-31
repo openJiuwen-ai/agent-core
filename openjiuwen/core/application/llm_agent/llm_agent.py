@@ -148,20 +148,24 @@ class LLMAgent(ControllerAgent):
         Called from ``finally``: one failing step must neither skip the rest
         nor replace the error that ended the call.
         """
-        await self._release_step("controller subscription", self.controller.cleanup_conversation(conversation_id))
-        await self._release_step("context pool", self.context_engine.clear_context(session_id=conversation_id))
-        await self._release_step("checkpoint", Runner.release(conversation_id))
+        # Each step is passed as a thunk so that a failure raised while
+        # resolving or calling it is caught as well.
+        await self._release_step(
+            "controller subscription", lambda: self.controller.cleanup_conversation(conversation_id)
+        )
+        await self._release_step("context pool", lambda: self.context_engine.clear_context(session_id=conversation_id))
+        await self._release_step("checkpoint", lambda: Runner.release(conversation_id))
         # ``_inner_stream`` subscribes ``<session id>write_stream`` when memory is
         # on; the event name carries the generated id, so it has to go too.
         await self._release_step(
             "write_stream callbacks",
-            Runner.callback_framework.unregister_event(f"{conversation_id}write_stream"),
+            lambda: Runner.callback_framework.unregister_event(f"{conversation_id}write_stream"),
         )
 
     @staticmethod
     async def _release_step(label: str, release) -> None:
         try:
-            await release
+            await release()
         except Exception:  # noqa: BLE001
             logger.warning("Failed to release %s for a temporary conversation", label, exc_info=True)
 
@@ -245,24 +249,34 @@ class LLMAgent(ControllerAgent):
                 Runner.resource_mgr.add_tool(tool=tools_to_add, tag=self.agent_config.id)
             # Sync agent's workflows to external session
             # When external session is provided, agent's workflows need to be registered
+        inner = self._inner_stream(inputs=inputs, session=agent_session, need_cleanup=need_cleanup,
+                                   own_stream=own_stream, ephemeral=created_session_id is not None)
         try:
-            async for chunk in self._inner_stream(inputs=inputs, session=agent_session,
-                                                  need_cleanup=need_cleanup, own_stream=own_stream):
+            async for chunk in inner:
                 yield chunk
         finally:
+            # The inner generator owns the background task; closing it waits for
+            # that task before the temporary session is torn down.
+            try:
+                await inner.aclose()
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to close the stream of a temporary conversation", exc_info=True)
             if created_session_id is not None:
                 await self._release_ephemeral_conversation(created_session_id)
 
 
     @with_session()
-    async def _inner_stream(self, inputs, session, need_cleanup, own_stream):
+    async def _inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
         # Store final result for send_to_agent
         event_name = session.get_session_id() + "write_stream"
         final_result_holder = {"result": None}
 
         await self.context_engine.create_context(session=session)
         result_for_memory_list = []
-        if self._enable_memory:
+        # A temporary conversation is released at the end of the call, so any
+        # memory written under its id could never be read back.
+        keep_memory = self._enable_memory and not ephemeral
+        if keep_memory:
             # Register callback for write_stream event if callback provided
             @Runner.callback_framework.on(event_name)
             async def collect_stream(data):
@@ -273,7 +287,7 @@ class LLMAgent(ControllerAgent):
             try:
                 result = await self.controller.invoke(inputs, session)
                 final_result_holder["result"] = result
-                if self._enable_memory:
+                if keep_memory:
                     await self._write_memory(inputs, result_for_memory_list, session)
             finally:
                 if need_cleanup:

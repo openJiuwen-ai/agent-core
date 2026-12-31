@@ -29,9 +29,10 @@ def _make_agent() -> LLMAgent:
     return LLMAgent(config)
 
 
-def _record_release(monkeypatch, agent):
+def _record_release(monkeypatch, agent, released=None):
     """Capture what the ephemeral-conversation cleanup releases."""
-    released = []
+    if released is None:
+        released = []
 
     async def fake_cleanup(conversation_id):
         released.append(("subscription", conversation_id))
@@ -53,7 +54,6 @@ def _record_release(monkeypatch, agent):
 
 
 class TestEnsureConversationId:
-
     def test_generates_a_distinct_id_per_call(self):
         first = ensure_conversation_id({"query": "a"})
         second = ensure_conversation_id({"query": "b"})
@@ -75,7 +75,6 @@ class TestEnsureConversationId:
 
 
 class TestInvokeConversationId:
-
     @pytest.mark.asyncio
     async def test_each_invoke_without_a_conversation_id_gets_its_own(self, monkeypatch):
         agent = _make_agent()
@@ -149,13 +148,12 @@ class TestInvokeConversationId:
 
 
 class TestStreamConversationId:
-
     @pytest.mark.asyncio
     async def test_stream_releases_the_generated_conversation(self, monkeypatch):
         agent = _make_agent()
         seen = []
 
-        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream):
+        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
             seen.append(inputs)
             return
             yield
@@ -174,7 +172,7 @@ class TestStreamConversationId:
     async def test_stream_failure_releases_and_reraises(self, monkeypatch):
         agent = _make_agent()
 
-        async def failing_inner_stream(self, inputs, session, need_cleanup, own_stream):
+        async def failing_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
             raise RuntimeError("model down")
             yield
 
@@ -190,7 +188,7 @@ class TestStreamConversationId:
     async def test_stream_aborted_by_the_caller_releases(self, monkeypatch):
         agent = _make_agent()
 
-        async def endless_inner_stream(self, inputs, session, need_cleanup, own_stream):
+        async def endless_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
             yield {"output": "chunk"}
             yield {"output": "chunk"}
 
@@ -209,7 +207,7 @@ class TestStreamConversationId:
         agent = _make_agent()
         seen = []
 
-        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream):
+        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
             seen.append(inputs)
             return
             yield
@@ -227,7 +225,7 @@ class TestStreamConversationId:
         agent = _make_agent()
         seen = []
 
-        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream):
+        async def fake_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
             seen.append(inputs)
             return
             yield
@@ -242,7 +240,6 @@ class TestStreamConversationId:
 
 
 class TestTemporaryConversationSideEffects:
-
     @pytest.mark.asyncio
     async def test_invoke_does_not_write_memory_for_a_temporary_conversation(self, monkeypatch):
         agent = _make_agent()
@@ -312,3 +309,168 @@ class TestTemporaryConversationSideEffects:
             await agent.invoke({"query": "a"})
 
         assert attempted == ["subscription", "context", "checkpoint"]
+
+
+class _FakeSession:
+    """Only the id is needed when the controller and memory writer are faked."""
+
+    def __init__(self, session_id):
+        self._session_id = session_id
+
+    def get_session_id(self):
+        return self._session_id
+
+
+def _stub_inner_stream_dependencies(agent, monkeypatch, written, registered):
+    async def fake_create_context(session=None, **kwargs):
+        return None
+
+    async def fake_invoke(inputs, session):
+        return {"output": "ok"}
+
+    async def fake_write_memory(self, inputs, result_for_memory_list, session):
+        written.append(inputs.get("conversation_id"))
+
+    def fake_on(event):
+        def decorator(handler):
+            registered.append(event)
+            return handler
+
+        return decorator
+
+    monkeypatch.setattr(agent.context_engine, "create_context", fake_create_context)
+    monkeypatch.setattr(agent.controller, "invoke", fake_invoke)
+    monkeypatch.setattr(LLMAgent, "_write_memory", fake_write_memory)
+    monkeypatch.setattr(Runner.callback_framework, "on", fake_on)
+
+
+@pytest.mark.asyncio
+async def test_stream_tells_the_inner_generator_whether_the_conversation_is_temporary(monkeypatch):
+    agent = _make_agent()
+    flags = []
+
+    async def recording_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
+        flags.append(ephemeral)
+        return
+        yield
+
+    _record_release(monkeypatch, agent)
+    monkeypatch.setattr(LLMAgent, "_inner_stream", recording_inner_stream)
+
+    [chunk async for chunk in agent.stream({"query": "a"})]
+    [chunk async for chunk in agent.stream({"query": "a", "conversation_id": "conv-1"})]
+
+    assert flags == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_stream_waits_for_the_background_task_before_release(monkeypatch):
+    agent = _make_agent()
+    events = []
+
+    async def slow_inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
+        async def work():
+            await asyncio.sleep(0.05)
+            events.append("work-done")
+
+        task = asyncio.create_task(work())
+        try:
+            yield {"output": "chunk"}
+        finally:
+            await task
+
+    _record_release(monkeypatch, agent, events)
+    monkeypatch.setattr(LLMAgent, "_inner_stream", slow_inner_stream)
+
+    chunks = agent.stream({"query": "a"})
+    async for _ in chunks:
+        break
+    await chunks.aclose()
+
+    released = [item for item in events if isinstance(item, tuple)]
+    first_release = events.index(released[0])
+    assert events.index("work-done") < first_release
+    assert {kind for kind, _ in released} == {"subscription", "context", "checkpoint", "callbacks"}
+
+
+@pytest.mark.asyncio
+async def test_stream_does_not_write_memory_for_a_temporary_conversation(monkeypatch):
+    agent = _make_agent()
+    agent._enable_memory = True
+    written = []
+    registered = []
+    _stub_inner_stream_dependencies(agent, monkeypatch, written, registered)
+
+    inputs = {"query": "a", "conversation_id": "session_tmp"}
+    chunks = [
+        chunk
+        async for chunk in agent._inner_stream(
+            inputs=inputs,
+            session=_FakeSession("session_tmp"),
+            need_cleanup=False,
+            own_stream=False,
+            ephemeral=True,
+        )
+    ]
+
+    assert chunks == [{"output": "ok"}]
+    assert written == []
+    assert registered == []
+
+
+@pytest.mark.asyncio
+async def test_stream_writes_memory_when_the_caller_owns_the_conversation(monkeypatch):
+    agent = _make_agent()
+    agent._enable_memory = True
+    written = []
+    registered = []
+    _stub_inner_stream_dependencies(agent, monkeypatch, written, registered)
+
+    inputs = {"query": "a", "conversation_id": "conv-1"}
+    chunks = [
+        chunk
+        async for chunk in agent._inner_stream(
+            inputs=inputs,
+            session=_FakeSession("conv-1"),
+            need_cleanup=False,
+            own_stream=False,
+            ephemeral=False,
+        )
+    ]
+
+    assert chunks == [{"output": "ok"}]
+    assert written == ["conv-1"]
+    assert registered == ["conv-1write_stream"]
+
+
+@pytest.mark.asyncio
+async def test_release_failure_raised_before_the_await_does_not_skip_the_rest(monkeypatch):
+    agent = _make_agent()
+    attempted = []
+
+    async def fake_invoke(self, inputs, session=None):
+        return {"output": "ok"}
+
+    def broken_cleanup(conversation_id):
+        attempted.append("subscription")
+        raise RuntimeError("broker gone")
+
+    async def fake_clear_context(session_id=None, context_id=None):
+        attempted.append("context")
+
+    async def fake_release(conversation_id, force=False):
+        attempted.append("checkpoint")
+
+    async def fake_unregister_event(event):
+        attempted.append("callbacks")
+
+    monkeypatch.setattr(ControllerAgent, "invoke", fake_invoke)
+    monkeypatch.setattr(agent.controller, "cleanup_conversation", broken_cleanup)
+    monkeypatch.setattr(agent.context_engine, "clear_context", fake_clear_context)
+    monkeypatch.setattr(Runner, "release", fake_release)
+    monkeypatch.setattr(Runner.callback_framework, "unregister_event", fake_unregister_event)
+
+    result = await agent.invoke({"query": "a"})
+
+    assert result == {"output": "ok"}
+    assert attempted == ["subscription", "context", "checkpoint", "callbacks"]
