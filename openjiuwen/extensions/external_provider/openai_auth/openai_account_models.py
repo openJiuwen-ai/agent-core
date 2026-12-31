@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional, Union
 
 import httpx
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth import (
     OPENAI_ACCOUNT_PROVIDER,
     DEFAULT_OPENAI_ACCOUNT_BASE_URL,
@@ -103,8 +104,12 @@ class OpenAIAccountModelCatalog:
                 payload, model_ids = self.fetch_models(access_token=token)
                 self.write_cache(payload=payload, model_ids=model_ids)
                 return model_ids
-            except OpenAIAccountModelListError:
-                pass
+            except OpenAIAccountModelListError as exc:
+                logger.warning(
+                    "openai_account_models.list_model_ids ignored OpenAIAccountModelListError: %s status_code=%s",
+                    type(exc).__name__,
+                    exc.status_code,
+                )
 
         cached = self.read_cache_model_ids()
         if cached:

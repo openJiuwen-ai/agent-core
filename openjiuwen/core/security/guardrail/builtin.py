@@ -28,6 +28,7 @@ from agent_shield.detection import (
     RuleBasedPromptInjectionBackend,
 )
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.runner.callback.events import (
     LLMCallEvents,
     ToolCallEvents,
@@ -299,8 +300,11 @@ class PromptInjectionGuardrail(BaseGuardrail):
             content = getattr(message, "content", None)
             if content is not None:
                 return str(content)
-        except (AttributeError, TypeError):
-            pass
+        except (AttributeError, TypeError) as exc:
+            logger.warning(
+                "builtin._extract_text_from_message ignored (AttributeError, TypeError): %s",
+                type(exc).__name__,
+            )
 
         # Fallback to string representation
         return str(message)

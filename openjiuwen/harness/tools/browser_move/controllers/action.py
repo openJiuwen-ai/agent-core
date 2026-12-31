@@ -1403,11 +1403,15 @@ def _list_dir_files(root: Path) -> list[dict[str, Any]]:
             if item.is_file():
                 try:
                     size = item.stat().st_size
-                except OSError:
+                except OSError as exc:
+                    logger.debug(
+                        "action._list_dir_files ignored OSError while reading file size: %s",
+                        type(exc).__name__,
+                    )
                     size = -1
                 entries.append({"name": item.name, "path": str(item), "size_bytes": size})
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("action._list_dir_files ignored OSError: %s", type(exc).__name__)
     return entries
 
 
