@@ -2281,6 +2281,38 @@ async def test_get_other_active_task_id_none_without_active(task_manager, member
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_concurrent_start_of_same_members_tasks_admits_one(task_manager, message_bus):
+    """Two starts racing on one member's pending tasks: exactly one succeeds.
+
+    The manager's "member idle" probe runs outside the write lock, so on its
+    own both starts read idle and both win the CAS, leaving the member with
+    two in-progress tasks. The DAO repeats the probe inside the write lock,
+    so the loser is refused with the busy reason, its task stays pending,
+    and exactly one start event is published.
+    """
+    created = await task_manager.add_graph(
+        [
+            TaskGraphSpec(title="A", content="c", task_id="tA", assignee="member1"),
+            TaskGraphSpec(title="B", content="c", task_id="tB", assignee="member1"),
+        ]
+    )
+    assert created.ok
+
+    result_a, result_b = await asyncio.gather(
+        task_manager.start_task("tA"), task_manager.start_task("tB")
+    )
+
+    assert {result_a.ok, result_b.ok} == {True, False}
+    loser = result_b if result_a.ok else result_a
+    assert "already has an active task" in loser.reason
+
+    statuses = {task_id: (await task_manager.get(task_id)).status for task_id in ("tA", "tB")}
+    assert sorted(statuses.values()) == [TaskStatus.IN_PROGRESS.value, TaskStatus.PENDING.value]
+    assert len(_published_events(message_bus, TeamEvent.TASK_STARTED)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_reassign_transfers_task_and_revokes_old_assignee(task_manager, member2, message_bus):
     """Transfer an active task as directed pending without releasing ownership."""
     task = await task_manager.add(title="T", content="c")

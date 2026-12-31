@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openjiuwen.agent_teams.context import reset_session_id, set_session_id
 from openjiuwen.agent_teams.schema.status import MemberStatus, TaskStatus
+from openjiuwen.agent_teams.schema.task import NewTaskSpec
 from openjiuwen.agent_teams.tools.database import (
     DatabaseConfig,
     DatabaseType,
@@ -267,6 +268,73 @@ async def test_concurrent_claim_same_task_single_winner(file_db: TeamDatabase) -
     task = await file_db.task.get_task("t1")
     assert task.status == TaskStatus.IN_PROGRESS.value
     assert task.assignee is not None
+
+
+async def _create_assigned_pending_pair(db: TeamDatabase, team: str, assignee: str) -> None:
+    """Create ``t1`` / ``t2``, both ``PENDING`` and already assigned to ``assignee``."""
+    created = await db.task.mutate_dependency_graph(
+        team,
+        new_tasks=[
+            NewTaskSpec(
+                task_id=task_id,
+                title=task_id.upper(),
+                content="content",
+                initial_status=TaskStatus.PENDING.value,
+                assignee=assignee,
+            )
+            for task_id in ("t1", "t2")
+        ],
+    )
+    assert created.ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_concurrent_start_same_member_single_winner(file_db: TeamDatabase) -> None:
+    """Racing starts on TWO pending tasks of ONE member: exactly one starts.
+
+    The one-active-task-per-member guard of ``TaskDao.start_task`` runs in
+    the same write-lock critical section as the status CAS, so the second
+    start finds the first task already active and is refused instead of
+    reading a stale "member idle" snapshot; its task stays pending.
+    """
+    team = "team1"
+    await file_db.team.create_team(team, "Team 1", "leader")
+    await _create_assigned_pending_pair(file_db, team, "m1")
+
+    started = await asyncio.gather(
+        file_db.task.start_task("t1", "m1"),
+        file_db.task.start_task("t2", "m1"),
+    )
+    assert sum(started) == 1
+
+    statuses = {task_id: (await file_db.task.get_task(task_id)).status for task_id in ("t1", "t2")}
+    assert sorted(statuses.values()) == [TaskStatus.IN_PROGRESS.value, TaskStatus.PENDING.value]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize(
+    "active_status",
+    [TaskStatus.PLANNING, TaskStatus.IN_PROGRESS, TaskStatus.IN_REVIEW],
+    ids=["plan_gate", "executing", "verify_gate"],
+)
+async def test_start_task_refuses_when_member_already_active(
+    file_db: TeamDatabase, active_status: TaskStatus
+) -> None:
+    """Every active condition blocks a start: plan gate, execution, verify gate."""
+    team = "team1"
+    await file_db.team.create_team(team, "Team 1", "leader")
+    await _create_assigned_pending_pair(file_db, team, "m1")
+
+    entry = TaskStatus.PLANNING if active_status is TaskStatus.PLANNING else TaskStatus.IN_PROGRESS
+    assert await file_db.task.start_task("t1", "m1", to_status=entry)
+    if active_status is TaskStatus.IN_REVIEW:
+        assert await file_db.task.submit_for_review("t1") is not None
+    assert (await file_db.task.get_task("t1")).status == active_status.value
+
+    assert not await file_db.task.start_task("t2", "m1")
+    assert (await file_db.task.get_task("t2")).status == TaskStatus.PENDING.value
 
 
 @pytest.mark.asyncio

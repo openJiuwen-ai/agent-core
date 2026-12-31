@@ -2241,7 +2241,10 @@ class TeamTaskManager:
 
         Backs the one-active-task-per-member invariant enforced at the tool
         boundary: a claim / leader assignment / scheduler start is rejected
-        when this returns a task id. "Active" spans the three owned non-terminal
+        when this returns a task id. It runs on a read session, so for
+        ``start_task`` it is only the fast path — ``TaskDao.start_task``
+        repeats the probe inside its write lock, and that one is binding.
+        "Active" spans the three owned non-terminal
         conditions — ``PLANNING`` / ``IN_PROGRESS`` / ``IN_REVIEW``. ``exclude_task_id``
         keeps an idempotent re-claim / re-assign / re-start of the same task
         from being flagged as a conflict. Probes a single ``task_id`` column
@@ -2268,7 +2271,10 @@ class TeamTaskManager:
         (``IN_PROGRESS``), a ``PLAN_MODE`` owner enters the plan gate
         (``PLANNING``, F_59 scheduled·plan edge). Enforces the one-active-task
         invariant before the CAS: the owner must not already hold another
-        active (PLANNING / IN_PROGRESS / IN_REVIEW) task.
+        active (PLANNING / IN_PROGRESS / IN_REVIEW) task. The DAO decides that
+        invariant inside its write lock, so of two concurrent starts of the
+        same member's tasks exactly one succeeds; the loser is told the member
+        is busy.
 
         Args:
             task_id: The assigned task to start. Its ``assignee`` names the
@@ -2305,18 +2311,31 @@ class TeamTaskManager:
             return TaskOpResult.success()
 
         # One active task per member (PLANNING / IN_PROGRESS / IN_REVIEW).
+        # This lock-free probe only spares the write lock in the common case.
+        # It cannot be the decision: two starts of the same member's tasks can
+        # both read "idle" here before either of them writes. The DAO repeats
+        # the probe inside its write-lock critical section, and that one counts.
         busy_task_id = await self.get_other_active_task_id(member_name, task_id)
-        if busy_task_id:
-            return TaskOpResult.fail(
-                f"Member {member_name} already has an active task {busy_task_id}; "
-                f"finish it before starting {task_id}"
-            )
-
-        started = await self.db.task.start_task(task_id, member_name, to_status=entry_status)
+        started = busy_task_id is None and await self.db.task.start_task(
+            task_id, member_name, to_status=entry_status
+        )
         if not started:
+            # A refused start has three possible causes now: the member entered
+            # a departed status concurrently, the member holds another active
+            # task (the concurrent start that won the write lock is visible by
+            # now), or the task is no longer pending / owned. Report the one
+            # that is true now rather than a status read before the CAS. The
+            # departed check comes first: such a member cannot act on the
+            # "finish the other task first" guidance any more.
             departed = await self._departed_failure_result(member_name, "start")
             if departed is not None:
                 return departed
+            busy_task_id = await self.get_other_active_task_id(member_name, task_id)
+            if busy_task_id:
+                return TaskOpResult.fail(
+                    f"Member {member_name} already has an active task {busy_task_id}; "
+                    f"finish it before starting {task_id}"
+                )
             return TaskOpResult.fail(
                 f"Task {task_id} cannot be started from status '{task.status}' "
                 f"(only a pending task assigned to {member_name} can start)"

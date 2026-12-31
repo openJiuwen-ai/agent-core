@@ -123,6 +123,15 @@ _TERMINABLE_PREDECESSORS: Dict[TaskStatus, frozenset[str]] = {
     ),
 }
 
+# The three owned non-terminal conditions behind the one-active-task-per-member
+# invariant: the plan gate, execution, and the verify gate (the author stays on
+# the hook until a verdict). A member may hold at most one task in these.
+_ACTIVE_TASK_STATUSES = (
+    TaskStatus.PLANNING.value,
+    TaskStatus.IN_PROGRESS.value,
+    TaskStatus.IN_REVIEW.value,
+)
+
 
 # ---------------------------------------------------------------------------
 # Pure SQL helpers (no instance state).
@@ -462,6 +471,37 @@ async def _apply_new_edges(
             )
         )
     await session.flush()
+
+
+async def _other_active_task_id_in_session(
+    session: AsyncSession,
+    team_name: str,
+    member_name: str,
+    exclude_task_id: str,
+) -> str | None:
+    """Return the id of ``member_name``'s active task other than ``exclude_task_id``, or None.
+
+    Runs on ``session``; the single statement behind the one-active-task-per-member
+    invariant ("active" = ``_ACTIVE_TASK_STATUSES``). Shared by the read-only probe
+    (``TaskDao.get_other_active_task_id``) and the write-path guard in
+    ``TaskDao.start_task`` so the two can never disagree on what "active"
+    means. ``exclude_task_id`` keeps an idempotent re-claim / re-assign /
+    re-start of the same task from being flagged as a conflict. Probes a
+    single ``task_id`` column (``LIMIT 1``) rather than reading the member's
+    full active set.
+    """
+    team_task_model = _get_task_model()
+    query = (
+        select(team_task_model.task_id)
+        .where(
+            team_task_model.team_name == team_name,
+            team_task_model.assignee == member_name,
+            team_task_model.status.in_(_ACTIVE_TASK_STATUSES),
+            team_task_model.task_id != exclude_task_id,
+        )
+        .limit(1)
+    )
+    return (await session.execute(query)).scalar_one_or_none()
 
 
 # ---------------------------------------------------------------------------
@@ -851,26 +891,16 @@ class TaskDao:
         ``IN_PROGRESS`` (executing), and ``IN_REVIEW`` (verify gate, author
         stays on the hook). Selects a single ``task_id`` column with
         ``LIMIT 1`` instead of materializing the member's whole active set.
+
+        Runs on a read session, so a caller that acts on the answer must
+        treat it as advisory only: ``TaskDao.start_task`` repeats the probe
+        inside its write-lock critical section, which is the decision that
+        counts.
         """
-        team_task_model = _get_task_model()
         async with self._sessions.read() as session:
-            query = (
-                select(team_task_model.task_id)
-                .where(
-                    team_task_model.team_name == team_name,
-                    team_task_model.assignee == member_name,
-                    team_task_model.status.in_(
-                        (
-                            TaskStatus.PLANNING.value,
-                            TaskStatus.IN_PROGRESS.value,
-                            TaskStatus.IN_REVIEW.value,
-                        )
-                    ),
-                    team_task_model.task_id != exclude_task_id,
-                )
-                .limit(1)
+            return await _other_active_task_id_in_session(
+                session, team_name, member_name, exclude_task_id
             )
-            return (await session.execute(query)).scalar_one_or_none()
 
     async def start_task(
         self,
@@ -891,14 +921,44 @@ class TaskDao:
         build-mode owner, ``PLANNING`` when the owner runs in plan mode (the
         scheduled entry into the plan gate, F_59/F_62).
 
+        The one-active-task-per-member invariant is decided in the same
+        write-lock critical section as the status flip: before the CAS, the
+        guard probes on the write session for another ``PLANNING`` /
+        ``IN_PROGRESS`` / ``IN_REVIEW`` task of ``member_name`` in the task's
+        team and refuses the flip when one exists. ``DbSessions.write()``
+        serializes the probe and the UPDATE as one unit, so two starts racing
+        on the same member's tasks cannot both see the member idle — exactly
+        one of them wins. A probe taken by the caller outside the lock is
+        only a fast path.
+
         Returns:
             True iff the row moved to ``to_status`` (``rowcount == 1``); False
-            when the task is missing, not pending, or not owned by
-            ``member_name``.
+            when the task is missing, not pending, not owned by
+            ``member_name``, or the member already holds another active task.
         """
         team_task_model = _get_task_model()
         now = get_current_time()
         async with self._sessions.write() as session:
+            # The guard is scoped to the task's own team; the team is read off
+            # the row so the method stays self-contained. A missing row simply
+            # falls through to the CAS, which matches nothing.
+            team_name = (
+                await session.execute(
+                    select(team_task_model.team_name).where(team_task_model.task_id == task_id)
+                )
+            ).scalar_one_or_none()
+            if team_name is not None:
+                busy_task_id = await _other_active_task_id_in_session(
+                    session, team_name, member_name, exclude_task_id=task_id
+                )
+                if busy_task_id is not None:
+                    team_logger.debug(
+                        "CAS start for task %s by %s refused: member already holds active task %s",
+                        task_id,
+                        member_name,
+                        busy_task_id,
+                    )
+                    return False
             result = await session.execute(
                 update(team_task_model)
                 .where(
