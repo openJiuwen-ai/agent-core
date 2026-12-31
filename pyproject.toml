@@ -207,8 +207,11 @@ lint = [
     "httpx>=0.28.1",
 ]
 # Documentation
+# sphinx>=9.2 是首个允许 docutils>=0.23.1（CVE-2026-144963/144965/144966）的 Sphinx 系列，
+# 但它要求 Python>=3.13；因此文档链只在 3.13 上解析，更低版本不安装 docs 组。
 docs = [
-    "autodoc-pydantic>=2.2.0",
+    "sphinx>=9.2,<10; python_version >= '3.13'",
+    "autodoc-pydantic>=2.2.0; python_version >= '3.13'",
 ]
 
 dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group = "docs" }]
@@ -242,6 +245,7 @@ constraint-dependencies = [
     "pyasn1>=0.6.5,<0.7",        # CVE-2026-119194 等 2 项
     "urllib3>=2.7.0,<3",         # CVE-2026-44431 等 5 项
     "fastmcp-slim>=3.4.10,<4",   # GHSA-7xgj-8392-5q4r fastmcp-slim 同步下界（2026-12-25 补充）
+    "docutils>=0.23.1",          # CVE-2026-144963/144965/144966（2026-12-31 补充；docs 组仅在 py>=3.13 解析）
 ]
 
 [[tool.uv.index]]
