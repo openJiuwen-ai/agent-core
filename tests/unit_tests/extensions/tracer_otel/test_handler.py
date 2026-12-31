@@ -895,6 +895,23 @@ class TestExplicitParentContext:
         # 同 trace 才是真嵌套（并列两个 root 不算）
         assert f"{llm.context.trace_id:032x}" == trace_hex
 
+    @pytest.mark.parametrize("flags", [0, "00"])
+    async def test_llm_span_respects_unsampled_explicit_parent(self, flags):
+        handler = OtelAgentHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
+        agent_span = SpanManager("test-trace-id").create_agent_span()
+        await handler.on_llm_start(
+            span=agent_span,
+            inputs=None,
+            instance_info={
+                "class_name": "UnsampledModel",
+                "parent_trace_id": "1" * 32,
+                "parent_span_id": "2" * 16,
+                "parent_trace_flags": flags,
+            },
+        )
+        await handler.on_llm_end(span=agent_span, outputs="ok")
+        assert not any(s.name == "chat UnsampledModel" for s in _EXPORTER.get_finished_spans())
+
     async def test_llm_span_without_refs_keeps_existing_resolution(self):
         """无 refs（存量调用方）→ 父级解析与修复前逐位一致（无逻辑父→无父）。"""
         config = OtelTracerConfig(redaction_enabled=False)

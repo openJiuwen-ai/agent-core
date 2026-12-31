@@ -149,7 +149,7 @@ def _explicit_parent_context(instance_info: dict | None) -> otel_context.Context
     if not (0 < span_id < 2**64 and 0 < trace_id < 2**128):
         return None
     try:
-        flags = TraceFlags(int(str(info.get("parent_trace_flags") or "1"), 16) & TraceFlags.SAMPLED)
+        flags = TraceFlags(int(str(info.get("parent_trace_flags", "1")), 16) & TraceFlags.SAMPLED)
     except ValueError:
         flags = TraceFlags(TraceFlags.SAMPLED)
     ctx = SpanContext(trace_id=trace_id, span_id=span_id, is_remote=True, trace_flags=flags)
