@@ -22,6 +22,11 @@ from openjiuwen.core.memory.manage.update.mem_update_checker import MemoryStatus
 _TEST_DT = datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 
 
+def _fid(name: str) -> str:
+    """Pad a test id to the 24-char width the legacy tracking index requires."""
+    return name.ljust(24, "_")
+
+
 class TestMemoryDoc:
     """Test the MemoryDoc data model"""
 
@@ -89,14 +94,14 @@ class TestSimpleMemoryIndex:
 
         mem_docs = [
             MemoryDoc(
-                id="test_id_1",
+                id=_fid("test_id_1"),
                 text="Test memory 1",
                 type="fragment",
                 timestamp=_TEST_DT,
                 fields={"session_id": "session_1"},
             ),
             MemoryDoc(
-                id="test_id_2",
+                id=_fid("test_id_2"),
                 text="Test memory 2",
                 type="summary",
                 timestamp=_TEST_DT,
@@ -155,14 +160,14 @@ class TestWriteManagerIntegration:
 
         mem_units = [
             FragmentMemoryUnit(
-                mem_id="test_id_1",
+                mem_id=_fid("test_id_1"),
                 content="Test memory 1",
                 mem_type=MemoryType.USER_PROFILE,
                 timestamp=datetime.now(tz=timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M:%S'),
                 message_mem_id="source_1",
             ),
             FragmentMemoryUnit(
-                mem_id="test_id_2",
+                mem_id=_fid("test_id_2"),
                 content="Test memory 2",
                 mem_type=MemoryType.SEMANTIC_MEMORY,
                 timestamp=datetime.now(tz=timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M:%S'),
@@ -171,8 +176,8 @@ class TestWriteManagerIntegration:
         ]
 
         mock_action_items = [
-            MemoryActionItem(id="test_id_1", content="Test memory 1", status=MemoryStatus.ADD),
-            MemoryActionItem(id="test_id_2", content="Test memory 2", status=MemoryStatus.ADD),
+            MemoryActionItem(id=_fid("test_id_1"), content="Test memory 1", status=MemoryStatus.ADD),
+            MemoryActionItem(id=_fid("test_id_2"), content="Test memory 2", status=MemoryStatus.ADD),
         ]
         with patch(
             "openjiuwen.core.memory.manage.index.fragment_memory_manager.MemUpdateChecker"
@@ -321,14 +326,14 @@ class TestLongTermMemoryIndexIntegration:
 
         mem_units = [
             FragmentMemoryUnit(
-                mem_id="ltm_test_id_1",
+                mem_id=_fid("ltm_test_id_1"),
                 content="LTM test memory 1",
                 mem_type=MemoryType.USER_PROFILE,
                 timestamp=datetime.now(tz=timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M:%S'),
                 message_mem_id="source_1",
             ),
             FragmentMemoryUnit(
-                mem_id="ltm_test_id_2",
+                mem_id=_fid("ltm_test_id_2"),
                 content="LTM test memory 2",
                 mem_type=MemoryType.SEMANTIC_MEMORY,
                 timestamp=datetime.now(tz=timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M:%S'),
@@ -337,8 +342,8 @@ class TestLongTermMemoryIndexIntegration:
         ]
 
         mock_action_items = [
-            MemoryActionItem(id="ltm_test_id_1", content="LTM test memory 1", status=MemoryStatus.ADD),
-            MemoryActionItem(id="ltm_test_id_2", content="LTM test memory 2", status=MemoryStatus.ADD),
+            MemoryActionItem(id=_fid("ltm_test_id_1"), content="LTM test memory 1", status=MemoryStatus.ADD),
+            MemoryActionItem(id=_fid("ltm_test_id_2"), content="LTM test memory 2", status=MemoryStatus.ADD),
         ]
         with patch(
             "openjiuwen.core.memory.manage.index.fragment_memory_manager.MemUpdateChecker"
@@ -475,14 +480,15 @@ class TestLongTermMemoryIndexIntegration:
         mock_db_store = Mock(spec=BaseDbStore)
 
         # get_by_id reads from KV store
+        mem_id = _fid("ltm_update_id_1")
         kv_data = json.dumps({
-            "id": "ltm_update_id_1",
+            "id": mem_id,
             "mem": "Old memory content",
             "mem_type": MemoryType.USER_PROFILE.value,
             "timestamp": _TEST_DT.strftime("%Y-%m-%d %H-%M-%S"),
             "source_id": "src_1",
         }).encode()
-        key = "UMD/user_ltm/scope_ltm/ltm_update_id_1"
+        key = f"UMD/user_ltm/scope_ltm/{mem_id}"
         await kv_store.set(key, kv_data)
 
         # SimpleMemoryIndex.delete_memories uses list_collection_names
@@ -497,7 +503,7 @@ class TestLongTermMemoryIndexIntegration:
         await ltm.write_manager.update_mem_by_id(
             user_id="user_ltm",
             scope_id="scope_ltm",
-            mem_id="ltm_update_id_1",
+            mem_id=mem_id,
             memory="Updated memory content",
         )
 

@@ -11,6 +11,7 @@ The phases tested are:
 import asyncio
 import json
 import math
+import uuid
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
@@ -493,6 +494,9 @@ class TestSimpleMemoryIndexWriteOperations:
 _CODEC_UID = "codec_user"
 _CODEC_SID = "codec_scope"
 _CODEC_TYPE = "user_profile"
+# Legacy tracking index stores ids as a fixed-width 24-char concatenation,
+# so every id written through add_memories must be exactly 24 chars.
+_CODEC_MID = "m" * 24
 
 
 def _register_codec(codec_key):
@@ -511,7 +515,7 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="sensitive data", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="sensitive data", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
@@ -526,11 +530,11 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="confidential", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="confidential", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
-        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, "m1")
+        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, _CODEC_MID)
         assert result is not None
         assert result.text == "confidential"
 
@@ -541,7 +545,7 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        ids = [f"test{i:022d}" for i in range(3)]
+        ids = [f"test{i:020d}" for i in range(3)]
         ts = datetime.now(timezone.utc).astimezone()
         docs = [
             MemoryDoc(id=ids[i], text=f"data_{i}", type=_CODEC_TYPE, timestamp=ts)
@@ -562,7 +566,7 @@ class TestSimpleMemoryIndexWithCodec:
         idx.set_storage_codec(codec)
 
         plaintext = "top secret"
-        doc = MemoryDoc(id="m1", text=plaintext, type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text=plaintext, type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
@@ -583,7 +587,7 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="secret", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="secret", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone(),
                         fields={"source_id": "src_1"})
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
@@ -595,7 +599,7 @@ class TestSimpleMemoryIndexWithCodec:
             break
         decoded = raw_bytes.decode("utf-8") if isinstance(raw_bytes, bytes) else raw_bytes
         kv_json = json.loads(decoded)
-        assert kv_json["id"] == "m1"
+        assert kv_json["id"] == _CODEC_MID
         assert kv_json["mem_type"] == _CODEC_TYPE
 
     @staticmethod
@@ -605,7 +609,7 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="data", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="data", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
@@ -617,7 +621,7 @@ class TestSimpleMemoryIndexWithCodec:
     async def test_without_codec_plaintext(kv, vec, emb):
         idx = SimpleMemoryIndex(kv, vec, emb)
 
-        doc = MemoryDoc(id="m1", text="plain data", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="plain data", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
@@ -635,7 +639,7 @@ class TestSimpleMemoryIndexWithCodec:
     async def test_search_without_codec_still_works(kv, vec, emb):
         idx = SimpleMemoryIndex(kv, vec, emb)
 
-        doc = MemoryDoc(id="m1", text="open data", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="open data", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
@@ -650,15 +654,15 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="old text", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="old text", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
-        updated = MemoryDoc(id="m1", text="new text", type=_CODEC_TYPE,
+        updated = MemoryDoc(id=_CODEC_MID, text="new text", type=_CODEC_TYPE,
                             timestamp=datetime.now(timezone.utc).astimezone())
         await idx.update_memories(_CODEC_UID, _CODEC_SID, [updated])
 
-        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, "m1")
+        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, _CODEC_MID)
         assert result.text == "new text"
 
     @staticmethod
@@ -668,12 +672,12 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="to delete", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="to delete", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
-        await idx.delete_memories(_CODEC_UID, _CODEC_SID, ["m1"])
+        await idx.delete_memories(_CODEC_UID, _CODEC_SID, [_CODEC_MID])
 
-        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, "m1")
+        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, _CODEC_MID)
         assert result is None
 
     @staticmethod
@@ -683,12 +687,12 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="delete me", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="delete me", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
-        await idx.delete_memories(_CODEC_UID, _CODEC_SID, ["m1"])
-        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, "m1")
+        await idx.delete_memories(_CODEC_UID, _CODEC_SID, [_CODEC_MID])
+        result = await idx.get_by_id(_CODEC_UID, _CODEC_SID, _CODEC_MID)
         assert result is None
 
     @staticmethod
@@ -700,7 +704,7 @@ class TestSimpleMemoryIndexWithCodec:
         idx = SimpleMemoryIndex(kv, vec, emb)
         idx.set_storage_codec(codec)
 
-        doc = MemoryDoc(id="m1", text="legacy plain", type=_CODEC_TYPE,
+        doc = MemoryDoc(id=_CODEC_MID, text="legacy plain", type=_CODEC_TYPE,
                         timestamp=datetime.now(timezone.utc).astimezone())
         await idx.add_memories(_CODEC_UID, _CODEC_SID, [doc])
 
@@ -1146,3 +1150,79 @@ async def test_missing_id_delete_ignores_unrelated_corrupt_type_and_deletes_heal
     assert _OLD_RECORDS[0][0] not in [doc["id"] for doc in vec._docs[collection]]
     await idx.delete_memories(_UID, _SID, [missing])
     assert await kv.get(unrelated_key) == b"\xffunrelated"
+
+
+# ===========================================================================
+#  Phase 6: memory id length validation (issue #2938)
+# ===========================================================================
+
+
+class TestMemIdLengthValidation:
+    """The legacy tracking index is a fixed-width 24-char id concatenation.
+
+    Ids of any other length silently corrupt the index (slicing drift loses
+    every later entry), so writes must fail fast while reads keep parsing
+    legacy fixed-width payloads unchanged.
+    """
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_24_char_id_roundtrip(kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        mem_id = _make_id(7)
+        doc = MemoryDoc(id=mem_id, text="roundtrip", type=_MEM_TYPE)
+        await idx.add_memories(_UID, _SID, [doc])
+        assert (await idx.get_by_id(_UID, _SID, mem_id)).text == "roundtrip"
+        assert [d.id for d in await idx.list_memories(_UID, _SID)] == [mem_id]
+        await idx.delete_memories(_UID, _SID, [mem_id])
+        assert await idx.get_by_id(_UID, _SID, mem_id) is None
+        assert await kv.get(idx._kv_ids_key(_UID, _SID)) is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_add_rejects_non_24_char_id_before_any_write(
+        kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding,
+    ):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        doc = MemoryDoc(id=uuid.uuid4().hex, text="bad id", type=_MEM_TYPE)  # 32 chars
+        with pytest.raises(BaseError):
+            await idx.add_memories(_UID, _SID, [doc])
+        # fail fast: no partial record, vector doc or tracking entry
+        assert await kv.get_by_prefix("UMD/") == {}
+        assert vec._docs == {}
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_update_rejects_non_24_char_id(
+        kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding,
+    ):
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        doc = MemoryDoc(id=_make_id(1), text="original", type=_MEM_TYPE)
+        await idx.add_memories(_UID, _SID, [doc])
+        with pytest.raises(BaseError):
+            await idx.update_memories(_UID, _SID, [MemoryDoc(id="short-id", text="x", type=_MEM_TYPE)])
+        assert (await idx.get_by_id(_UID, _SID, _make_id(1))).text == "original"
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_tracking_append_rejects_non_24_char_id(kv: InMemoryKVStore):
+        idx = SimpleMemoryIndex(kv, None, None)
+        with pytest.raises(BaseError):
+            await idx._add_id_to_tracking(_UID, _SID, "b" * 32, _MEM_TYPE)
+        assert await kv.get(idx._kv_ids_key(_UID, _SID)) is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_legacy_fixed_width_payload_still_parsed(
+        kv: InMemoryKVStore, vec: _MemVectorStore, emb: FakeEmbedding,
+    ):
+        """Tracking values written by the old architecture (no separators) still list."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        first, second = _make_id(1), _make_id(2)
+        for n, mid in enumerate((first, second), start=1):
+            await kv.set(idx._kv_mem_key(_UID, _SID, mid), json.dumps({
+                "id": mid, "mem": f"legacy {n}", "mem_type": _MEM_TYPE,
+                "timestamp": "2026-01-01 00:00:00",
+            }))
+        await kv.set(idx._kv_ids_key(_UID, _SID), (first + second).encode("utf-8"))
+        assert [d.id for d in await idx.list_memories(_UID, _SID)] == [first, second]

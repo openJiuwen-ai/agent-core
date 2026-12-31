@@ -135,6 +135,25 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                 f"{scope_id}{self._KV_SEP}{mem_type}{self._KV_SEP}{self._IDS_SUFFIX}")
 
     @staticmethod
+    def _validate_mem_id(mem_id: str) -> None:
+        """Reject ids that cannot be stored in the fixed-width tracking encoding.
+
+        The tracking index concatenates ids without a separator and slices them
+        back at a fixed width, so an id of any other length silently corrupts
+        every id appended after it.  Fail fast instead (issue #2938).
+        """
+        if len(mem_id) != SimpleMemoryIndex._BYTE_NUM_PER_ID:
+            raise build_error(
+                StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+                memory_type="tracking index",
+                error_msg=(
+                    f"memory id must be exactly {SimpleMemoryIndex._BYTE_NUM_PER_ID} "
+                    f"characters (got {len(mem_id)}): the legacy tracking index encodes "
+                    f"ids as a fixed-width concatenation and cannot store other lengths"
+                ),
+            )
+
+    @staticmethod
     def _parse_all_ids(raw: str) -> list[str]:
         n = len(raw) // SimpleMemoryIndex._BYTE_NUM_PER_ID
         return [raw[i * SimpleMemoryIndex._BYTE_NUM_PER_ID:(i + 1) * SimpleMemoryIndex._BYTE_NUM_PER_ID]
@@ -157,6 +176,7 @@ class SimpleMemoryIndex(BaseMemoryIndex):
     async def _add_id_to_tracking(
         self, user_id: str, scope_id: str, mem_id: str, mem_type: str,
     ) -> None:
+        self._validate_mem_id(mem_id)
         # Global IDs
         key = self._kv_ids_key(user_id, scope_id)
         val = await self._read_tracking_value(key, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR) or ""
@@ -398,6 +418,11 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         """Add or update memory documents (writes to both KV and vector stores)."""
         if not memories:
             return
+
+        # Fail fast before any mutation so an invalid id cannot leave a
+        # half-written memory behind (issue #2938).
+        for m in memories:
+            self._validate_mem_id(m.id)
 
         old_types_by_id: dict[str, str] = {}
         for m in memories:

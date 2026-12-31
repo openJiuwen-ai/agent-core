@@ -94,14 +94,14 @@ class TestLongTermMemoryCodecInjection:
         assert idx._codec is not None
 
         doc = MemoryDoc(
-            id="test_m1",
+            id="test_m1".ljust(24, "_"),  # legacy tracking index requires 24-char ids
             text="encrypted memory content",
             type="user_profile",
             timestamp=datetime.now(timezone.utc).astimezone(),
         )
         await idx.add_memories("u1", "s1", [doc])
 
-        result = await idx.get_by_id("u1", "s1", "test_m1")
+        result = await idx.get_by_id("u1", "s1", doc.id)
         assert result is not None
         assert result.text == "encrypted memory content"
 
