@@ -140,11 +140,20 @@ def safe_timestamp(datetime_obj: datetime) -> float:
     return datetime_obj.timestamp()
 
 
-def safe_datetime_from_timestamp(timestamp: int | float, tz: tzinfo = timezone.utc) -> datetime:
+def safe_datetime_from_timestamp(timestamp: int | float, tz: Optional[tzinfo] = timezone.utc) -> datetime:
     """Safely construct datetime from timestamp, some OS (i.e. Windows) cannot handle negative timestamps natively"""
-    if timestamp < 0:
-        return datetime(1970, 1, 1, tzinfo=tz) - timedelta(seconds=timestamp)
-    return datetime.fromtimestamp(timestamp, tz=tz)
+    try:
+        return datetime.fromtimestamp(timestamp, tz=tz)
+    except (OSError, OverflowError, ValueError):
+        dt_utc = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=timestamp)
+        if tz is None:
+            try:
+                return dt_utc.astimezone().replace(tzinfo=None)
+            except (OSError, OverflowError, ValueError):
+                # Some platforms also reject historical timestamps during local conversion.
+                local_tz = datetime.now(timezone.utc).astimezone().tzinfo
+                return dt_utc.astimezone(local_tz).replace(tzinfo=None)
+        return dt_utc.astimezone(tz)
 
 
 def get_current_utc_timestamp() -> int:
