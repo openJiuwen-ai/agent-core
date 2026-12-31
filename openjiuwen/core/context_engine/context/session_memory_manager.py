@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Literal
@@ -633,12 +634,47 @@ def _load_context_debug_writer():
     return write_debug_record
 
 
+class _UpdateFailureState:
+    """Backoff state of one session's failed memory update."""
+
+    __slots__ = ("attempts", "retry_at", "kind", "permanent", "marker")
+
+    def __init__(
+        self,
+        *,
+        attempts: int,
+        retry_at: float,
+        kind: str,
+        permanent: bool,
+        marker: tuple[int, int] | None,
+    ) -> None:
+        self.attempts = attempts
+        self.retry_at = retry_at
+        self.kind = kind
+        self.permanent = permanent
+        # Context shape when the failure was recorded. A permanent failure (a
+        # request the endpoint rejects outright: context overflow or a malformed
+        # API request) cannot be fixed by waiting, so it is only retried once the
+        # completed context actually changed. Authentication and credential
+        # errors are classified as transient: they can be fixed by refreshing
+        # the client, so they honour the time backoff instead.
+        self.marker = marker
+
+
 class SessionMemoryManager:
+    # A failed update is retried with exponential backoff instead of on every
+    # turn: a transient gateway hiccup would otherwise re-send the same large
+    # request until the endpoint gives up, and a flat long cooldown would freeze
+    # memory updates for the whole window after a single blip.
+    _FAILURE_BACKOFF_INITIAL_SECONDS = 30.0
+    _FAILURE_BACKOFF_MAX_SECONDS = 1800.0
+
     def __init__(self, config: SessionMemoryConfig):
         self.config = config
         self._tasks: dict[str, asyncio.Task] = {}
         self._task_owners: dict[str, tuple[Any, ModelContext | None]] = {}
         self._update_agent = SessionMemoryUpdateAgent(config)
+        self._failure_state: dict[str, _UpdateFailureState] = {}
 
     def bind_model_defaults(
         self,
@@ -672,6 +708,8 @@ class SessionMemoryManager:
 
         context_window = self.collect_context_window(ctx)
         completed_context_window = self._truncate_context_window_to_completed_api_round(context_window)
+        if self._failure_blocks_schedule(session_id, completed_context_window):
+            return
         notes_path = self._get_session_memory_path(workspace, session_id)
         pending_notes_path = self._get_pending_session_memory_path(notes_path)
         runtime_update = {
@@ -733,6 +771,9 @@ class SessionMemoryManager:
                 task.cancel()
         self._tasks.clear()
         self._task_owners.clear()
+        # The manager outlives individual sessions, so failure state must not
+        # accumulate one entry per session for the whole process lifetime.
+        self._failure_state.clear()
 
     def should_update(
         self,
@@ -1042,6 +1083,119 @@ class SessionMemoryManager:
     def _set_runtime_state(session, state: Dict[str, Any]) -> None:
         update_session_memory_runtime(session, state)
 
+    @staticmethod
+    def _context_marker(context_window: ContextWindow) -> tuple[int, int]:
+        """Shape of the window that would be summarized, for retry gating."""
+        return (
+            len(getattr(context_window, "context_messages", None) or []),
+            len(getattr(context_window, "tools", None) or []),
+        )
+
+    @staticmethod
+    def _classify_update_error(exc: BaseException) -> tuple[str, bool]:
+        """Return ``(kind, permanent)`` for a failed memory update."""
+        try:
+            from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+                classify_compression_error,
+            )
+
+            error = classify_compression_error(exc)
+            kind = getattr(error.kind, "value", str(error.kind))
+        except Exception:  # pragma: no cover - classification must never mask the failure
+            kind = "unknown"
+        # Waiting cannot fix a request the endpoint rejects outright: retry only
+        # after the summarized context actually changes shape.
+        return kind, kind in {"context_overflow", "api_request_error"}
+
+    def _failure_blocks_schedule(self, session_id: str, context_window: ContextWindow) -> bool:
+        state = self._failure_state.get(session_id)
+        if state is None:
+            return False
+        current_marker = self._context_marker(context_window)
+        if state.permanent:
+            if state.marker is None:
+                # First look at the context after the failure: remember it so the
+                # same rejected request is not re-sent on every turn.
+                state.marker = current_marker
+                logger.info(
+                    "[SessionMemory] skip schedule: permanent failure kind=%s attempts=%s "
+                    "waiting for context change session_id=%s",
+                    state.kind,
+                    state.attempts,
+                    session_id,
+                )
+                return True
+            # A permanent failure also honours the time backoff: normal turns always
+            # append messages, so the marker changes every turn and a marker-only
+            # gate would re-send the same oversized request each round.
+            remaining = state.retry_at - time.monotonic()
+            if remaining > 0:
+                logger.info(
+                    "[SessionMemory] skip schedule: permanent failure backoff kind=%s "
+                    "attempts=%s retry_in=%.0fs session_id=%s",
+                    state.kind,
+                    state.attempts,
+                    remaining,
+                    session_id,
+                )
+                return True
+            if state.marker == current_marker:
+                logger.info(
+                    "[SessionMemory] skip schedule: permanent failure kind=%s attempts=%s "
+                    "unchanged context session_id=%s",
+                    state.kind,
+                    state.attempts,
+                    session_id,
+                )
+                return True
+            state.marker = current_marker
+            state.retry_at = 0.0
+            return False
+        remaining = state.retry_at - time.monotonic()
+        if remaining > 0:
+            logger.info(
+                "[SessionMemory] skip schedule: retry backoff kind=%s attempts=%s "
+                "retry_in=%.0fs session_id=%s",
+                state.kind,
+                state.attempts,
+                remaining,
+                session_id,
+            )
+            return True
+        return False
+
+    def _record_failure(self, session_id: str, exc: BaseException) -> None:
+        kind, permanent = self._classify_update_error(exc)
+        previous = self._failure_state.get(session_id)
+        attempts = (previous.attempts if previous is not None else 0) + 1
+        delay = min(
+            self._FAILURE_BACKOFF_INITIAL_SECONDS * (2 ** (attempts - 1)),
+            self._FAILURE_BACKOFF_MAX_SECONDS,
+        )
+        marker = None
+        if permanent and previous is not None:
+            marker = previous.marker
+        self._failure_state[session_id] = _UpdateFailureState(
+            attempts=attempts,
+            retry_at=time.monotonic() + delay,
+            kind=kind,
+            permanent=permanent,
+            marker=marker,
+        )
+        logger.warning(
+            "[SessionMemory] update failed kind=%s permanent=%s attempts=%s retry_in=%.0fs session_id=%s error=%s",
+            kind,
+            permanent,
+            attempts,
+            delay,
+            session_id,
+            exc,
+        )
+
+    def _clear_failure(self, session_id: str) -> None:
+        if self._failure_state.pop(session_id, None) is not None:
+            logger.info("[SessionMemory] update recovered session_id=%s", session_id)
+
     def _on_task_done(self, session_id: str, task: asyncio.Task) -> None:
         self._tasks.pop(session_id, None)
         self._task_owners.pop(session_id, None)
@@ -1050,6 +1204,9 @@ class SessionMemoryManager:
         exc = task.exception()
         if exc is not None:
             logger.warning("[SessionMemoryManager] Session memory background task failed: %s", exc)
+            self._record_failure(session_id, exc)
+            return
+        self._clear_failure(session_id)
 
 
 __all__ = [
