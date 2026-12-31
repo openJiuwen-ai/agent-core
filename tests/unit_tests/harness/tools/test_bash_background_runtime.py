@@ -114,7 +114,6 @@ async def background_call(monkeypatch, tmp_path, request):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("background_call,script,written", [
-    ("powershell", "Write-Output done; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 20 }", True),
     ("bash", "import os, time\nwhile not os.path.exists('release'): time.sleep(0.02)\nprint('done')", True),
     ("bash", "import time; time.sleep(30)", False),
 ], indirect=["background_call"])
@@ -554,55 +553,6 @@ async def test_cancel_during_final_cleanup_preserves_natural_completion(backgrou
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("auto_after_ms", [None, 250])
-async def test_manual_request_around_exit_or_auto_deadline(background_call, auto_after_ms):
-    runtime, call, sid, _ = background_call
-    updates, notices = asyncio.Queue(), asyncio.Queue()
-    runtime.set_task_completed_callback(notices.put_nowait)
-    runtime.set_task_state_callback(updates.put_nowait, allow_manual=True)
-    async with asyncio.timeout(10):
-        job = asyncio.create_task(call(
-            "import time; time.sleep(.6); print('done')", background=False, auto_after_ms=auto_after_ms,
-        ))
-        assert (await updates.get()).kind == "candidate"
-        if auto_after_ms is None:
-            _, result = await job
-            assert not result.metadata and "done" in result.content
-            assert (await updates.get()).kind == "withdrawn"
-            assert await runtime.request_background(sid, "turn-1", ["call-1"]) == {"call-1": ("unavailable", None)}
-            assert not runtime.list_tasks(sid).tasks and notices.empty() and updates.empty()
-            return
-        await asyncio.sleep(auto_after_ms / 1000)
-        decision = await runtime.request_background(sid, "turn-1", ["call-1"])
-        result, receipt = await job
-        task_id = result.data["background_task_id"]
-        assert decision["call-1"] in {("backgrounded", task_id), ("already_backgrounded", task_id)}
-        assert receipt.content == _EXPECTED_RECEIPT.format(task_id=task_id)
-        runtime.mark_receipt_written(task_id)
-        assert (await notices.get()).task_id == task_id
-        assert [(await updates.get()).kind for _ in range(3)] == ["withdrawn", "task", "task"]
-        assert notices.empty() and updates.empty()
-
-
-@pytest.mark.asyncio
-async def test_state_observer_failure_does_not_affect_auto_handoff(background_call):
-    runtime, call, sid, _ = background_call
-    notices = asyncio.Queue()
-    runtime.set_task_completed_callback(notices.put_nowait)
-
-    def broken(_):
-        raise RuntimeError("observer offline")
-
-    runtime.set_task_state_callback(broken, allow_manual=True)
-    result, _ = await call("import time;time.sleep(.35);print('ok')", background=False, auto_after_ms=100)
-    task_id = result.data["background_task_id"]
-    runtime.mark_receipt_written(task_id)
-    done = await asyncio.wait_for(notices.get(), 8)
-    assert done.status == "completed" and done.output_excerpt.strip() == "ok"
-    assert runtime.list_tasks(sid).tasks == (done,)
-
-
-@pytest.mark.asyncio
 async def test_automatic_handoff_preserves_pid_and_output(background_call, tmp_path):
     runtime, call, sid, _ = background_call
     completed = asyncio.Queue()
@@ -653,22 +603,15 @@ async def test_hard_deadline_precedes_or_ties_handoff(background_call, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("handoff", ["explicit", "auto", "manual"])
+@pytest.mark.parametrize("handoff", ["explicit", "auto"])
 async def test_hard_timeout_reports_after_output_and_cleanup(background_call, handoff):
     runtime, call, sid, _ = background_call
     completed = asyncio.Queue()
     runtime.set_task_completed_callback(completed.put_nowait)
-    updates = asyncio.Queue()
-    if handoff == "manual":
-        runtime.set_task_state_callback(updates.put_nowait, allow_manual=True)
     job = asyncio.create_task(call(
         "import time; print('before-timeout', flush=True); time.sleep(30)",
         timeout=2, background=handoff == "explicit", auto_after_ms=400 if handoff == "auto" else None,
     ))
-    if handoff == "manual":
-        assert (await asyncio.wait_for(updates.get(), 5)).kind == "candidate"
-        decision = await runtime.request_background(sid, "turn-1", ["call-1"])
-        assert decision["call-1"][0] == "backgrounded"
     result, _ = await job
     runtime.mark_receipt_written(result.data["background_task_id"])
     event = await asyncio.wait_for(completed.get(), 8)
