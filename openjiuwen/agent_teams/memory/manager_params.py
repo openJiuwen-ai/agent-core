@@ -5,14 +5,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
-from openjiuwen.agent_teams.tools.database import TeamDatabase
-from openjiuwen.agent_teams.tools.task_manager import TeamTaskManager
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.sys_operation.sys_operation import SysOperation
 from openjiuwen.harness.workspace.workspace import Workspace
+
+if TYPE_CHECKING:
+    from openjiuwen.agent_teams.tools.database import TeamDatabase
+    from openjiuwen.agent_teams.tools.task_manager import TeamTaskManager
 
 TeamRole = Literal["leader", "teammate"]
 TeamLifecycle = Literal["temporary", "persistent"]

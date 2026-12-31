@@ -12,10 +12,10 @@ queries that have no filesystem equivalent.
 
 from __future__ import annotations
 
-from typing import Any, Dict, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict
 
 from openjiuwen.agent_teams.tools.locales import Translator
-from openjiuwen.agent_teams.tools.team_tools import TeamTool
+from openjiuwen.agent_teams.tools.tool_base import TeamTool
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
