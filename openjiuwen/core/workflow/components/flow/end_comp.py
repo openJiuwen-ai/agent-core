@@ -253,11 +253,13 @@ class TemplateProcessor:
         response_list = TemplateUtils.render_template_to_list(template)
         self._segments = response_list
         self._variables_positions: set[int] = set()
+        self._last_variable_position: dict[str, int] = {}
         self._current_position = 0
         for pos, res in enumerate(response_list):
             if res.startswith("{{") and res.endswith("}}"):
                 self._variables_positions.add(pos)
                 self._segments[pos] = res[2:-2]
+                self._last_variable_position[self._segments[pos]] = pos
 
         self._lock = asyncio.Lock()
         self._condition = asyncio.Condition()
@@ -369,6 +371,8 @@ class TemplateProcessor:
         # Even if _need_render returns False, static text segments should still be output
         # If all variables are None, at least output the static text segments
         has_any_value = self._need_render(inputs)
+        # An input stream is single-pass. Keep frames only for later uses in this render.
+        replay: dict[str, list[Any]] = {}
         should_wait = False
         wait_timeout = timeout if timeout > 0 else None
         while True:
@@ -429,8 +433,19 @@ class TemplateProcessor:
                     should_wait = True
                     continue
 
-                if isinstance(value, AsyncGenerator):
+                if segment in replay:
+                    for frame in replay[segment]:
+                        yield {"data": frame, "index": self._chunk_index}
+                        self._chunk_index += 1
+                    if self._current_position == self._last_variable_position[segment]:
+                        del replay[segment]
+                elif isinstance(value, AsyncGenerator):
+                    used_again = self._current_position < self._last_variable_position[segment]
+                    if used_again:
+                        replay[segment] = []
                     async for frame in value:
+                        if used_again:
+                            replay[segment].append(frame)
                         yield {"data": frame, "index": self._chunk_index}
                         self._chunk_index += 1
                 else:
