@@ -269,9 +269,10 @@ class ToolRuntime:
         }
         results = {}
         pending = {}
+        manual_allowed = self._manual and bool(turn_id)
         for call_id in dict.fromkeys(tool_call_ids):
             run = calls.get(call_id)
-            if not self._manual or not turn_id or run is None or run.discarded:
+            if not manual_allowed or run is None or run.discarded:
                 results[call_id] = ("unavailable", None)
             elif run.detached:
                 results[call_id] = ("already_backgrounded", run.task.task_id)

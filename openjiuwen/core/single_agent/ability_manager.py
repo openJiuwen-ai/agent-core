@@ -2588,8 +2588,9 @@ class AbilityManager:
             content=self._render_tool_result(tool, tool_call, result),
             tool_call_id=tool_call.id,
         )
-        if callback_context is not None:
-            receipt = callback_context.extra.pop("_relayed_background_receipt", None)
+        extra = getattr(callback_context, "extra", None)
+        if extra is not None:
+            receipt = extra.pop("_relayed_background_receipt", None)
             if receipt is not None and receipt[0] is result:
                 _, target_call_id, launch = receipt
                 tool_message.metadata = {
