@@ -38,6 +38,107 @@ def _get_loguru():
     return _logger
 
 
+class _DynamicStreamSink:
+    """A Loguru stream sink that resolves its target when the message is consumed."""
+
+    def __init__(self, stream_name: str, *, allow_wrap: bool = True) -> None:
+        self.stream_name = stream_name
+        self._allow_wrap = allow_wrap
+        self._wrap_lock = threading.Lock()
+        self._wrap_stream: Any = None
+        self._wrap_key: tuple[Any, Any, bool] | None = None
+        self._wrap_target: Any = None
+
+    def _current_stream(self) -> Any:
+        stream = getattr(sys, self.stream_name, None)
+        return None if getattr(stream, "closed", False) is True else stream
+
+    def _resolve_channel(self, stream: Any) -> tuple[bool, bool]:
+        """Identify whether ``stream`` is an original standard stream and targets stderr."""
+        orig_stdout = getattr(sys, "__stdout__", None)
+        orig_stderr = getattr(sys, "__stderr__", None)
+        if self.stream_name == "stderr" and stream is orig_stderr:
+            return True, True
+        if stream is orig_stdout:
+            return True, False
+        if stream is orig_stderr:
+            return True, True
+        return False, self.stream_name == "stderr"
+
+    @staticmethod
+    def _bind_wrapper(wrapped: Any, on_stderr: bool) -> Any:
+        converter = getattr(wrapped, "_StreamWrapper__convertor", None)
+        if converter is not None and hasattr(converter, "on_stderr"):
+            converter.on_stderr = on_stderr
+        return wrapped
+
+    def _resolve_original_target(self, stream: Any, colorama_mod: Any, on_stderr: bool) -> Any:
+        key = (colorama_mod.should_wrap, colorama_mod.wrap, on_stderr)
+        with self._wrap_lock:
+            if self._wrap_stream is stream and self._wrap_key == key:
+                return self._wrap_target
+            wrapped = (
+                self._bind_wrapper(colorama_mod.wrap(stream), on_stderr)
+                if colorama_mod.should_wrap(stream)
+                else stream
+            )
+            self._wrap_stream = stream
+            self._wrap_key = key
+            self._wrap_target = wrapped
+            return wrapped
+
+    def _resolve_write_target(self, stream: Any) -> Any:
+        if not self._allow_wrap:
+            return stream
+        try:
+            from loguru import _colorama
+            is_original, on_stderr = self._resolve_channel(stream)
+            if is_original:
+                return self._resolve_original_target(stream, _colorama, on_stderr)
+            return self._bind_wrapper(_colorama.wrap(stream), on_stderr) if _colorama.should_wrap(stream) else stream
+        except ImportError:
+            return stream
+
+    @property
+    def encoding(self) -> str | None:
+        return getattr(self._current_stream(), "encoding", None)
+
+    def isatty(self) -> bool:
+        stream = self._current_stream()
+        if stream is None:
+            return False
+        # Loguru's terminal and environment checks depend on standard stream identity.
+        try:
+            from loguru._colorama import should_colorize
+        except ImportError:
+            try:
+                return bool(stream.isatty())
+            except (AttributeError, OSError, ValueError):
+                return False
+        return bool(should_colorize(stream))
+
+    def write(self, message: str) -> None:
+        stream = self._current_stream()
+        if stream is None:
+            return
+        try:
+            target = self._resolve_write_target(stream)
+            target.write(message)
+            # A separate flush() would let Loguru resolve a different stream after write().
+            flush = getattr(target, "flush", None)
+            if not callable(flush) and target is not stream:
+                flush = getattr(stream, "flush", None)
+            if callable(flush):
+                flush()
+        except ValueError as error:
+            if isinstance(error, UnicodeError) or getattr(stream, "closed", False) is not True:
+                raise
+
+
+_STDOUT_SINK = _DynamicStreamSink("stdout")
+_STDERR_SINK = _DynamicStreamSink("stderr")
+
+
 class _SinkKey(NamedTuple):
     """Signature identifying a physically-distinct loguru sink.
 
@@ -220,6 +321,14 @@ class LoguruLogger(StructuredLoggerMixin, LoggerProtocol):
         """
         opts = dict(sink_options)
         opts["filter"] = dispatch_filter
+        sink = opts.get("sink")
+        if isinstance(sink, _DynamicStreamSink):
+            colorize = False if opts.get("serialize") else opts.get("colorize")
+            if colorize is None:
+                colorize = sink.isatty()
+            effective_colorize = bool(colorize)
+            opts["colorize"] = effective_colorize
+            opts["sink"] = _DynamicStreamSink(sink.stream_name, allow_wrap=effective_colorize)
         return self._logger.add(**opts)
 
     @staticmethod
@@ -228,9 +337,9 @@ class LoguruLogger(StructuredLoggerMixin, LoggerProtocol):
         sink = sink_options.get("sink")
         if isinstance(sink, str):
             target = sink
-        elif sink is sys.stdout:
+        elif sink is _STDOUT_SINK:
             target = "<stdout>"
-        elif sink is sys.stderr:
+        elif sink is _STDERR_SINK:
             target = "<stderr>"
         else:
             target = f"<stream:{id(sink)}>"
@@ -282,10 +391,12 @@ class LoguruLogger(StructuredLoggerMixin, LoggerProtocol):
 
     @staticmethod
     def _resolve_sink_target(target: Any):
+        if not isinstance(target, str):
+            return target
         if target == "stdout":
-            return sys.stdout
+            return _STDOUT_SINK
         if target == "stderr":
-            return sys.stderr
+            return _STDERR_SINK
         return target
 
     def _get_serialize_mode(self, sink_config: Dict[str, Any]) -> str:

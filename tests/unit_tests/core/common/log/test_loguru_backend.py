@@ -5,6 +5,12 @@ import importlib
 import json
 import logging
 import os
+import sys
+import threading
+from contextlib import closing, redirect_stderr, redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -21,6 +27,7 @@ from openjiuwen.core.common.logging.events import (  # noqa: E402
     create_log_event,
 )
 from tests.unit_tests.core.common.log.test_logger import (  # noqa: E402
+    close_stdout_during,
     patched_logging_config,
     write_yaml_config,
 )
@@ -154,6 +161,318 @@ def _make_event_first_loguru_config(tmp_path, **overrides):
     config["logging"]["sinks"]["app_json"]["serialize_mode"] = "event"
     config["logging"]["sinks"]["perf_json"]["serialize_mode"] = "event"
     return config
+
+
+def _console_logger(name="dynamic_console", target="stdout", **options):
+    sink = {"target": target, "format": "{message}", **options}
+    return closing(_get_loguru_logger_class()(name, {"sinks": [sink]}))
+
+
+@pytest.mark.parametrize("target,redirect", [("stdout", redirect_stdout), ("stderr", redirect_stderr)])
+@pytest.mark.parametrize("enqueue", [False, True])
+def test_named_sinks_follow_redirects_and_share_registrations(target, redirect, enqueue):
+    original, redirected = StringIO(), StringIO()
+    with redirect(original), _console_logger(target=target, enqueue=enqueue) as first:
+        with redirect(redirected), _console_logger("another_console", target, enqueue=enqueue) as second:
+            assert first._shared_registrations[0][0].target == f"<{target}>"
+            assert first._sink_ids == second._sink_ids
+            first.warning("first")
+            second.warning("second")
+            first.logger().complete()
+        assert redirected.getvalue() == "first\nsecond\n"
+        redirected.close()
+        first.warning("restored")
+
+    assert original.getvalue() == "restored\n"
+
+
+def test_explicit_stream_stays_fixed_when_it_matches_current_stdout():
+    original, redirected = StringIO(), StringIO()
+    with redirect_stdout(original), _console_logger() as named, _console_logger("fixed", original) as fixed:
+        with redirect_stdout(redirected):
+            named.warning("dynamic")
+            fixed.warning("fixed")
+    assert original.getvalue() == "fixed\n"
+    assert redirected.getvalue() == "dynamic\n"
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_unavailable_stdout_skips_only_the_current_write(tmp_path, closed):
+    stream = StringIO() if closed else None
+    if closed:
+        stream.close()
+    fallback, restored = StringIO(), StringIO()
+    path = tmp_path / "healthy.log"
+    sinks = [{"target": target, "format": "{message}", "catch": False} for target in ("stdout", str(path))]
+    with mock.patch.multiple(sys, stdout=stream, stderr=fallback, __stdout__=fallback, __stderr__=fallback):
+        with closing(_get_loguru_logger_class()("unavailable_console", {"sinks": sinks})) as logger:
+            logger.warning("unavailable")
+            with redirect_stdout(restored):
+                logger.warning("restored")
+    assert fallback.getvalue() == ""
+    assert restored.getvalue() == "restored\n"
+    assert path.read_text(encoding="utf-8") == "unavailable\nrestored\n"
+
+
+@pytest.mark.parametrize(
+    "is_tty,pycharm,expected",
+    [(False, False, False), (True, False, True), (False, True, True)],
+)
+def test_auto_color_uses_active_stdout(monkeypatch, is_tty, pycharm, expected):
+    from loguru import _colorama
+
+    for var in ("NO_COLOR", "FORCE_COLOR", "CI", "PYCHARM_HOSTED", "TERM"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(_colorama, "should_wrap", lambda _stream: False)
+    stream = StringIO()
+    stream.isatty = mock.Mock(return_value=is_tty)
+    if pycharm:
+        monkeypatch.setattr(sys, "__stdout__", stream)
+        monkeypatch.setenv("PYCHARM_HOSTED", "1")
+    with redirect_stdout(stream), _console_logger(format="<red>{message}</red>") as logger:
+        logger.warning("colored")
+    assert "colored" in stream.getvalue()
+    assert ("\x1b[" in stream.getvalue()) is expected
+
+
+def test_sink_flushes_the_same_stream_even_if_write_redirects_stdout():
+    stream, replacement = mock.MagicMock(), mock.MagicMock()
+    stream.write.side_effect = lambda _: setattr(sys, "stdout", replacement)
+    with _console_logger() as logger, redirect_stdout(stream):
+        logger.warning("snapshot")
+    stream.write.assert_called_once_with("snapshot\n")
+    stream.flush.assert_called_once_with()
+    replacement.flush.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["write", "flush"])
+def test_sink_tolerates_close_during_output(operation):
+    with _console_logger(catch=False) as logger, close_stdout_during(operation):
+        logger.warning("closing")
+
+
+@pytest.mark.parametrize("error", [ValueError("open stream"), UnicodeEncodeError("ascii", "é", 0, 1, "encoding")])
+def test_sink_propagates_write_errors_when_catch_disabled(error):
+    stream = StringIO()
+    stream.write = mock.Mock(side_effect=error)
+    with _console_logger(catch=False) as logger, redirect_stdout(stream), pytest.raises(type(error)) as exc:
+        logger.warning("failed")
+    assert exc.value is error
+
+
+def test_sink_reports_write_errors_when_catch_enabled(capsys):
+    stream = StringIO()
+    stream.write = mock.Mock(side_effect=OSError("output failed"))
+    with _console_logger(catch=True) as logger, redirect_stdout(stream):
+        logger.warning("failed")
+    assert "OSError: output failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("colorize,expect_wrap", [(True, True), (None, True), (False, False)])
+def test_windows_should_wrap_preserves_ansi_conversion_and_same_snapshot_flush(monkeypatch, colorize, expect_wrap):
+    from loguru import _colorama
+
+    for var in ("NO_COLOR", "FORCE_COLOR", "CI", "PYCHARM_HOSTED", "TERM"):
+        monkeypatch.delenv(var, raising=False)
+    console_stream, redirected, replacement = StringIO(), StringIO(), mock.MagicMock()
+    console_stream.isatty = mock.Mock(return_value=True)
+    monkeypatch.setattr(sys, "__stdout__", console_stream)
+    wrapped = mock.MagicMock()
+    wrapped.write.side_effect = lambda msg: (console_stream.write(f"[WIN]{msg}"), setattr(sys, "stdout", replacement))
+    wrap_mock = mock.Mock(return_value=wrapped)
+    should_wrap_mock = mock.Mock(side_effect=lambda s: s is console_stream)
+    monkeypatch.setattr(_colorama, "should_wrap", should_wrap_mock)
+    monkeypatch.setattr(_colorama, "wrap", wrap_mock)
+
+    with redirect_stdout(console_stream), _console_logger(format="<red>{message}</red>", colorize=colorize) as logger:
+        logger.warning("win-1")
+        with redirect_stdout(console_stream):
+            logger.warning("win-2")
+        with redirect_stdout(redirected):
+            logger.warning("plain")
+
+    if expect_wrap:
+        wrap_mock.assert_called_once_with(console_stream)
+        should_wrap_mock.assert_any_call(console_stream)
+        assert wrapped.write.call_count == 2
+        assert "\x1b[" in wrapped.write.call_args_list[0].args[0]
+        assert wrapped.flush.call_count == 2
+        replacement.flush.assert_not_called()
+        assert "[WIN]" in console_stream.getvalue()
+        assert redirected.getvalue() == "\x1b[31mplain\x1b[0m\n"
+    else:
+        wrap_mock.assert_not_called()
+        assert console_stream.getvalue() == "win-1\nwin-2\n"
+        assert redirected.getvalue() == "plain\n"
+
+
+def test_windows_wrap_honors_registration_colorize_decision(monkeypatch):
+    from loguru import _colorama
+
+    for var in ("NO_COLOR", "FORCE_COLOR", "CI", "PYCHARM_HOSTED", "TERM"):
+        monkeypatch.delenv(var, raising=False)
+    console_stream = StringIO()
+    monkeypatch.setattr(sys, "__stdout__", console_stream)
+    monkeypatch.setenv("PYCHARM_HOSTED", "1")
+    wrapped = mock.MagicMock()
+    wrap_mock = mock.Mock(return_value=wrapped)
+    monkeypatch.setattr(_colorama, "should_wrap", lambda s: s is console_stream)
+    monkeypatch.setattr(_colorama, "wrap", wrap_mock)
+
+    with redirect_stdout(console_stream), _console_logger(format="<red>{message}</red>", colorize=None) as colored:
+        # Changing env after registration must not bypass Windows conversion for already-colorized output.
+        monkeypatch.delenv("PYCHARM_HOSTED", raising=False)
+        monkeypatch.setenv("NO_COLOR", "1")
+        colored.warning("still-wrapped")
+
+    wrap_mock.assert_called_once_with(console_stream)
+    assert "\x1b[" in wrapped.write.call_args.args[0]
+
+
+@pytest.mark.parametrize("colorize", [None, True])
+def test_windows_wrap_skips_serialized_json_sink(monkeypatch, colorize):
+    from loguru import _colorama
+
+    json_stream = StringIO()
+    json_stream.isatty = mock.Mock(return_value=True)
+    monkeypatch.setattr(sys, "__stdout__", json_stream)
+    wrap_mock = mock.Mock()
+    monkeypatch.setattr(_colorama, "should_wrap", lambda s: s is json_stream)
+    monkeypatch.setattr(_colorama, "wrap", wrap_mock)
+
+    with redirect_stdout(json_stream), _console_logger(
+        name="serialized_win", format="<red>{message}</red>", serialize=True, colorize=colorize
+    ) as serialized:
+        serialized.warning("json-only")
+
+    wrap_mock.assert_not_called()
+    assert json.loads(json_stream.getvalue())["record"]["message"] == "json-only"
+
+
+def test_windows_cross_redirect_stdout_to_stderr_targets_stderr_handle(monkeypatch):
+    colorama = pytest.importorskip("colorama")
+    from colorama import ansitowin32
+    from loguru import _colorama
+
+    console_out, console_err = StringIO(), StringIO()
+    monkeypatch.setattr(sys, "__stdout__", console_out)
+    monkeypatch.setattr(sys, "__stderr__", console_err)
+    monkeypatch.setattr(ansitowin32, "winapi_test", lambda: True)
+    monkeypatch.setattr(ansitowin32, "enable_vt_processing", lambda _fd: False)
+    fore_calls: list[tuple[object, bool]] = []
+    fake_winterm = SimpleNamespace(
+        fore=lambda color=None, light=False, on_stderr=False: fore_calls.append((color, on_stderr)),
+        back=lambda *_a, **_kw: None,
+        style=lambda *_a, **_kw: None,
+        reset_all=lambda on_stderr=False: None,
+    )
+    monkeypatch.setattr(ansitowin32, "winterm", fake_winterm)
+    should_wrap_mock = mock.Mock(side_effect=lambda s: s in (console_out, console_err))
+    wrap_mock = mock.Mock(
+        side_effect=lambda s: colorama.AnsiToWin32(s, convert=True, strip=True, autoreset=False).stream
+    )
+    monkeypatch.setattr(_colorama, "should_wrap", should_wrap_mock)
+    monkeypatch.setattr(_colorama, "wrap", wrap_mock)
+
+    # Mirror runner/spawn/child_process.py:20 where stdout is redirected onto stderr.
+    with redirect_stdout(console_err), redirect_stderr(console_err), _console_logger(
+        name="win_cross_redirect", target="stdout", format="<red>{message}</red>", colorize=True
+    ) as logger:
+        logger.warning("cross-1")
+        logger.warning("cross-2")
+
+    assert console_err.getvalue() == "cross-1\ncross-2\n"
+    assert console_out.getvalue() == ""
+    assert [call.args[0] for call in should_wrap_mock.call_args_list].count(console_err) == 1
+    wrap_mock.assert_called_once_with(console_err)
+    assert fore_calls and all(on_stderr is True for _, on_stderr in fore_calls)
+
+
+def test_windows_stderr_wrap_keeps_on_stderr_under_concurrent_redirect(monkeypatch):
+    colorama = pytest.importorskip("colorama")
+    from colorama import ansitowin32
+    from loguru import _colorama
+
+    console_err, redirected_err = StringIO(), StringIO()
+    monkeypatch.setattr(sys, "__stderr__", console_err)
+    monkeypatch.setattr(ansitowin32, "winapi_test", lambda: True)
+    monkeypatch.setattr(ansitowin32, "enable_vt_processing", lambda _fd: False)
+    fore_calls: list[tuple[object, bool]] = []
+    fake_winterm = SimpleNamespace(
+        fore=lambda color=None, light=False, on_stderr=False: fore_calls.append((color, on_stderr)),
+        back=lambda *_a, **_kw: None,
+        style=lambda *_a, **_kw: None,
+        reset_all=lambda on_stderr=False: None,
+    )
+    monkeypatch.setattr(ansitowin32, "winterm", fake_winterm)
+
+    entered, release = threading.Event(), threading.Event()
+
+    def _paused_should_wrap(stream):
+        if stream is console_err:
+            entered.set()
+            assert release.wait(timeout=5)
+            return True
+        return False
+
+    monkeypatch.setattr(_colorama, "should_wrap", _paused_should_wrap)
+    monkeypatch.setattr(
+        _colorama,
+        "wrap",
+        lambda stream: colorama.AnsiToWin32(stream, convert=True, strip=True, autoreset=False).stream,
+    )
+
+    with redirect_stderr(console_err), _console_logger(
+        name="win_stderr_race", target="stderr", format="<red>{message}</red>", colorize=True, enqueue=True
+    ) as logger:
+        logger.warning("err-msg")
+        assert entered.wait(timeout=5)
+        with redirect_stderr(redirected_err):
+            release.set()
+            logger.logger().complete()
+
+    assert console_err.getvalue() == "err-msg\n"
+    assert redirected_err.getvalue() == ""
+    assert fore_calls and all(on_stderr is True for _, on_stderr in fore_calls)
+
+
+@pytest.mark.parametrize("operation", ["write", "flush"])
+def test_windows_wrapped_stream_tolerates_close_during_output(monkeypatch, operation):
+    from loguru import _colorama
+
+    stream = StringIO()
+    wrapped = mock.MagicMock()
+
+    def _fail(*_args):
+        stream.close()
+        raise ValueError("I/O operation on closed file.")
+
+    getattr(wrapped, operation).side_effect = _fail
+    monkeypatch.setattr(_colorama, "should_wrap", lambda s: s is stream)
+    monkeypatch.setattr(_colorama, "wrap", lambda s: wrapped)
+
+    with redirect_stdout(stream), _console_logger(format="<red>{message}</red>", colorize=True, catch=False) as logger:
+        logger.warning("closing")
+    getattr(wrapped, operation).assert_called_once()
+
+
+@pytest.mark.parametrize("error", [ValueError("open wrapped"), UnicodeEncodeError("ascii", "é", 0, 1, "encoding")])
+def test_windows_wrapped_stream_propagates_non_close_errors(monkeypatch, error):
+    from loguru import _colorama
+
+    stream = StringIO()
+    wrapped = mock.MagicMock()
+    wrapped.write.side_effect = error
+    monkeypatch.setattr(_colorama, "should_wrap", lambda s: s is stream)
+    monkeypatch.setattr(_colorama, "wrap", lambda s: wrapped)
+
+    with (
+        redirect_stdout(stream),
+        _console_logger(format="<red>{message}</red>", colorize=True, catch=False) as logger,
+        pytest.raises(type(error)) as exc,
+    ):
+        logger.warning("boom")
+    assert exc.value is error
 
 
 def test_initialize_can_switch_to_loguru_backend_via_argument(tmp_path, capsys):

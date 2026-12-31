@@ -5,11 +5,13 @@ Test log function
 import importlib
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import contextmanager
-from io import StringIO
+from contextlib import closing, contextmanager, redirect_stdout
+from io import BytesIO, StringIO, TextIOWrapper
+from textwrap import dedent
 from typing import (
     Any,
     Dict,
@@ -196,6 +198,287 @@ def initialized_logger(mock_log_config, stdout_capture):
         LogManager.reset()
     except Exception:
         pass
+
+
+def _console_logger(name="dynamic_console", **options):
+    # Bypass initialized_logger, which explicitly pins the handlers to its capture.
+    return DefaultLogger(name, {"propagate": False, "format": "%(message)s", **options})
+
+
+@contextmanager
+def close_stdout_during(operation):
+    """Close the buffer after the availability check, just before the real I/O call."""
+    stream = TextIOWrapper(BytesIO(), encoding="utf-8")
+    original = getattr(stream, operation)
+
+    def close_then_call(*args):
+        closer = threading.Thread(target=stream.buffer.close)
+        closer.start()
+        closer.join(timeout=5)
+        return original(*args)
+
+    with redirect_stdout(stream), mock.patch.object(stream, operation, side_effect=close_then_call) as attempted:
+        yield
+        attempted.assert_called_once()
+        assert stream.closed
+
+
+class TestDynamicConsole:
+    def test_existing_logger_follows_redirect_and_patch(self):
+        original, redirected = StringIO(), StringIO()
+        with redirect_stdout(original), closing(_console_logger()) as logger:
+            logger.warning("before")
+            with redirect_stdout(redirected):
+                logger.warning("redirected")
+            with mock.patch("sys.stdout") as patched:
+                logger.warning("patched")
+                patched.write.assert_called_once_with("patched\n")
+            logger.warning("after")
+        assert original.getvalue() == "before\nafter\n"
+        assert redirected.getvalue() == "redirected\n"
+
+    @pytest.mark.parametrize("close_old", [False, True])
+    @pytest.mark.parametrize("use_patch", [False, True])
+    def test_logger_created_under_redirect_follows_restored_stdout(self, close_old, use_patch, capsys):
+        old = StringIO()
+        redirect = mock.patch("sys.stdout", old) if use_patch else redirect_stdout(old)
+        with redirect:
+            logger = _console_logger()
+            logger.warning("during")
+        with closing(logger):
+            assert old.getvalue() == "during\n"
+            if close_old:
+                old.close()
+            logger.warning("restored")
+            if not close_old:
+                assert old.getvalue() == "during\n"
+        assert capsys.readouterr() == ("restored\n", "")
+
+    @pytest.mark.parametrize("capture", ["capsys", "capfd"])
+    def test_capture_before_and_after_creation(self, request, capture):
+        with closing(_console_logger("before_capture")) as early:
+            fixture = request.getfixturevalue(capture)
+            with closing(_console_logger("during_capture")) as late:
+                early.warning("early")
+                late.warning("late")
+            assert fixture.readouterr() == ("early\nlate\n", "")
+
+    @pytest.mark.parametrize("closed", [False, True])
+    def test_unavailable_console_does_not_redirect_or_block_file(self, tmp_path, closed):
+        path = tmp_path / "healthy.log"
+        stream = StringIO() if closed else None
+        if closed:
+            stream.close()
+        fallback = StringIO()
+        with mock.patch.multiple(sys, stdout=stream, stderr=fallback, __stdout__=fallback, __stderr__=fallback):
+            with closing(_console_logger(output=["console", "file"], log_file=str(path))) as logger:
+                logger.warning("file only")
+                logger.logger().handlers[0].flush()
+        assert fallback.getvalue() == ""
+        assert path.read_text(encoding="utf-8") == "file only\n"
+
+    def test_set_stream_pins_only_a_different_stream(self, capsys):
+        custom, current = StringIO(), mock.MagicMock()
+        with closing(_console_logger()) as logger:
+            handler = logger.logger().handlers[0]
+            assert handler.setStream(sys.stdout) is None
+            with redirect_stdout(current):
+                assert handler.stream is current
+                assert handler.setStream(custom) is current
+                current.flush.assert_called_once_with()
+            logger.warning("fixed")
+            handler.stream = None
+            logger.warning("disabled")
+            assert handler.stream is None
+        assert custom.getvalue() == "fixed\n"
+        assert capsys.readouterr() == ("", "")
+
+    def test_direct_assignment_and_replacing_a_closed_stream(self):
+        old, new = StringIO(), StringIO()
+        with closing(_console_logger()) as logger:
+            handler = logger.logger().handlers[0]
+            handler.stream = old
+            logger.warning("old")
+            assert old.getvalue() == "old\n"
+            old.close()
+            assert handler.setStream(new) is old
+            logger.warning("new")
+        assert new.getvalue() == "new\n"
+
+    def test_stderr_identity_and_close_does_not_close_standard_stream(self):
+        from openjiuwen.core.common.logging.default.default_impl import _DynamicStreamHandler
+
+        handler = _DynamicStreamHandler("stderr")
+        with mock.patch("sys.stderr") as stderr:
+            assert handler.stream is sys.stderr
+            handler.close()
+            stderr.close.assert_not_called()
+
+    def test_host_dict_config_preserves_console_output_without_close_deadlock(self, pytestconfig):
+        script = dedent("""
+            import io, logging, logging.config, threading
+            from contextlib import closing, redirect_stdout
+            from openjiuwen.core.common.logging.default.default_impl import DefaultLogger
+
+            buf = io.StringIO()
+            cfg = {"level": "INFO", "output": ["console"], "format": "%(message)s", "propagate": False}
+            with redirect_stdout(buf), closing(DefaultLogger("dict_cfg_console", cfg)) as logger:
+                logger.warning("before")
+                logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+                logger.warning("after")
+            assert buf.getvalue() == "before\\nafter\\n", repr(buf.getvalue())
+
+            # Deterministic lock-order check: handler.close() must not hold handler.lock on _acquireLock().
+            with closing(DefaultLogger("dict_cfg_lock", cfg)) as logger:
+                handler = logger.logger().handlers[0]
+                owns_handler_lock = []
+                orig_acquire = logging._acquireLock
+
+                def _spy_acquire():
+                    owns_handler_lock.append(handler.lock._is_owned())
+                    return orig_acquire()
+
+                logging._acquireLock = _spy_acquire
+                try:
+                    handler.close()
+                finally:
+                    logging._acquireLock = orig_acquire
+                assert owns_handler_lock == [False], owns_handler_lock
+
+            # Synchronized concurrent dictConfig() vs SDK _setup_logger() must complete without deadlock.
+            barrier = threading.Barrier(2)
+            sdk_runs, errors = [0], []
+            with redirect_stdout(io.StringIO()), closing(DefaultLogger("dict_cfg_race", cfg)) as logger:
+                def _run_host():
+                    try:
+                        for _ in range(15):
+                            barrier.wait(timeout=5)
+                            logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                def _run_sdk():
+                    try:
+                        for _ in range(15):
+                            barrier.wait(timeout=5)
+                            logger._setup_logger()
+                            sdk_runs[0] += 1
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                t1, t2 = threading.Thread(target=_run_host), threading.Thread(target=_run_sdk)
+                t1.start()
+                t2.start()
+                t1.join(timeout=8)
+                t2.join(timeout=8)
+                assert not t1.is_alive() and not t2.is_alive(), "deadlock detected"
+                assert not errors, errors
+                assert sdk_runs[0] == 15, sdk_runs
+        """)
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=pytestconfig.rootpath,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_write_and_flush_use_one_snapshot(self):
+        stream, replacement = mock.MagicMock(), mock.MagicMock()
+        stream.write.side_effect = lambda _: setattr(sys, "stdout", replacement)
+        with closing(_console_logger()) as logger, redirect_stdout(stream):
+            logger.warning("snapshot")
+        stream.write.assert_called_once_with("snapshot\n")
+        stream.flush.assert_called_once_with()
+        replacement.flush.assert_not_called()
+
+    @pytest.mark.parametrize("operation", ["write", "flush"])
+    def test_close_during_output(self, operation, capsys):
+        with closing(_console_logger()) as logger, close_stdout_during(operation):
+            logger.warning("closing")
+        assert capsys.readouterr().err == ""
+
+    def test_formatter_error_is_reported_even_if_stream_closes(self):
+        stream = StringIO()
+
+        def fail_format(record):
+            stream.close()
+            raise ValueError("invalid format")
+
+        with redirect_stdout(stream), closing(_console_logger()) as logger:
+            handler = logger.logger().handlers[0]
+            with mock.patch.object(handler, "format", fail_format), mock.patch.object(handler, "handleError") as error:
+                logger.warning("invalid")
+                error.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "error", [ValueError("open"), OSError("write"), UnicodeEncodeError("ascii", "é", 0, 1, "encoding")]
+    )
+    def test_write_failure_is_reported(self, error):
+        with closing(_console_logger()) as logger, mock.patch("sys.stdout") as stream:
+            handler = logger.logger().handlers[0]
+            stream.write.side_effect = error
+            with mock.patch.object(handler, "handleError") as report:
+                logger.warning("failed")
+                report.assert_called_once()
+
+    def test_recursion_error_propagates(self):
+        with closing(_console_logger()) as logger, mock.patch("sys.stdout") as stream:
+            stream.write.side_effect = RecursionError
+            with pytest.raises(RecursionError):
+                logger.warning("recursive")
+
+
+@pytest.mark.parametrize("capture", ["sys", "fd"])
+@pytest.mark.parametrize("backend", ["default", "loguru"])
+def test_console_at_pytest_exit(tmp_path, pytestconfig, capture, backend):
+    """Exercise real capture teardown and shutdown without closing the parent's handlers."""
+    if backend == "loguru":
+        pytest.importorskip("loguru")
+    child = tmp_path / "test_exit.py"
+    child.write_text(dedent("""
+        import atexit
+        import logging
+        import sys
+
+        def test_default():
+            from openjiuwen.core.common.logging.default import DefaultLogger
+            register(DefaultLogger("exit_test", {"propagate": False}))
+
+        def test_loguru():
+            from openjiuwen.core.common.logging.loguru import LoguruLogger
+            register(LoguruLogger("exit_test", {"sinks": [{"target": "stdout", "catch": False}]}))
+
+        def register(logger):
+            captured = sys.stdout
+
+            @atexit.register
+            def late_log():
+                assert captured.closed
+                logger.warning("after-capture")
+                logging.shutdown()
+                logger.warning("after-shutdown")
+                print("callback-complete")
+    """), encoding="utf-8")
+    # Plain pytest is already single-process. Request it explicitly when xdist is installed.
+    workers = ["-p", "xdist.plugin", "-n", "0"] if importlib.util.find_spec("xdist") else []
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:cacheprovider", *workers,
+         f"--capture={capture}", "-q", f"{child}::test_{backend}"],
+        cwd=pytestconfig.rootpath,
+        env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "--- Logging error ---" not in output
+    assert "I/O operation on closed file" not in output
+    assert "Exception ignored in atexit callback" not in output
+    assert "callback-complete" in result.stdout
+    assert result.stdout.count("after-capture") == 1
+    assert result.stdout.count("after-shutdown") == 1
 
 
 class TestThreadSafety:
