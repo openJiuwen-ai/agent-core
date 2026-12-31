@@ -29,7 +29,19 @@ class BaseResponseParser(ABC):
         encoding = self._extract_charset_from_content_type(content_type)
         if not encoding:
             encoding = 'utf-8'
-        return data.decode(encoding)
+        try:
+            return data.decode(encoding)
+        except LookupError:
+            return data.decode("utf-8")
+
+    @staticmethod
+    def _get_header(headers: Dict[str, Any], name: str, default: str = "") -> str:
+        """Return a header value matched case-insensitively."""
+        target = name.lower()
+        for key, value in headers.items():
+            if key.lower() == target and value is not None:
+                return str(value)
+        return default
 
     @staticmethod
     def _get_header(headers: Dict[str, Optional[str]], name: str, default: str = "") -> str:
