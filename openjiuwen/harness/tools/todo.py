@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -62,7 +63,36 @@ class TodoWriteTool(Tool):
         """Use the host's shared lock when the sandbox cannot conditionally write."""
         return self._storage_lock(path) if self._storage_lock is not None else nullcontext()
 
+    def _host_path_missing(self, path: str) -> bool:
+        """Authoritative host-side miss check for the local backend.
+
+        The local FS backend emits an ERROR sys_operation event for every
+        failed read, and a session's ``todo.json`` is only created lazily on
+        the first write. Probing a never-created file through ``fs.read_file``
+        therefore floods logs with ERROR entries for the normal "no todos
+        yet" state. For the local backend with an absolute host path, consult
+        the host filesystem first and skip fs entirely. Sandbox backends use
+        virtual paths the host cannot stat and keep the fs-probe behavior.
+        """
+        if self.operation is None or self.operation.mode == OperationMode.SANDBOX:
+            return False
+        if not path or not os.path.isabs(path):
+            return False
+        try:
+            os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except OSError:
+            # A failed stat (EACCES on a parent, ELOOP, ENAMETOOLONG, IO error)
+            # does not prove the file is absent. Fall back to the fs probe so the
+            # real failure keeps its ERROR semantics instead of being reported as
+            # "no todos yet".
+            return False
+        return False
+
     async def _read(self, path: str) -> tuple[list[TodoItem], str | None]:
+        if self._host_path_missing(path):
+            return [], None
         try:
             result = await self.fs.read_file(path, mode="bytes")
         except FileNotFoundError:
