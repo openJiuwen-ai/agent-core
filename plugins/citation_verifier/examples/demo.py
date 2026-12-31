@@ -8,7 +8,17 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import logging
+
+logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+logger = logging.getLogger(__name__)
+
+
+def _log(*args):
+    """通过 logging 输出与 CLI 等价的文本，保持脚本输出契约不变。"""
+    logger.info(" ".join(str(arg) for arg in args))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from citation_verifier import CitationVerifierPlugin
 
@@ -28,13 +38,14 @@ def scenario_spec():
         {"item": "缺少引用", "citation": ""},
     ]
     report = plugin.verify_batch(claims)
-    print("=== 场景一：工程标准合规审查 ===")
-    print("统计:", {k: v for k, v in report.items() if k != "results"})
+    _log("=== 场景一：工程标准合规审查 ===")
+    _log("统计:", {k: v for k, v in report.items() if k != "results"})
     for r in report["results"]:
-        print(" ", r.get("item"), "->", r["status"], "|", r["reason"], "| 建议:", r["suggestion"])
-    print("文本抽取核验:", plugin.lint("依据 [JTG D60 3.1.2] 及 [JTG D60 8.8.8] 判定")["found"])
-    print("判定解释:", plugin.explain("JTG D60 9.9.9")["steps"])
-    assert report["valid"] == 2 and report["invalid"] == 2
+        _log(" ", r.get("item"), "->", r["status"], "|", r["reason"], "| 建议:", r["suggestion"])
+    _log("文本抽取核验:", plugin.lint("依据 [JTG D60 3.1.2] 及 [JTG D60 8.8.8] 判定")["found"])
+    _log("判定解释:", plugin.explain("JTG D60 9.9.9")["steps"])
+    if report["valid"] != 2 or report["invalid"] != 2:
+        raise RuntimeError("场景一核验结果不符合预期")
 
 
 def scenario_medical():
@@ -48,15 +59,16 @@ def scenario_medical():
         {"conclusion": "空腹血糖目标", "citation": "CDS-2024 5.2"},
         {"conclusion": "虚构指南", "citation": "CDS-2024 99.9"},
     ])
-    print("\n=== 场景二：医疗指南问答（自定义索引字段）===")
-    print("统计:", plugin.get_stats())
-    print("通过率:", report["pass_rate"])
+    _log("\n=== 场景二：医疗指南问答（自定义索引字段）===")
+    _log("统计:", plugin.get_stats())
+    _log("通过率:", report["pass_rate"])
     for r in report["results"]:
-        print(" ", r.get("conclusion"), "->", r["status"], "| 建议:", r["suggestion"])
-    assert report["valid"] == 1 and report["invalid"] == 1
+        _log(" ", r.get("conclusion"), "->", r["status"], "| 建议:", r["suggestion"])
+    if report["valid"] != 1 or report["invalid"] != 1:
+        raise RuntimeError("场景二核验结果不符合预期")
 
 
 if __name__ == "__main__":
     scenario_spec()
     scenario_medical()
-    print("\n两个领域示例均通过。")
+    _log("\n两个领域示例均通过。")
