@@ -29,7 +29,32 @@ class BaseResponseParser(ABC):
         encoding = self._extract_charset_from_content_type(content_type)
         if not encoding:
             encoding = 'utf-8'
-        return data.decode(encoding)
+        try:
+            return data.decode(encoding)
+        except LookupError:
+            # Some servers advertise unknown charsets (e.g. charset=utf8mb4).
+            # Fall back to UTF-8 only for genuinely unknown codec names; a
+            # known codec that fails to decode must still raise so callers do
+            # not silently receive replacement characters.
+            logger.warning(f"Unsupported charset {encoding!r}, falling back to utf-8")
+            return data.decode('utf-8')
+
+    @staticmethod
+    def _get_header(headers: Dict[str, Optional[str]], name: str, default: str = "") -> str:
+        """Look up an HTTP header case-insensitively, ignoring None values.
+
+        An exact match takes precedence over case variants; otherwise the first
+        matching entry in iteration order is returned.
+        """
+        if not headers:
+            return default
+        if name in headers and headers[name] is not None:
+            return headers[name]
+        lower_name = name.lower()
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == lower_name and value is not None:
+                return value
+        return default
 
     @staticmethod
     def _get_header(headers: Dict[str, Optional[str]], name: str, default: str = "") -> str:
