@@ -11,6 +11,7 @@ from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.runner.drunner.dmessage_queue.dsubscription.reply_topic_subscription import ReplyTopicSubscription
 from openjiuwen.core.runner.drunner.dmessage_queue.message import DmqRequestMessage, DMessageType
+from openjiuwen.core.runner.drunner.dmessage_queue.dsubscription.response_collector import DEFAULT_TTL, UNLIMITED_TTL
 from openjiuwen.core.runner.drunner.remote_client.remote_client import RemoteClient
 from openjiuwen.core.runner.drunner.remote_client.remote_client_config import RemoteClientConfig
 from openjiuwen.core.runner.runner_config import get_runner_config
@@ -59,13 +60,14 @@ class MqRemoteClient(RemoteClient):
         message_id = "_".join((filter(None, [session_id, str(uuid.uuid4())])))
         if timeout is None:
             timeout = get_runner_config().distributed_config.request_timeout
+        collector_ttl = UNLIMITED_TTL if timeout == 0 else timeout
         if timeout == 0:
             timeout = None
         logger.info(f"[MqRemoteClient] Invoke {self.remote_id} with message_id: {message_id}")
 
         # Register response collector
         collector = await self.system_reply_sub.register_collector(message_id=message_id, remote_id=self.remote_id,
-                                                                   ttl=timeout)
+                                                                   ttl=collector_ttl)
         logger.info(f"[MqRemoteClient] Register collector with message_id: {message_id}, remote_id: {self.remote_id}")
 
         # Build request message
@@ -87,29 +89,28 @@ class MqRemoteClient(RemoteClient):
             # Wait for response
             response = await collector.result()
             return response
-        except asyncio.CancelledError:
-            # Send STOP message when stream is cancelled
-            logger.info(f"[MQRemoteClient] Stream {message_id} cancelled, sending STOP")
-            await self._send_stop_message(message_id)
-            raise
-        except TimeoutError:
-            raise
-        except BaseError:
-            raise
-        except Exception as e:
-            raise
         finally:
-            await self.system_reply_sub.unregister_collector(message_id, self.remote_id)
+            # Any exit path (CancelledError, TimeoutError, BaseError, etc.)
+            # must notify the server so it does not keep an orphan task running.
+            # Mirror stream(): unregister_collector must run even if sending STOP
+            # raises a BaseException (e.g. CancelledError), otherwise the
+            # collector and its background TTL task leak.
+            try:
+                await self._send_stop_message(message_id)
+            finally:
+                await self.system_reply_sub.unregister_collector(message_id, self.remote_id)
 
     async def stream(self, inputs: Dict, timeout: float = None) -> AsyncGenerator:
         message_id = str(uuid.uuid4())
         if timeout is None:
             timeout = get_runner_config().distributed_config.request_timeout
+        collector_ttl = UNLIMITED_TTL if timeout == 0 else timeout
         if timeout == 0:
             timeout = None
         logger.info(f"[MQRemoteClient] Stream with message_id: {message_id}")
 
-        collector = await self.system_reply_sub.register_collector(message_id, self.remote_id, ttl=timeout)
+        collector = await self.system_reply_sub.register_collector(message_id, self.remote_id,
+                                                               ttl=collector_ttl, idle_ttl=True)
 
         request_msg = DmqRequestMessage(
             type=DMessageType.INPUT,
@@ -119,39 +120,54 @@ class MqRemoteClient(RemoteClient):
             receiver_id=self.remote_id,
             enable_stream=True,
             payload=inputs,
-            expire_at=time.time() + timeout if timeout else None,
+            # Stream lifetime is bounded by the client idle TTL plus a
+            # server-side idle timer (stream_idle_timeout), not by a total-
+            # duration expire_at: MqServerAdapter._handle_message schedules a
+            # one-shot _timeout_cancel from expire_at that would kill active
+            # long streams.
+            expire_at=None,
+            stream_idle_timeout=timeout,
         )
 
         logger.info(f"[MQRemoteClient] Publishing to topic: {self.topic}")
         await self.mq.produce_message(self.topic, request_msg)
 
+        stop_sent = False
+
+        async def _stop_once():
+            nonlocal stop_sent
+            if not stop_sent:
+                stop_sent = True
+                await self._send_stop_message(message_id)
+
         try:
             async for response in collector.stream():
                 yield response
-        except asyncio.CancelledError:
-            logger.info(f"[MQRemoteClient] Stream {message_id} cancelled, sending STOP")
-            await self._send_stop_message(message_id)
-            raise
-        except TimeoutError:
-            raise
-        except BaseError:
-            raise
-        except Exception as e:
-            raise
         finally:
-            await self.system_reply_sub.unregister_collector(message_id, self.remote_id)
+            # Every exit path (GeneratorExit from break/aclose, CancelledError,
+            # TimeoutError, BaseError, normal completion) must send at most one
+            # STOP so the server never leaves an orphan task running.
+            # unregister_collector must run even if STOP sending raises.
+            try:
+                await _stop_once()
+            finally:
+                await self.system_reply_sub.unregister_collector(message_id, self.remote_id)
 
     async def _send_stop_message(self, message_id: str):
-        """Send STOP message, message contains expiration time, no need to
-        send STOP on timeout, only when closed early"""
+        """Send STOP message to cancel the remote task when the client stops waiting."""
         try:
+            # STOP must not inherit request_timeout: request_timeout=0 means
+            # "unbounded wait", which would set expire_at=now and make the
+            # server discard the STOP as expired, leaving an orphan task.
+            # DEFAULT_TTL keeps the STOP valid long enough to reach the server
+            # without constraining the remote task's lifetime.
             stop_msg = DmqRequestMessage(
                 type=DMessageType.STOP,
                 payload={},
                 message_id=message_id,
                 sender_id=self.reply_topic,
                 receiver_id=self.remote_id,
-                expire_at=time.time() + get_runner_config().distributed_config.request_timeout,
+                expire_at=time.time() + DEFAULT_TTL,
             )
             await self.mq.produce_message(self.topic, stop_msg)
             logger.info(f"[MqRemoteClient] Sent STOP message for {message_id}")
