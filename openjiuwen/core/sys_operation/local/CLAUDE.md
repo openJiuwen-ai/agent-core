@@ -147,6 +147,7 @@ Non-background subprocesses use `stdin=DEVNULL`. Never set `stdin=None` (which i
 - A limit that cannot be applied fails the command. Never fall back to a weaker limit.
 - Report an exceeded limit only from OS events (`oom_kill`, Job notification), never from exit code 137.
 - Remove the cgroup before reaping the guardian, so that a failed close can be retried safely.
+- A command can create subgroups below its own cgroup. Membership and cleanup must cover all of them.
 
 `CodeOperation` does not use this path and is not limited.
 

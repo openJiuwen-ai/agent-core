@@ -136,12 +136,16 @@ time.sleep(30)
 @linux_only
 @needs_tree_limit
 @pytest.mark.asyncio
-async def test_stop_removes_members_that_left_the_process_group(session, tmp_path):
+@pytest.mark.parametrize("subgroup", ["", "/a/b"])
+async def test_stop_removes_members_that_left_the_process_group(session, tmp_path, subgroup):
     before = set(os.listdir(CGROUP_PARENT))
     pid_file = tmp_path / "pid"
     shell = _shell(tree_memory_bytes=100 * MIB)
+    # The command may also move itself into a group it creates below its own.
     result = await shell.execute_cmd(
-        f"setsid sh -c 'echo $$ > {pid_file}; exec sleep 60' >/dev/null 2>&1 & sleep 0.5")
+        f"g={CGROUP_PARENT}/$(grep -om1 'jw-shell-[^/]*' /proc/self/cgroup){subgroup}; mkdir -p $g; "
+        f"setsid sh -c 'echo $$ > $0/cgroup.procs && echo $$ > {pid_file}; exec sleep 60' $g >/dev/null 2>&1 & "
+        "sleep 0.5")
     assert result.data.exit_code == 0
     pid = int(pid_file.read_text())
     os.kill(pid, 0)

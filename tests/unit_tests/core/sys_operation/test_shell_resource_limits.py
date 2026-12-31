@@ -54,7 +54,7 @@ def cgroupfs(monkeypatch, tmp_path):
                 (path / name).write_text("")
 
         def rmdir(path):
-            if (path / "cgroup.procs").read_text().split():
+            if (path / "cgroup.procs").read_text().split() or any(item.is_dir() for item in path.iterdir()):
                 raise OSError(errno.EBUSY, "busy")
             for name in names:
                 (path / name).unlink()
@@ -124,6 +124,46 @@ def test_removal_kills_every_member_and_can_be_retried(cgroupfs, monkeypatch):
     group.kill_and_remove(timeout=1)
     group.kill_and_remove(timeout=1)
     assert not procs.parent.exists()
+
+
+def test_members_in_nested_groups_are_owned_and_removed(cgroupfs, monkeypatch):
+    group = cgroup_module.MemoryCgroup(str(cgroupfs(1)), MIB)
+    top = Path(group.procs_path).parent
+    nested = top / "a" / "b"
+    (top / "a").mkdir()
+    nested.mkdir()
+    (nested / "cgroup.procs").write_text("43\n")
+    assert group.members() == {43}
+
+    kill = Mock(side_effect=lambda pid, sig: (nested / "cgroup.procs").write_text(""))
+    monkeypatch.setattr(cgroup_module.os, "kill", kill)
+    group.kill_and_remove(timeout=1)
+    kill.assert_called_once_with(43, 9)
+    assert not top.exists()
+
+
+@pytest.mark.parametrize("code, ignored", [
+    (errno.ENODEV, True), (errno.EOPNOTSUPP, True), (errno.EACCES, False),
+])
+def test_only_removed_or_threaded_nested_groups_are_skipped(cgroupfs, monkeypatch, code, ignored):
+    group = cgroup_module.MemoryCgroup(str(cgroupfs(2)), MIB)
+    procs = Path(group.procs_path)
+    procs.write_text("41\n")
+    nested = procs.parent / "sub"
+    nested.mkdir()
+    real_read = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path == nested / "cgroup.procs":
+            raise OSError(code, "nested")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    if ignored:
+        assert group.members() == {41}
+    else:
+        with pytest.raises(OSError, match="nested"):
+            group.members()
 
 
 def test_group_removed_by_others_counts_as_empty_and_closed(cgroupfs):
@@ -377,3 +417,13 @@ async def test_notice_reaches_a_result_rendered_after_handoff():
     assert run.result_output() == ("", "notice")
     run.discard_foreground_output()
     assert run.excerpt()[0] == "notice"
+
+
+@pytest.mark.asyncio
+async def test_notice_that_drops_earlier_output_marks_the_tail_truncated():
+    run = ManagedShellRun(10)
+    run.append_stderr("12345")
+    run.append_stderr("67890")
+    assert run.excerpt() == ("1234567890", False)
+    run.append_stderr("x")
+    assert run.excerpt() == ("234567890x", True)

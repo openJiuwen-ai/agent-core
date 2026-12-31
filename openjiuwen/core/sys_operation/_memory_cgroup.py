@@ -72,10 +72,28 @@ class MemoryCgroup:
                 self._removed = True
         return ""
 
+    def _subgroups(self) -> list[Path]:
+        """Return the groups the command created below its own, deepest first."""
+        def fail_unless_removed(exc: OSError) -> None:
+            # An unreadable group must not be mistaken for an empty one.
+            if not isinstance(exc, FileNotFoundError):
+                raise exc
+
+        walk = os.walk(self._path, topdown=False, onerror=fail_unless_removed)
+        return [Path(path) for path, _, _ in walk if path != str(self._path)]
+
     def members(self) -> set[int]:
-        """Return live members, including those that left the shell's process group."""
+        """Return live members, including those that left the shell's process group or moved to a subgroup."""
+        pids = self._read("cgroup.procs").split()
+        for group in self._subgroups():
+            try:
+                pids += (group / "cgroup.procs").read_text(encoding="ascii").split()
+            except OSError as exc:
+                # The group was just removed, or is a v2 threaded group, whose processes an ancestor lists.
+                if exc.errno not in (errno.ENOENT, errno.ENODEV, errno.EOPNOTSUPP):
+                    raise
         # Members outside this PID namespace are reported as 0 and cannot be signalled.
-        return {int(pid) for pid in self._read("cgroup.procs").split()} - {0}
+        return {int(pid) for pid in pids} - {0}
 
     def oom_killed(self) -> bool:
         """Return whether the kernel killed a member; the answer survives removal.
@@ -91,7 +109,7 @@ class MemoryCgroup:
         return self._oom_killed
 
     def kill_and_remove(self, *, timeout: float) -> None:
-        """Kill remaining members and remove the group; raise so the caller can retry."""
+        """Kill remaining members and remove the group with its subgroups; raise so the caller can retry."""
         if self._removed:
             return
         self.oom_killed()
@@ -104,11 +122,15 @@ class MemoryCgroup:
                 except ProcessLookupError:
                     continue
             try:
+                for group in self._subgroups():
+                    group.rmdir()
                 self._path.rmdir()
             except FileNotFoundError:
-                break
+                if not self._path.exists():
+                    break
             except OSError as exc:
-                if exc.errno != errno.EBUSY:
+                # A member is still exiting, or a subgroup was created after the listing.
+                if exc.errno not in (errno.EBUSY, errno.ENOTEMPTY):
                     raise
                 if time.monotonic() >= deadline:
                     raise TimeoutError("shell memory cgroup still has active processes") from exc
