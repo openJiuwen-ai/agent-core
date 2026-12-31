@@ -133,7 +133,7 @@ RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 
 
 ### 6.2 文档与交付同步
 
-进度、负责人和原验收编号由 [既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
+进度、负责人和原验收编号由 [既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-execution-and-confirmation) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
 
 ## 7. 兼容与迁移
 
@@ -167,7 +167,7 @@ RequestInput 和 ConfirmReply 是入口数据，PermissionResponse 的选择与 
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-05、PA-09 及 [F_05_execution-entries](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md)、[F_24_permission-confirmation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md)，仅校准已有专题的管理阶段。PA-05 已有完成记录，F_24 对应的 PA-09 仍在进行中；员工权限与确认恢复的真实宿主身份、投递及重启验收尚未关闭，不能把已完成的入口子范围替代整份 D 的交付确认。
+依据用户本次授权，核对[既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-execution-and-confirmation)中的 PA-05、PA-09 及 [F_05_execution-entries](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_05_execution-entries.md)、[F_24_permission-confirmation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_24_permission-confirmation.md)，仅校准已有专题的管理阶段。PA-05 已有完成记录，F_24 对应的 PA-09 仍在进行中；员工权限与确认恢复的真实宿主身份、投递及重启验收尚未关闭，不能把已完成的入口子范围替代整份 D 的交付确认。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 

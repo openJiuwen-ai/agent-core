@@ -285,6 +285,8 @@ def prepare_metadata(
         data.setdefault("files", [])
         list_value(data["modules"], doc.path, "modules")
         list_value(data["files"], doc.path, "files")
+        if doc.section == "development-plans":
+            list_value(data.get("designs"), doc.path, "designs")
     if doc.section in ("features", "feature-impl", "bugfix"):
         if "designs" not in data:
             data["designs"] = None

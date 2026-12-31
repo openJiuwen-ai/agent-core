@@ -66,6 +66,7 @@ author_pending: true
 modules: []
 files: []
 designs: []
+design_note: 〈尚无独立设计时说明原因，已关联设计时删除此行〉
 ---
 
 # 〈模块或产品名称〉特性开发计划

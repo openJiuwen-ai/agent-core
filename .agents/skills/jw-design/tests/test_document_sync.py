@@ -1650,6 +1650,19 @@ def test_new_development_plans_template_path(sync_module, tmp_path, name):
             sync_module.prepare_metadata(doc, None, None, False, preview=True)
 
 
+@pytest.mark.parametrize("designs", ["D-01", {"id": "D-01"}, ["D-01", 2]])
+def test_plan_rejects_malformed_designs_before_writing(sync_module, tmp_path, designs):
+    name = "P_20261223_1030_local-plan"
+    fields = {"id": name, "type": "P", "author_pending": True, "designs": designs}
+    text = "---\n" + yaml.safe_dump(fields) + "---\n# Plan\n"
+    path = write_doc(tmp_path, f"development-plans/{name}.md", text)
+    with pytest.raises(ValueError, match="designs must be a list of strings or null"):
+        sync_module.synchronize(tmp_path, document_identity(sync_module, "Writer"), path)
+    assert path.read_text(encoding="utf-8") == text
+    assert not (path.parent / "INDEX.md").exists()
+    assert not (tmp_path / "INDEX.md").exists()
+
+
 def test_development_plans_historic_precision(sync_module, tmp_path):
     path = write_doc(tmp_path, "development-plans/P_historical.md", "---\nid: old\ntype: P\n---\n# History\n")
     doc = sync_module.read_document(path, tmp_path)
