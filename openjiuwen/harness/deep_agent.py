@@ -129,7 +129,9 @@ from openjiuwen.harness.schema.config import (
     DeepAgentConfig,
     resolve_inner_react_max_iterations,
 )
-from openjiuwen.core.single_agent.tool_runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.single_agent.tool_runtime import (
+    CancelResult, TaskSnapshot, TaskStateCallback, ToolRuntime, ToolTaskCompleted,
+)
 from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
@@ -5417,6 +5419,45 @@ class DeepAgent(BaseAgent):
                 get_agent_runtime().unbind(sid, self)
                 raise
 
+    def set_background_task_state_callback(
+        self, callback: TaskStateCallback | None, *, allow_manual: bool = False,
+    ) -> None:
+        """Observe shell state separately from model notices on a started interaction."""
+        if self._background_notices is not None:
+            self._background_notices.runtime.set_task_state_callback(callback, allow_manual=allow_manual)
+
+    def has_background_work(self) -> bool:
+        """Keep an idle host alive while a detached command or its notification is pending."""
+        notices = self._background_notices
+        return notices is not None and (notices.has_pending() or notices.runtime.has_detached_work(notices.session_id))
+
+    def list_background_tasks(self) -> TaskSnapshot:
+        """Read this interaction without opening an output stream or starting a turn."""
+        notices = self._background_notices
+        return notices.runtime.list_tasks(notices.session_id) if notices else TaskSnapshot((), ())
+
+    async def move_to_background(
+        self, turn_id: str, tool_call_ids: list[str],
+    ) -> dict[str, tuple[str, str | None]]:
+        """Offer a manual handoff to the current turn's running shell commands."""
+        notices = self._background_notices
+        if notices is None or notices.turn is None or notices.turn.turn_id != turn_id:
+            return {key: ("unavailable", None) for key in tool_call_ids}
+        return await notices.runtime.request_background(notices.session_id, turn_id, tool_call_ids)
+
+    async def cancel_background_task(self, task_id: str) -> CancelResult:
+        """Stop one owned task, without interrupting its originating conversation."""
+        notices = self._background_notices
+        job = notices.runtime.get_task(task_id) if notices else None
+        if notices is None or job is None or job.session_id != notices.session_id:
+            return "not_found"
+        return await notices.runtime.cancel_task(task_id)
+
+    def remove_background_task(self, task_id: str) -> bool:
+        """Remove a finished record from this interaction without consuming its notice."""
+        notices = self._background_notices
+        return notices is not None and notices.runtime.remove_finished_task(notices.session_id, task_id)
+
     def set_background_turn_wakeup_callback(self, callback: Callable[[str], None] | None) -> None:
         """For single-request hosts, request a fresh reader rather than reusing an old one."""
         self._background_turn_wakeup = callback
@@ -5542,6 +5583,7 @@ class DeepAgent(BaseAgent):
         if notices is not None:
             notices.close()
             notices.runtime.set_task_completed_callback(None)
+            notices.runtime.set_task_state_callback(None)
             self._react_agent.background_notices = None
             self._react_agent.ability_manager.attach_tool_runtime(None)
         execution = self._interaction_trajectory_execution

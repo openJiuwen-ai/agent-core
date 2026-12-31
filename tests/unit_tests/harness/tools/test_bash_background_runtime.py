@@ -19,17 +19,21 @@ import pytest_asyncio
 
 from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
 from openjiuwen.core.foundation.llm import ToolCall
+from openjiuwen.core.foundation.tool import ToolExposure
 from openjiuwen.core.foundation.tool.execution_context import bind_tool_execution_context
 from openjiuwen.core.single_agent.tool_runtime import ToolRuntime
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import AbilityManager, create_agent_session
 from openjiuwen.core.single_agent.agent_callback_manager import AgentCallbackManager
+from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
 from openjiuwen.core.sys_operation import _process_owner, shell_process_registry
 from openjiuwen.core.sys_operation.local import shell_operation
 from openjiuwen.core.sys_operation.local.process_launcher import bind_process_launcher
 from openjiuwen.core.sys_operation.managed_shell import ManagedShellRun
+from openjiuwen.harness.rails.progressive_tool_rail import ProgressiveToolRail
+from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.tools.shell.bash._tool import BashTool
 from openjiuwen.harness.tools.shell.powershell._tool import PowerShellTool
 
@@ -67,12 +71,12 @@ async def background_call(monkeypatch, tmp_path, request):
     assert ToolRuntime._foreground_wait(tool, policy, {}) == 60
     assert ToolRuntime._foreground_wait(tool, policy.model_copy(update={"allow_auto_background": False}), {}) is None
     manager.add_ability(tool.card, tool)
-    agent = SimpleNamespace(agent_callback_manager=AgentCallbackManager(sid))
+    agent = SimpleNamespace(agent_callback_manager=AgentCallbackManager(sid), ability_manager=manager)
 
     call_count = 0
 
     async def call(script, *, timeout=10, background=True, auto_after_ms=None,
-                   background_key="run_in_background", allow_launch=True):
+                   background_key="run_in_background", allow_launch=True, call_id="call-1", deferred=False):
         nonlocal call_count
         call_count += 1
         tool.card.background.auto_background_after_ms = auto_after_ms
@@ -86,11 +90,19 @@ async def background_call(monkeypatch, tmp_path, request):
             inputs["shell_type"] = "cmd" if os.name == "nt" else "sh"
         if background is not None:
             inputs[background_key] = background
-        request = ToolCall(id="call-1", type="function", name=tool.card.name, arguments=json.dumps(inputs))
+        name = tool.card.name
+        if deferred:
+            monkeypatch.setattr(tool.card, "exposure", ToolExposure.DEFERRED)
+            rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+            rail.init(agent)
+            request.addfinalizer(lambda: rail.uninit(agent))
+            await rail._search_tools(name, session=session)
+            name, inputs = "tool_call", {"name": name, "args": inputs}
+        tool_call = ToolCall(id=call_id, type="function", name=name, arguments=json.dumps(inputs))
         ctx = AgentCallbackContext(
             agent=agent, extra={"origin_turn_id": "turn-1", "_allow_background_launch": allow_launch},
         )
-        [result] = await manager.execute(ctx, request, session, parallel_tool_calls=False)
+        [result] = await manager.execute(ctx, tool_call, session, parallel_tool_calls=False)
         return result
 
     try:
@@ -98,6 +110,33 @@ async def background_call(monkeypatch, tmp_path, request):
     finally:
         await runtime.terminate_session(sid)
         manager.remove_ability(tool.card.name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background_call,script,written", [
+    ("bash", "import os, time\nwhile not os.path.exists('release'): time.sleep(0.02)\nprint('done')", True),
+    ("bash", "import time; time.sleep(30)", False),
+], indirect=["background_call"])
+async def test_deferred_shell_receipt_survives_wrapper(background_call, script, written, tmp_path):
+    runtime, call, sid, _ = background_call
+    notices = BackgroundNoticeArbiter(sid, runtime)
+    turn = notices.begin_turn("turn-1")
+    completed = asyncio.Queue()
+    runtime.set_task_completed_callback(completed.put_nowait)
+    _, message = await call(script, deferred=True)
+    assert message.metadata.get("background_pending"), message.content
+    [pending] = runtime.unwritten_receipts(sid, turn.turn_id)
+    assert message.tool_call_id == "call-1" and pending.tool_call_id == "call-1:target"
+    assert pending.task_id in message.content
+    context = SimpleNamespace(get_messages=lambda: [message] if written else [])
+    await notices.settle_receipts(turn, context, discard_missing=True)
+    if not written:
+        assert not runtime.list_running_tasks(sid) and completed.empty()
+        return
+    (tmp_path / "release").touch()
+    event = await asyncio.wait_for(completed.get(), 5)
+    assert event.task_id == pending.task_id and event.status == "completed"
+    assert event.output_excerpt.strip() == "done" and completed.empty()
 
 
 @pytest.mark.asyncio
@@ -235,7 +274,7 @@ print('y' * 75000 + 'stderr-tail', file=sys.stderr, flush=True)
 
 
 @pytest.mark.asyncio
-async def test_denial_capacity_and_silent_cancellation(background_call, tmp_path):
+async def test_denial_capacity_and_cancellation_before_receipt(background_call, tmp_path):
     runtime, call, sid, check = background_call
     completed = asyncio.Queue()
     runtime.set_task_completed_callback(completed.put_nowait)
@@ -263,7 +302,10 @@ async def test_denial_capacity_and_silent_cancellation(background_call, tmp_path
 
     assert await runtime.cancel_task(task_id) == "cancelled"
     assert await runtime.cancel_task(task_id) == "already_terminal"
+    assert completed.empty()
     runtime.mark_receipt_written(task_id)
+    event = await asyncio.wait_for(completed.get(), 2)
+    assert event.task_id == task_id and event.status == "cancelled"
     assert not runtime.list_running_tasks(sid) and completed.empty()
 
     result, _ = await call(script)
@@ -358,6 +400,159 @@ def shell_launcher(request):
 
 @pytest.mark.usefixtures("shell_launcher")
 @pytest.mark.asyncio
+@pytest.mark.parametrize("background_call", ["bash", "powershell"], indirect=True)
+async def test_manual_background_keeps_process_and_removal_does_not_ack_notice(background_call, tmp_path, request):
+    runtime, call, sid, _ = background_call
+    notices = asyncio.Queue()
+    updates = asyncio.Queue()
+    runtime.set_task_completed_callback(notices.put_nowait)
+    runtime.set_task_state_callback(updates.put_nowait, allow_manual=True)
+    command = """
+from pathlib import Path
+import os, time
+print(f'before:{os.getpid()}', flush=True)
+with Path('pids').open('a') as log:
+    log.write(str(os.getpid()) + '\\n')
+while not Path('release').exists():
+    time.sleep(0.02)
+print(f'after:{os.getpid()}')
+"""
+    if request.node.callspec.params["background_call"] == "powershell":
+        command = """
+Add-Content -Path 'pids' -Value $PID
+Write-Output "before:$PID"
+while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 20 }
+Write-Output "after:$PID"
+"""
+    async with asyncio.timeout(15):
+        job = asyncio.create_task(call(command, background=False, auto_after_ms=None))
+        ready = await updates.get()
+        assert ready.kind == "candidate"
+        assert vars(ready) == {"kind": "candidate"}
+        [candidate] = runtime.list_tasks(sid).candidates
+        assert candidate.tool_call_id == "call-1"
+        assert not runtime.list_tasks(sid).tasks
+        while not (tmp_path / "pids").exists():
+            await asyncio.sleep(0.01)
+        assert await runtime.request_background(sid, "old", ["call-1"]) == {"call-1": ("unavailable", None)}
+        assert await runtime.request_background("other", "turn-1", ["call-1"]) == {"call-1": ("unavailable", None)}
+        first, again = await asyncio.gather(*(
+            runtime.request_background(sid, "turn-1", ["call-1"]) for _ in range(2)
+        ))
+        result, receipt = await job
+        task_id = result.data["background_task_id"]
+        assert receipt.tool_call_id == "call-1"
+        assert first == again == {"call-1": ("backgrounded", task_id)}
+        assert (await updates.get()).kind == "withdrawn"
+        assert vars(await updates.get()) == {"kind": "task"}
+        [launched] = runtime.list_tasks(sid).tasks
+        assert launched.started_at and launched.elapsed_ms > 0
+        assert launched.command and launched.task_id == task_id
+        assert not runtime.remove_finished_task(sid, task_id)
+        assert not runtime.remove_finished_task(sid, "missing")
+        assert updates.empty()
+        assert not runtime.list_tasks(sid).candidates
+        assert await runtime.request_background(sid, "turn-1", ["call-1"]) == {
+            "call-1": ("already_backgrounded", task_id)
+        }
+        await runtime.abort_turn(sid)
+        (tmp_path / "release").touch()
+        assert vars(await updates.get()) == {"kind": "task"}
+        [done] = runtime.list_tasks(sid).tasks
+        [pid] = (tmp_path / "pids").read_text().splitlines()
+        assert done.status == "completed" and done.elapsed_ms >= launched.elapsed_ms
+        assert done.started_at == launched.started_at
+        assert f"before:{pid}" in done.output_excerpt and f"after:{pid}" in done.output_excerpt
+        assert notices.empty() and runtime.list_tasks(sid).tasks == (done,)
+        assert "revision" not in vars(done) and "revision" not in vars(runtime.list_tasks(sid))
+        assert not runtime.remove_finished_task("other", task_id)
+        assert runtime.list_tasks(sid).tasks == (done,) and updates.empty()
+        assert runtime.remove_finished_task(sid, task_id)
+        assert (await updates.get()).kind == "removed"
+        assert not runtime.remove_finished_task(sid, task_id)
+        assert not runtime.list_tasks(sid).tasks
+        runtime.mark_receipt_written(task_id)
+        assert await notices.get() == done
+        assert not runtime.list_tasks(sid).tasks and updates.empty() and notices.empty()
+
+
+@pytest.mark.asyncio
+async def test_remove_finished_task_preserves_other_records_and_notices(background_call):
+    runtime, call, sid, _ = background_call
+    notices = asyncio.Queue()
+    runtime.set_task_completed_callback(notices.put_nowait)
+    async with asyncio.timeout(15):
+        for key, script in (("a", "print('first')"), ("b", "raise SystemExit(1)")):
+            result, _ = await call(script, call_id=key)
+            await runtime.wait(result.data["background_task_id"])
+        first, second = runtime.list_tasks(sid).tasks
+        assert (first.status, second.status) == ("completed", "failed")
+        assert runtime.remove_finished_task(sid, second.task_id)
+        assert runtime.list_tasks(sid).tasks == (first,)
+        for event in (first, second):
+            runtime.mark_receipt_written(event.task_id)
+            assert await notices.get() == event
+        assert runtime.list_tasks(sid).tasks == (first,) and notices.empty()
+
+
+@pytest.mark.asyncio
+async def test_manual_cancel_without_receipt_leaves_other_call_running(background_call, tmp_path):
+    runtime, call, sid, _ = background_call
+    notices, updates = asyncio.Queue(), asyncio.Queue()
+    runtime.set_task_completed_callback(notices.put_nowait)
+    runtime.set_task_state_callback(updates.put_nowait, allow_manual=True)
+    script = "import time; time.sleep(25)"
+    async with asyncio.timeout(12):
+        calls = [asyncio.create_task(call(script, background=False, call_id=key)) for key in ("a", "b")]
+        assert [(await updates.get()).kind for _ in calls] == ["candidate", "candidate"]
+        assert {task.tool_call_id for task in runtime.list_tasks(sid).candidates} == {"a", "b"}
+        statuses = await runtime.request_background(sid, "turn-1", ["a", "b"])
+        assert sorted(item[0] for item in statuses.values()) == ["at_capacity", "backgrounded"]
+        chosen, other = sorted(statuses, key=lambda k: statuses[k][0], reverse=True)
+        first_id = statuses[chosen][1]
+        assert await runtime.cancel_task(first_id) == "cancelled"
+        assert await runtime.cancel_task(first_id) == "already_terminal"
+        assert runtime.list_tasks(sid).tasks[0].status == "cancelled"
+        assert runtime.list_tasks(sid).candidates[0].tool_call_id == other
+        statuses = await runtime.request_background(sid, "turn-1", [other])
+        await asyncio.gather(*calls)
+        assert runtime.remove_finished_task(sid, first_id)
+        [running] = runtime.list_tasks(sid).tasks
+        assert statuses[other] == ("backgrounded", running.task_id)
+        await runtime.terminate_session(sid)
+        assert not runtime.list_tasks(sid).tasks and notices.empty()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_final_cleanup_preserves_natural_completion(background_call, monkeypatch):
+    runtime, call, sid, _ = background_call
+    notices = asyncio.Queue()
+    runtime.set_task_completed_callback(notices.put_nowait)
+    exited, release = asyncio.Event(), asyncio.Event()
+    collect = ManagedShellRun.collect
+
+    async def pause_after_exit(shell, process, encoding):
+        await collect(shell, process, encoding)
+        exited.set()
+        await release.wait()
+
+    monkeypatch.setattr(ManagedShellRun, "collect", pause_after_exit)
+    async with asyncio.timeout(10):
+        result, _ = await call("print('finished')")
+        task_id = result.data["background_task_id"]
+        runtime.mark_receipt_written(task_id)
+        await exited.wait()
+        cancel = asyncio.create_task(runtime.cancel_task(task_id))
+        await asyncio.sleep(0)
+        assert not cancel.done()
+        release.set()
+        assert await cancel == "already_terminal"
+        event = await notices.get()
+        assert event.status == "completed" and event.exit_code == 0
+        assert runtime.list_tasks(sid).tasks == (event,)
+
+
+@pytest.mark.asyncio
 async def test_automatic_handoff_preserves_pid_and_output(background_call, tmp_path):
     runtime, call, sid, _ = background_call
     completed = asyncio.Queue()
@@ -408,19 +603,21 @@ async def test_hard_deadline_precedes_or_ties_handoff(background_call, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("auto_after_ms", [None, 400])
-async def test_hard_timeout_reports_after_output_and_cleanup(background_call, auto_after_ms):
+@pytest.mark.parametrize("handoff", ["explicit", "auto"])
+async def test_hard_timeout_reports_after_output_and_cleanup(background_call, handoff):
     runtime, call, sid, _ = background_call
     completed = asyncio.Queue()
     runtime.set_task_completed_callback(completed.put_nowait)
-    result, _ = await call(
+    job = asyncio.create_task(call(
         "import time; print('before-timeout', flush=True); time.sleep(30)",
-        timeout=2, background=auto_after_ms is None, auto_after_ms=auto_after_ms,
-    )
+        timeout=2, background=handoff == "explicit", auto_after_ms=400 if handoff == "auto" else None,
+    ))
+    result, _ = await job
     runtime.mark_receipt_written(result.data["background_task_id"])
     event = await asyncio.wait_for(completed.get(), 8)
     assert event.status == "timed_out" and event.exit_code is not None
     assert "before-timeout" in event.output_excerpt and not runtime.list_running_tasks(sid)
+    assert runtime.list_tasks(sid).tasks == (event,)
 
 
 @pytest.mark.asyncio
@@ -516,6 +713,8 @@ async def test_powershell_background_stops_process_tree(background_call, tmp_pat
         assert "execution timeout" in event.error and "child-started" in event.output_excerpt
     elif stop == "cancel":
         assert await runtime.cancel_task(task_id) == "cancelled"
+        event = await asyncio.wait_for(completed.get(), 2)
+        assert event.task_id == task_id and event.status == "cancelled"
     else:
         await runtime.terminate_session(sid)
         assert runtime.get_task(task_id) is None

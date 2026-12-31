@@ -2593,6 +2593,16 @@ class AbilityManager:
             content=self._render_tool_result(tool, tool_call, result),
             tool_call_id=tool_call.id,
         )
+        extra = getattr(callback_context, "extra", None)
+        if extra is not None:
+            receipt = extra.pop("_relayed_background_receipt", None)
+            if receipt is not None and receipt[0] is result:
+                _, target_call_id, launch = receipt
+                tool_message.metadata = {
+                    "background_pending": True,
+                    "background_task_id": launch.task_id,
+                    "background_target_call_id": target_call_id,
+                }
 
         return result, tool_message
 
