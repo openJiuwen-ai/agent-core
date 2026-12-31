@@ -31,6 +31,20 @@ class Condition(AtomicNode):
     def trace_info(self, session: BaseSession = None):
         return ""
 
+    def referenced_expressions(self) -> list[str]:
+        """Return `${...}` reference expressions declared in this condition's input schema."""
+        refs: list[str] = []
+        stack = [self._input_schema]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                refs.append(item)
+            elif isinstance(item, dict):
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+        return refs
+
 
 class FuncCondition(Condition):
     def __init__(self, func: Callable[[], bool]):

@@ -37,6 +37,10 @@ class Branch:
     def trace_info(self, session: BaseSession) -> str:
         return self._condition.trace_info(session)
 
+    def referenced_expressions(self) -> list[str]:
+        """Return `${...}` reference expressions used by this branch condition."""
+        return self._condition.referenced_expressions()
+
 
 class BranchRouter:
     def __init__(self, report_trace: bool = False):
@@ -79,6 +83,13 @@ class BranchRouter:
             if branch.target:
                 targets.update(branch.target)
         return targets
+
+    def referenced_expressions(self) -> list[str]:
+        """Return all `${...}` reference expressions used across all branches."""
+        refs: list[str] = []
+        for branch in self._branches:
+            refs.extend(branch.referenced_expressions())
+        return refs
 
     def set_session(self, session: Union[Session, BaseSession]):
         if isinstance(session, Session):
