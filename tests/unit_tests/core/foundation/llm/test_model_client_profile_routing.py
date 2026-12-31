@@ -5,22 +5,22 @@ from unittest.mock import patch
 
 from openjiuwen.core.foundation.llm import Model
 from openjiuwen.core.foundation.llm.model_clients import create_model_client
-from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
-    DEFAULT_OPENAI_ACCOUNT_BASE_URL,
-    OpenAIAccountModelClient,
-)
 from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient
 from openjiuwen.core.foundation.llm.model_clients.intelli_router_model_client import (
     IntelliRouterModelClient,
     _router_cache,
+)
+from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
+    DEFAULT_OPENAI_ACCOUNT_BASE_URL,
+    OpenAIAccountModelClient,
 )
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import (
     IntelliRouterConfig,
     IntelliRouterDeploymentConfig,
-    LLMAuthMode,
     LLMApiMode,
+    LLMAuthMode,
     ModelClientConfig,
     ModelRequestConfig,
     ProviderType,
@@ -74,6 +74,37 @@ def test_ascend_affinity_provider_normalizes_kv_extension_defaults():
     assert normalized.endpoint_profile == "openai_compatible"
     assert normalized.extensions.kv_cache.mode == "affinity"
     assert normalized.legacy_client_provider == ProviderType.AscendAffinity.value
+
+
+def test_inference_affinity_provider_normalizes_without_extensions():
+    # Regression: the InferenceAffinity alias used to inject
+    # extensions.kv_cache.mode="release", which the schema's Literal rejects,
+    # so the default (no-extensions) path always failed normalization.
+    config = ModelClientConfig(
+        client_provider="InferenceAffinity",
+        api_key="sk-test",
+        api_base="https://example.test",
+    )
+
+    normalized = normalize_model_client_config(config)
+
+    assert normalized.client_provider == ProviderType.OpenAI.value
+    assert normalized.endpoint_profile == "openai_compatible"
+    assert normalized.extensions.kv_cache.mode == "none"
+    assert normalized.legacy_client_provider == ProviderType.InferenceAffinity.value
+
+
+def test_inference_affinity_alias_keeps_explicit_kv_extension():
+    config = ModelClientConfig(
+        client_provider="InferenceAffinity",
+        api_key="sk-test",
+        api_base="https://example.test",
+        extensions={"kv_cache": {"mode": "affinity"}},
+    )
+
+    normalized = normalize_model_client_config(config)
+
+    assert normalized.extensions.kv_cache.mode == "affinity"
 
 
 def test_legacy_alias_does_not_override_explicit_auth_or_extensions():
