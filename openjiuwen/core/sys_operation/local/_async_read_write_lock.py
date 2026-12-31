@@ -3,125 +3,107 @@
 
 import asyncio
 import pathlib
-import sqlite3
-from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Literal
+from functools import partial
+from typing import Callable, Literal
 
-try:
-    from filelock import AsyncReadWriteLock, ReadWriteLock, Timeout as FileLockTimeout
-except ImportError:
-    from filelock import FileLock, Timeout as FileLockTimeout
-
-    AsyncReadWriteLock = None  # type: ignore[assignment]
-    ReadWriteLock = None  # type: ignore[assignment]
+from filelock import ReadWriteLock, Timeout as FileLockTimeout
 
 
-if AsyncReadWriteLock is not None and ReadWriteLock is not None:
-    class _ManagedReadWriteLock(ReadWriteLock):
-        """Expose lifecycle management for filelock's singleton registry."""
+class _ManagedReadWriteLock(ReadWriteLock):
+    """Expose lifecycle management for filelock's per-class singleton registry."""
 
-        # filelock renamed the keyword-only part of this hook in 3.30.0, so it
-        # is forwarded untouched rather than named again here.
-        def _configure_and_begin(self, mode: Literal["read", "write"], timeout: float, **kwargs: Any) -> None:
-            try:
-                super()._configure_and_begin(mode, timeout, **kwargs)
-            except sqlite3.OperationalError as exc:
-                if mode != "read" or "no such table: sqlite_schema" not in str(exc).lower():
-                    raise
-                self._con.execute("SELECT name FROM sqlite_master LIMIT 1;").close()
-
-        # Registry location differs by filelock version:
-        #  - >=3.30.0: the metaclass __init__ gives every class its own
-        #    _instances, so the live entry sits on the instance's own class.
-        #  - 3.25-3.29: _instances is defined once on the base ReadWriteLock
-        #    and subclasses inherit it, so the entry sits on the base class.
-        # Look the registry up on the instance's class, falling back to the
-        # base class. All reads go via the public __dict__ dunder, which keeps
-        # this new code G.CLS.11 clean.
-        @staticmethod
-        def evict_singleton(lock_file: str, expected: ReadWriteLock) -> None:
+    # filelock >= 4.3 gives every subclass its own ``_instances`` registry in
+    # ``__init_subclass__``, so the live entry always sits on this class. The
+    # registry key is the canonical path the instance recorded at construction,
+    # which is the same value ``ReadWriteLockMeta.__call__`` filed it under. The
+    # registry is reached through the public __dict__ dunder, which keeps this
+    # new code G.CLS.11 clean.
+    # ``evict_singleton`` runs on the release and cleanup paths, so a filelock
+    # build that lays these private names out differently degrades to a no-op
+    # instead of raising and skipping ``lock.close()``.
+    @staticmethod
+    def evict_singleton(expected: ReadWriteLock) -> None:
+        inst_dict = type(expected).__dict__
+        if "_instances" not in inst_dict:
+            # filelock 3.25 - 3.29 keep the registry on the base class.
+            inst_dict = ReadWriteLock.__dict__
+        registry_lock = inst_dict.get("_instances_lock")
+        registry = inst_dict.get("_instances")
+        if registry_lock is None or registry is None:
+            return
+        expected_dict = expected.__dict__
+        if "_canonical_path" not in expected_dict:
+            lock_file = getattr(expected, "lock_file", None)
+            if lock_file is None:
+                return
             normalized_path = pathlib.Path(lock_file).resolve()
-            inst_dict = type(expected).__dict__
-            if "_instances" not in inst_dict:
-                inst_dict = ReadWriteLock.__dict__
-            with inst_dict["_instances_lock"]:
-                if inst_dict["_instances"].get(normalized_path) is expected:
-                    inst_dict["_instances"].pop(normalized_path, None)
+        else:
+            normalized_path = expected_dict["_canonical_path"]
+        with registry_lock:
+            if registry.get(normalized_path) is expected:
+                registry.pop(normalized_path, None)
 
 
-    class _ManagedAsyncReadWriteLock(AsyncReadWriteLock):
-        """Swap the inner lock for the compat subclass on openjiuwen's own instances.
+class _ManagedAsyncReadWriteLock:
+    """Run one synchronous filelock ``ReadWriteLock`` on a single dedicated thread.
 
-        filelock 3.30.0+ builds the inner lock inside ``AsyncReadWriteLock.__init__``
-        via the module-global ``ReadWriteLock`` name, so the base-class instance it
-        creates bypasses the ``sqlite_schema`` fallback in ``_ManagedReadWriteLock``.
-        Instead of rewriting that process-wide module name (which would silently apply
-        the compat semantics to unrelated third-party ``AsyncReadWriteLock`` users and
-        fork the per-path singleton registry), swap only this instance's inner lock.
-        """
+    filelock 4.x binds the owner of its *async* read/write locks to the ``asyncio``
+    task that acquired them, and a release from any other task raises
+    ``RuntimeError``. ``HybridAsyncReadWriteLock`` deliberately shares one
+    cross-process hold between every reader task of the process, so the task that
+    takes the hold is not guaranteed to be the one releasing it. The synchronous
+    ``ReadWriteLock`` tracks its owner per *thread* instead, and routing every
+    call through one single-worker executor keeps acquire and release on that
+    thread while the event loop stays free.
 
-        def __init__(
-            self,
-            lock_file,
-            timeout: float = -1,
-            *,
-            blocking: bool = True,
-            is_singleton: bool = True,
-            loop=None,
-            executor=None,
-        ) -> None:
-            # super() builds a throwaway base lock with is_singleton=False, which the
-            # metaclass returns without touching the singleton registry; discard it so
-            # only the compat instance (carrying the real is_singleton) stays live.
-            # ``_lock`` is a protected member of the parent adapter, so it is read and
-            # written via the public __dict__ dunder to stay G.CLS.11 clean.
-            super().__init__(lock_file, timeout, blocking=blocking, is_singleton=False, loop=loop, executor=executor)
-            inst = self.__dict__
-            throwaway = inst["_lock"]
-            inst["_lock"] = _ManagedReadWriteLock(lock_file, timeout, blocking=blocking, is_singleton=is_singleton)
-            throwaway.close()
+    Args:
+        lock_file: Path of the SQLite database backing the lock.
+        timeout: Default wait in seconds passed through to the inner lock.
+        is_singleton: Whether filelock may reuse the instance for this path.
+        executor: Executor used for every inner-lock call. It must run all work
+            on a single thread; one is created and owned when omitted.
+    """
 
-        def evict_singleton(self) -> None:
-            _ManagedReadWriteLock.evict_singleton(self.lock_file, self._lock)
-else:
-    class _ManagedAsyncReadWriteLock:  # type: ignore[no-redef]
-        """Compatibility adapter for filelock versions without ReadWriteLock."""
+    def __init__(
+        self,
+        lock_file: pathlib.Path,
+        *,
+        timeout: float = -1,
+        is_singleton: bool = True,
+        executor: ThreadPoolExecutor | None = None,
+    ) -> None:
+        self._owns_executor = executor is None
+        self._executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="openjiuwen-rwlock")
+        self._lock = _ManagedReadWriteLock(lock_file, timeout, is_singleton=is_singleton)
 
-        def __init__(
-            self,
-            lock_file: pathlib.Path,
-            *,
-            is_singleton: bool = True,
-            executor: ThreadPoolExecutor | None = None,
-        ) -> None:
-            del is_singleton
-            self.lock_file = str(lock_file)
-            self._lock = FileLock(self.lock_file)
-            self._executor = executor
+    @property
+    def lock_file(self) -> str:
+        return self._lock.lock_file
 
-        async def acquire_read(self, *, timeout: float = -1, blocking: bool = True) -> None:
-            await self._acquire(timeout=timeout, blocking=blocking)
+    async def _run(self, call: Callable[[], object]) -> None:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._executor, call)
 
-        async def acquire_write(self, *, timeout: float = -1, blocking: bool = True) -> None:
-            await self._acquire(timeout=timeout, blocking=blocking)
+    async def acquire_read(self, *, timeout: float = -1, blocking: bool = True) -> None:
+        await self._run(partial(self._lock.acquire_read, timeout, blocking=blocking))
 
-        async def release(self) -> None:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(self._executor, self._lock.release)
+    async def acquire_write(self, *, timeout: float = -1, blocking: bool = True) -> None:
+        await self._run(partial(self._lock.acquire_write, timeout, blocking=blocking))
 
-        async def close(self) -> None:
-            return None
+    async def release(self) -> None:
+        await self._run(self._lock.release)
 
-        @staticmethod
-        def evict_singleton() -> None:
-            return None
+    async def close(self) -> None:
+        try:
+            await self._run(self._lock.close)
+        finally:
+            if self._owns_executor:
+                self._executor.shutdown(wait=False)
 
-        async def _acquire(self, *, timeout: float, blocking: bool) -> None:
-            loop = asyncio.get_running_loop()
-            call = partial(self._lock.acquire, timeout=timeout, blocking=blocking)
-            await loop.run_in_executor(self._executor, call)
+    def evict_singleton(self) -> None:
+        _ManagedReadWriteLock.evict_singleton(self._lock)
 
 
 class HybridAsyncReadWriteLock:
@@ -133,6 +115,8 @@ class HybridAsyncReadWriteLock:
         self._lock_file = lock_file
         self._is_singleton = is_singleton
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openjiuwen-rwlock")
+        # The one worker thread of this executor is the sole owner of every hold
+        # taken on the file lock, so acquire and release always run on that thread.
         self._file = _ManagedAsyncReadWriteLock(lock_file, is_singleton=is_singleton, executor=self._executor)
         self._condition = asyncio.Condition()
         self._readers = 0
@@ -141,7 +125,7 @@ class HybridAsyncReadWriteLock:
         self._closed = False
 
     @property
-    def file_lock(self) -> AsyncReadWriteLock:
+    def file_lock(self) -> _ManagedAsyncReadWriteLock:
         return self._file
 
     def _timeout(self) -> FileLockTimeout:

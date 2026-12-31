@@ -25,10 +25,12 @@ dependencies = [
     # Date & time
     "python-dateutil>=2.9.0.post0",
     # File & locking
-    # filelock 4.x binds a lock hold to the asyncio task that took it, while
-    # `HybridAsyncReadWriteLock` shares one hold between reader tasks. Lifting
-    # this bound needs that class redesigned first.
-    "filelock>=3.25.0,<4",
+    # filelock 4.x binds an *async* lock hold to the asyncio task that took it,
+    # while `HybridAsyncReadWriteLock` shares one hold between reader tasks. The
+    # lock therefore drives the synchronous `ReadWriteLock` (owner tracked per
+    # thread) from a single-worker executor instead of filelock's async wrappers.
+    # Floor 4.3.0: CVE-2026-112910/112935/112936/112939/112940/144335/144395/144405.
+    "filelock>=4.3.0,<5",
     "portalocker>=3.2.0",
     "aiofiles>=25.1.0",
     # Database ORM
