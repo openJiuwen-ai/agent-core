@@ -52,8 +52,9 @@ Usage (Advanced - Direct Registration):
 """
 
 from openjiuwen.core.security.guardrail.enums import (
-    RiskLevel,
+    GuardrailAction,
     GuardrailContentType,
+    RiskLevel,
 )
 
 # Data Models
@@ -139,6 +140,7 @@ async def unregister_guardrail(guardrail: BaseGuardrail) -> None:
 
 __all__ = [
     # Enumerations
+    "GuardrailAction",
     "RiskLevel",
     "GuardrailContentType",
     # Data Models

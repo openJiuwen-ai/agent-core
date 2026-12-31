@@ -17,6 +17,7 @@ from abc import (
     ABC,
     abstractmethod,
 )
+import inspect
 from typing import (
     Any,
     Callable,
@@ -27,7 +28,7 @@ from typing import (
 
 from openjiuwen.core.security.guardrail.context import GuardrailContext
 from openjiuwen.core.security.guardrail.backends import GuardrailBackend
-from openjiuwen.core.security.guardrail.enums import RiskLevel
+from openjiuwen.core.security.guardrail.enums import GuardrailAction, RiskLevel
 from openjiuwen.core.security.guardrail.models import (
     GuardrailResult,
     RiskAssessment,
@@ -37,6 +38,15 @@ from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import GuardrailError
 from openjiuwen.core.common.logging import logger
+
+
+_RISK_LEVEL_ORDER: Dict[RiskLevel, int] = {
+    RiskLevel.SAFE: 0,
+    RiskLevel.LOW: 1,
+    RiskLevel.MEDIUM: 2,
+    RiskLevel.HIGH: 3,
+    RiskLevel.CRITICAL: 4,
+}
 
 
 class BaseGuardrail(ABC):
@@ -75,7 +85,10 @@ class BaseGuardrail(ABC):
         events: Optional[List[Any]] = None,
         backend: Optional[GuardrailBackend] = None,
         priority: Optional[int] = None,
-        enable_logging: bool = True
+        enable_logging: bool = True,
+        action: GuardrailAction = GuardrailAction.BLOCK,
+        min_block_level: Optional[RiskLevel] = None,
+        on_risk: Optional[Callable[[Any, GuardrailResult], Any]] = None,
     ):
         """Initialize the guardrail.
 
@@ -87,6 +100,11 @@ class BaseGuardrail(ABC):
             priority: Optional priority for callback registration. Uses
                 DEFAULT_PRIORITY if not provided.
             enable_logging: Enable logging output.
+            action: Enforcement action when a risk is detected (BLOCK or WARN).
+            min_block_level: Optional minimum RiskLevel required to block execution
+                when action is BLOCK; lower-severity risks only warn and invoke on_risk.
+            on_risk: Optional sync or async callback invoked as ``on_risk(event, result)``
+                whenever a non-safe result is detected.
         """
         self._backend: Optional[GuardrailBackend] = backend
 
@@ -105,6 +123,9 @@ class BaseGuardrail(ABC):
         self._framework: Optional[Any] = None
 
         self.enable_logging = enable_logging
+        self._action: GuardrailAction = action
+        self._min_block_level: Optional[RiskLevel] = min_block_level
+        self._on_risk: Optional[Callable[[Any, GuardrailResult], Any]] = on_risk
 
     @property
     def listen_events(self) -> List[Any]:
@@ -335,12 +356,30 @@ class BaseGuardrail(ABC):
         self._registered_events.clear()
         self._registered_callbacks.clear()
 
+    def _should_block(self, result: GuardrailResult) -> bool:
+        """Determine whether a non-safe detection should interrupt execution."""
+        if self._action == GuardrailAction.WARN:
+            return False
+        if self._min_block_level is None:
+            return True
+        detected_rank = _RISK_LEVEL_ORDER.get(result.risk_level, _RISK_LEVEL_ORDER[RiskLevel.HIGH])
+        threshold_rank = _RISK_LEVEL_ORDER.get(self._min_block_level, _RISK_LEVEL_ORDER[RiskLevel.LOW])
+        return detected_rank >= threshold_rank
+
+    async def _notify_on_risk(self, event: Any, result: GuardrailResult) -> None:
+        """Invoke the optional on_risk callback for a non-safe detection."""
+        if self._on_risk is None:
+            return
+        maybe_coro = self._on_risk(event, result)
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
+
     async def _detect_callback(self, event: Any, *args, **kwargs) -> None:
         """Internal callback wrapper for the callback framework.
 
         This method is called by the callback framework when a subscribed event
         is triggered. It performs security detection and raises GuardrailError
-        or AbortError if a risk is detected.
+        or AbortError if a risk is detected and configured to block.
 
         Args:
             event: Event that triggered this callback.
@@ -348,8 +387,8 @@ class BaseGuardrail(ABC):
             **kwargs: Event data from callback framework.
 
         Raises:
-            GuardrailError: If detection result indicates a security risk (non-critical).
-            AbortError: If detection result indicates a critical security risk.
+            GuardrailError: If detection result indicates a blocking security risk (non-critical).
+            AbortError: If detection result indicates a blocking critical security risk.
         """
         if self.enable_logging:
             logger.info(
@@ -359,6 +398,7 @@ class BaseGuardrail(ABC):
         result = await self.detect(event, *args, **kwargs)
 
         if not result.is_safe:
+            await self._notify_on_risk(event, result)
             risk_info = {
                 "risk_type": result.risk_type or "unknown",
                 "risk_level": result.risk_level.name if result.risk_level else "UNKNOWN",
@@ -366,6 +406,16 @@ class BaseGuardrail(ABC):
             }
             if result.details:
                 risk_info.update(result.details)
+
+            if not self._should_block(result):
+                if self.enable_logging:
+                    logger.warning(
+                        "Guardrail observed event '%s' without blocking: %s risk (%s)",
+                        event,
+                        result.risk_type or "unknown",
+                        risk_info["risk_level"],
+                    )
+                return
 
             if self.enable_logging:
                 logger.warning(
