@@ -13,15 +13,18 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
 from openjiuwen.core.foundation.tool.base import ToolCard
+from openjiuwen.core.foundation.tool.mcp.base import (
+    mcp_model_tool_name,
+)
 from openjiuwen.core.runner.callback import AbortError
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
-from openjiuwen.core.single_agent.skills.skill_manager import Skill
+from openjiuwen.core.single_agent.skills.skill_manager import Skill, parse_include_tools
 from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.prompts.sections.skills import (
@@ -49,6 +52,16 @@ from openjiuwen.harness.tools import BashTool, ReadFileTool, ListSkillTool, Skil
 from openjiuwen.harness.workspace.host_visible_read import sandbox_host_file_is_readable
 from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 
+# The skill-gated tool disclosure mechanics live in the collaborator module;
+# re-export the module-level constant names so tests (and any external
+# references) that import them keep working against this module's namespace.
+from openjiuwen.harness.rails.skills.skill_disclosure import (  # noqa: E402,F401
+    SkillToolDisclosure,
+    completed_skill_name as _completed_skill_name_fn,
+    parse_tool_args as _parse_tool_args_fn,
+    skill_name_from_tool_args as _skill_name_from_tool_args_fn,
+)
+
 # Per-task skill name for tool-call attribution.
 # ContextVar is a same-task fast path; session state is the cross-tool source of
 # truth (tool execution contexts often do not inherit the ContextVar binding).
@@ -60,6 +73,24 @@ _current_skill_name: ContextVar[Optional[str]] = ContextVar(
 
 # Top-level AgentSession global_state key (not nested under skill_use baseline).
 _CURRENT_SKILL_SESSION_KEY = "current_skill_name"
+
+# Model-facing name of the skill activation tool (SkillTool's card name).
+_SKILL_TOOL_NAME = "skill_tool"
+
+# Marks a tool call dispatched by this rail's own ``tool_call`` relay, so the
+# direct-call interception lets the nested execution through.
+# (_SKILL_RELAY_NESTED_KEY and the intercept-exempt names are re-exported from
+# the skill_disclosure collaborator above.)
+
+# Attribute a co-mounted SysOperationRail(allow_shell=False) sets on the agent
+# so this rail's fallback bash registration defers to that policy. Reuses the
+# upstream constant directly (SysOperationRail is imported above).
+_SHELL_DISABLED_ATTR = SysOperationRail.SHELL_DISABLED_ATTR
+
+# Shared with SkillManager (the other Skill production path) so both fill
+# ``Skill.include_tools`` with the same contract; the private alias keeps
+# this module's historical import surface.
+_parse_include_tools = parse_include_tools
 
 
 def _read_session_current_skill_name(session: Any) -> Optional[str]:
@@ -243,6 +274,23 @@ class SkillUseRail(DeepAgentRail):
                 the single highest-ranked skill is always retained, even when it alone exceeds
                 the limit.
             catalog_attachment: Publish the skill catalog as an attachment.
+
+        Skill-gated tool disclosure (``metadata.include_tools``) governs
+        AGENT-LEVEL registered tools: an include_tools entry naming an
+        agent-level tool (``create_deep_agent(tools=[...])``, by card name)
+        or an agent-level MCP server's tool (``create_deep_agent(mcps=[...])``,
+        by bare underlying name — the framework maps it to the prefixed model
+        name) claims that card: it stays unsearchable and out of the
+        model-facing tools array until the skill is activated, then is
+        pre-activated through the progressive-disclosure layer's native
+        ``tool_call`` channel (authorization, schema-fingerprint drift guard,
+        trace).
+
+        Prerequisite: the mechanism needs a co-mounted pre-activation
+        protocol rail — mount ``ProgressiveToolRail`` with
+        ``progressive_tool_enabled=True``. Without one, the governed tools
+        degrade to ordinary directly-visible tools with a warning (switch
+        semantics).
         """
         super().__init__()
 
@@ -268,6 +316,27 @@ class SkillUseRail(DeepAgentRail):
         self.skills: List[Skill] = []
         self.system_prompt_builder = None
         self.attachment_manager = None
+
+        # Host agent reference (set at init, cleared at uninit): the
+        # pre-activation protocol rail (ProgressiveToolRail — duck-typed by
+        # ``pre_activate_tools`` / ``revoke_pre_activated_tools``) is looked
+        # up LIVE on every use through the host's ``configured_rails()``, so
+        # a hot-reloaded host automatically serves the rail's CURRENT
+        # instance and no one-shot cache can pin a stale one.
+        self._disclosure_host: Any = None
+        # Degrade-warning latch: one warning per invoke (reset in
+        # before_invoke) — the rail lookup is live, the warning must not
+        # repeat on every model call.
+        self._degrade_warned: bool = False
+        # Ability manager captured at init; the governed-card flagging and
+        # schema lookups go through it.
+        self._governance_ability_manager: Any = None
+        # Skill-gated tool disclosure collaborator: owns the sessionless
+        # disclosed-tools state and implements the disclosure / visibility
+        # mechanics (delegated from this rail's thin wrappers).
+        self._disclosure = SkillToolDisclosure(
+            self, current_skill_name_fn=get_current_skill_name
+        )
 
         # Cache loaded skills across invokes.
         self._skill_cache: Dict[str, Skill] = {}
@@ -322,6 +391,49 @@ class SkillUseRail(DeepAgentRail):
         # is a process deploy knob, not a per-request setting.
         self._last_full_refresh_ts: Optional[float] = None
         self._skill_refresh_ttl_s = _read_skill_refresh_ttl()
+
+    # ------------------------------------------------------------------
+    # Skill-gated disclosure delegation properties (historical surface)
+    # ------------------------------------------------------------------
+
+
+
+    @property
+    def disclosure_rail(self) -> Any:
+        """The CURRENT pre-activation protocol rail, or None (public view).
+
+        Looked up live through the host's mounted rails on every access —
+        never cached — so hot-reloaded hosts serve the rail's current
+        instance and the ``SkillToolDisclosure`` collaborator always reads
+        the same live value (G.CLS.11: a public property, not a protected
+        attribute read).
+        """
+        host = self._disclosure_host
+        if host is None:
+            return None
+        rails = getattr(host, "configured_rails", None)
+        mounted_rails = (
+            rails()
+            if callable(rails)
+            else (
+                getattr(host, "_registered_rails", None)
+                or getattr(host, "_pending_rails", None)
+                or []
+            )
+        )
+        for mounted in mounted_rails:
+            if mounted is self:
+                continue
+            if callable(getattr(mounted, "pre_activate_tools", None)) and callable(
+                getattr(mounted, "revoke_pre_activated_tools", None)
+            ):
+                return mounted
+        return None
+
+    @property
+    def skill_cache(self) -> Dict[str, Skill]:
+        """The cross-invoke skill scan cache (name -> Skill)."""
+        return self._skill_cache
 
     @property
     def skills_meta(self) -> List[Skill]:
@@ -546,6 +658,9 @@ class SkillUseRail(DeepAgentRail):
         refresh: bool = False,
     ) -> None:
         """Validate a required skill against discovery, visibility and session state."""
+        # The check's recursive directory walk is off-loaded so a slow or
+        # mounted skill library cannot block the event loop; the synchronous
+        # ``check_skill_source`` stays available as the public one-shot API.
         await asyncio.to_thread(self.check_skill_source, name, directory)
         if refresh:
             await self.reload_skills()
@@ -595,6 +710,11 @@ class SkillUseRail(DeepAgentRail):
             prev_disabled = set(self.disabled_skills)
             self._override_discovery_signature = discovery_sig
             try:
+                # The disk walk already happened off-loop in
+                # ``_refresh_skills_incrementally`` (via
+                # ``_discover_with_signature``); the override feeds that
+                # snapshot here so the subclass's visibility decisions run
+                # on the event loop, not on a worker thread.
                 full_sig = self._build_skills_snapshot_signature()
             finally:
                 self._override_discovery_signature = None
@@ -621,14 +741,17 @@ class SkillUseRail(DeepAgentRail):
             otherwise, with the cache, its order and the discovery snapshot
             that produced it committed together.
         """
+        # Off-load the recursive directory walk (normalize + iterdir/stat +
+        # snapshot) as one trio so none of it blocks the event loop; the
+        # snapshot is the exact disk view this scan is based on, and a later
+        # signature walk must not describe files this scan never loaded.
         roots, discovered, discovered_snapshot = await asyncio.to_thread(self._discover_with_signature)
+        # The walk awaited: if a newer scan started, or the backend was
+        # rebound, nothing this walk produced may be published.
         if not self._scan_still_current(scan):
             return False
         if not roots:
             raise ValueError("skills_dir is empty")
-        # The exact snapshot the loads below are based on. The disk can move
-        # while a read is awaited, and a signature walked later would then
-        # describe files this scan never loaded.
         # One consistent view of the cache for the whole scan: what a newer
         # scan commits meanwhile is not this scan's to reuse.
         reuse_cache = self.enable_cache and self._cached_read_scope == scan.read_scope
@@ -642,7 +765,8 @@ class SkillUseRail(DeepAgentRail):
         staged_skills: Dict[str, Skill] = {}
         staged_update_at: Dict[str, float] = {}
 
-        for (item, update_at), (key, _) in zip(discovered, discovered_snapshot):
+        for item, update_at in discovered:
+            key = str(item.resolve())
             ordered_keys.append(key)
 
             skill = cache_snapshot.get(key)
@@ -674,16 +798,43 @@ class SkillUseRail(DeepAgentRail):
         """Load one skill from a skill directory."""
         skill_md_path = skill_dir / "SKILL.md"
 
-        description = ""
+        # ONE front-matter read feeds both the description and include_tools:
+        # the agent-level claimed form (``create_deep_agent(tools=[...])``
+        # with include_tools naming them) has NO rail-owned governance
+        # source, so include_tools must always be parsed — and a second read
+        # (the old _load_description + _load_front_matter pair) doubles the
+        # file reads on every scan.
+        yaml_data: Optional[dict] = None
         try:
-            description = await self._load_description(skill_md_path)
+            yaml_data = await self._load_front_matter(skill_md_path)
         except Exception as exc:
-            logger.warning(f"Failed to load description from {skill_md_path}: {exc}")
+            logger.warning(f"Failed to load front matter from {skill_md_path}: {exc}")
+
+        description = ""
+        if isinstance(yaml_data, dict) and "description" in yaml_data:
+            language = _SCAN_LANGUAGE.get() or self._current_description_language()
+            localized_key = f"description_{language}"
+            raw_description = yaml_data.get(localized_key) or yaml_data.get("description")
+            if raw_description:
+                description = str(raw_description).strip()
+        if not description:
+            logger.warning(
+                "Failed to load description from %s: missing description field",
+                skill_md_path,
+            )
+
+        # Always parse include_tools (cheap front-matter re-read): the
+        # agent-level claimed form (``create_deep_agent(tools=[...])`` with
+        # include_tools naming them) has NO rail-owned governance source,
+        # so gating the parse on ``_skill_tool_governance_enabled`` would
+        # never load the union that turns governance on in the first place.
+        include_tools: List[str] = _parse_include_tools(yaml_data)
 
         skill = Skill(
             name=skill_dir.name,
             description=description or f"Skill located in {skill_dir}",
             directory=skill_dir,
+            include_tools=include_tools,
         )
         try:
             setattr(skill, "update_at", update_at)
@@ -771,15 +922,15 @@ class SkillUseRail(DeepAgentRail):
                     enable_image_multimodal=enable_read_image_multimodal,
                 )
             )
-            if getattr(agent, SysOperationRail.SHELL_DISABLED_ATTR, False):
+            # Co-mounted SysOperationRail(allow_shell=False) marks the agent;
+            # the fallback must not re-register bash behind that policy.
+            if getattr(agent, _SHELL_DISABLED_ATTR, False):
                 logger.debug(
                     "[SkillUseRail] shell is explicitly disabled on this agent; "
                     "skip the fallback bash tool registration"
                 )
             else:
-                tools.append(
-                    BashTool(self.sys_operation, language=lang, agent_id=agent_id)
-                )
+                tools.append(BashTool(self.sys_operation, language=lang, agent_id=agent_id))
 
         if self.skill_mode == self.SKILL_MODE_AUTO_LIST:
             tools.append(
@@ -797,6 +948,13 @@ class SkillUseRail(DeepAgentRail):
                 "[SkillUseRail] agent has no ability_manager; skill tools are not registered"
             )
             return
+
+        # Skill-gated tool disclosure: remember the ability manager and the
+        # host — the governed cards (agent-level tools/MCP tools the
+        # include_tools union claims) are pre-activated through them after
+        # the first skill scan resolves the union.
+        self._governance_ability_manager = ability_manager
+        self._disclosure_host = agent
 
         for tool in tools:
             # ``include_tools`` only provides a *fallback* read_file / code /
@@ -826,8 +984,15 @@ class SkillUseRail(DeepAgentRail):
                     f"on ability_manager: {exc}"
                 )
 
+
     def uninit(self, agent):
-        """Remove the abilities this rail still owns from the agent."""
+        """Remove the abilities this rail still owns from the agent.
+
+        Teardown covers the ability layer only (the fallback read_file / bash
+        tools this rail registered). Governed agent-level tools/MCP servers
+        (``config.tools`` / ``config.mcps``) are NOT this rail's registrations
+        — they are never removed here.
+        """
         ability_manager = getattr(agent, "ability_manager", None)
         if ability_manager is not None:
             for tool_name, tool_card in list(self._owned_tool_cards.items()):
@@ -847,6 +1012,9 @@ class SkillUseRail(DeepAgentRail):
                     )
 
         self._owned_tool_cards.clear()
+        # Drop the host reference; a re-init re-captures it (the mounted
+        # rail set may have changed in between).
+        self._disclosure_host = None
 
     async def refresh_skill_prompt(self, ctx: AgentCallbackContext) -> None:
         """Regenerate the skills system prompt.
@@ -883,6 +1051,25 @@ class SkillUseRail(DeepAgentRail):
                 return
             if not self._visibility_conflict:
                 self._last_full_refresh_ts = time.monotonic()
+        # Skills are now scanned (rail.skills is the live view): resolve the
+        # pre-activation protocol rail and flag the governed cards
+        # ``searchable: False`` HERE — an init-time or startup-finalize probe
+        # runs before the first skill scan, so the claimed (agent-level)
+        # names would be empty and nothing would be flagged. This before_invoke
+        # (priority 95) also runs BEFORE a lower-priority catalog rail's
+        # before_invoke (priority 90), which snapshots the session's initial
+        # deferred directory — so the pre-activated names are already in
+        # place before that snapshot exists. The protocol rail is looked up
+        # LIVE (never cached), and a missing one warns once per invoke.
+        self._degrade_warned = False
+        self._warn_missing_disclosure_rail()
+        if self.disclosure_rail is not None:
+            # Materialize the MCP cards first: the bare claimed MCP names
+            # map onto their prefixed model names through the registered
+            # ToolCards, and an agent-level server's cards are materialized
+            # lazily by ``list_tool_info`` — without this the mapping would
+            # miss them.
+            await self._materialize_governed_mcp_cards(getattr(ctx, "agent", None))
         self._ensure_session_baseline(ctx)
         if self.system_prompt_builder is not None:
             await self._sync_skill_prompt_and_attachment(ctx)
@@ -927,17 +1114,271 @@ class SkillUseRail(DeepAgentRail):
         return desc
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
-        """Clear skill attribution when the model ends the skill via skill_complete.
+        """Drive skill-gated tool disclosure from the skill lifecycle.
 
-        Aligns with skill_authorization_rail: skill_complete means the skill is
-        over, so later tools in the same invoke must not keep the old source_skill.
-        after_invoke still clears as a cross-turn safety net.
+        - ``skill_tool`` succeeded on a ``SKILL.md`` read: disclose the tools
+          the activated skill lists under ``metadata.include_tools`` for this
+          session (deepagents-equivalent: the middleware discloses a skill's
+          tools once the model has read its SKILL.md).
+        - ``skill_complete``: revoke that skill's disclosed tools, then clear
+          the skill attribution exactly as before (skill_complete means the
+          skill is over, so later tools in this invoke must not keep the old
+          source_skill either).
         """
         inputs = getattr(ctx, "inputs", None)
         tool_name = str(getattr(inputs, "tool_name", "") or "")
-        if not is_skill_complete_call(tool_name):
+        if is_skill_complete_call(tool_name):
+            session = getattr(ctx, "session", None)
+            context = getattr(ctx, "context", None)
+            # Prefer the skill_name the model passed to skill_complete (in the
+            # call arguments or the tool message metadata, the framework's
+            # lifecycle-event conventions): the attribution key is cleared at
+            # every after_invoke, so a cross-invoke skill_complete (activation
+            # happened in an earlier invoke) would otherwise find no active
+            # skill to revoke.
+            completed_skill = self._completed_skill_name(inputs) or get_current_skill_name(session)
+            if completed_skill:
+                self._revoke_disclosed_skill_tools(session, skill_name=completed_skill, context=context)
+            elif self.disclosure_rail is not None:
+                # Fail-closed on the pre-activation channel: revoke every
+                # source's grants (the user's own tool_search discoveries are
+                # untouched by the protocol).
+                self.disclosure_rail.revoke_pre_activated_tools(session, source=None)
+                logger.warning(
+                    "[SkillUseRail] skill_complete without a resolvable skill_name "
+                    "revoked every pre-activated tool; re-activate a skill to "
+                    "re-pre-activate its tools"
+                )
+            clear_current_skill_name(session=session)
             return
-        clear_current_skill_name(session=getattr(ctx, "session", None))
+        if tool_name == _SKILL_TOOL_NAME:
+            await self._disclose_skill_tools_on_activation(ctx, inputs)
+
+    # ------------------------------------------------------------------
+    # Skill-gated tool disclosure (metadata.include_tools)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_tool_args(inputs: Any) -> Optional[dict]:
+        """Parse a tool call's arguments into a dict (``None`` when unparseable)."""
+        return _parse_tool_args_fn(inputs)
+
+    @staticmethod
+    def _skill_name_from_tool_args(inputs: Any) -> str:
+        """Read ``skill_name`` from a tool call's arguments ("" when absent)."""
+        return _skill_name_from_tool_args_fn(inputs)
+
+    @staticmethod
+    def _completed_skill_name(inputs: Any) -> str:
+        """Read the completed skill's name from a ``skill_complete`` call
+        (arguments first, then tool message metadata)."""
+        return _completed_skill_name_fn(inputs)
+
+
+    def _skill_tool_governance_enabled(self) -> bool:
+        """Whether this rail owns tools that only a skill activation may reveal."""
+        return self._disclosure.governance_enabled()
+
+    def _warn_missing_disclosure_rail(self) -> None:
+        """Warn once per invoke when claimed tools have no unlock channel.
+
+        Called from ``before_invoke`` AFTER the skill scan (a pre-scan call
+        would warn on an empty view that has not claimed anything yet, and a
+        startup call would warn before the host's rails are even mounted).
+        Without a pre-activation protocol rail the claimed tools have no
+        unlock channel (switch semantics): they degrade to ordinary
+        directly-visible tools.
+        """
+        if not self._skill_tool_governance_enabled():
+            return
+        if self.disclosure_rail is not None:
+            return
+        if self._degrade_warned:
+            return
+        self._degrade_warned = True
+        logger.warning(
+            "[SkillUseRail] skill-gated tools require a pre-activation rail "
+            "(ProgressiveToolRail with progressive_tool_enabled=True); the "
+            "governed tools degrade to directly visible tools"
+        )
+
+    def lookup_registered_tool_schema(self, model_name: str) -> Optional[Dict[str, Any]]:
+        """Schema of a registered (agent-level) tool card by name, or None.
+
+        Feeds the activation appendix for agent-level claimed names (the
+        ``create_deep_agent(tools=[...])`` / ``mcps=[...]`` forms): the
+        card's description and parameters straight from the ability manager.
+        A bare MCP name resolves through the servers' prefixed model names.
+        """
+        ability_manager = self._governance_ability_manager
+        get = getattr(ability_manager, "get", None)
+        resolved = self.resolve_tool_name(model_name)
+        card = get(resolved) if (resolved is not None and callable(get)) else None
+        if not isinstance(card, ToolCard):
+            return None
+        return {
+            "description": str(getattr(card, "description", "") or ""),
+            "parameters": getattr(card, "input_params", None) or {},
+        }
+
+    def resolve_tool_name(self, name: str, agent: Any = None) -> Optional[str]:
+        """Resolve an include_tools entry to its registered tool name.
+
+        The single resolution entry point for pre-activation (replacing the
+        old dual-track "flag one way, unlock another"):
+
+        1. Exact registered name first — ``am.get(name)``: local tool card
+           names and full ``mcp_<server>_<tool>`` names both hit directly.
+        2. Bare-name MCP fallback — the entry may name an agent-level
+           server's tool by its bare underlying name; the first server
+           whose prefixed name is registered wins.
+
+        Ambiguity (several servers exposing the same bare name) resolves to
+        the first hit with a warning pointing at the full prefixed name in
+        SKILL.md.
+        """
+        ability_manager = (
+            getattr(agent, "ability_manager", None)
+            or self._governance_ability_manager
+        )
+        get = getattr(ability_manager, "get", None)
+        if not callable(get):
+            return None
+        # 1. Exact registered name.
+        if get(name) is not None:
+            return name
+        # 2. Bare-name MCP fallback.
+        servers = getattr(ability_manager, "_mcp_servers", None)
+        if not isinstance(servers, dict):
+            return None
+        hits: List[str] = []
+        for server in servers.values():
+            server_name = str(getattr(server, "server_name", "") or "")
+            if not server_name:
+                continue
+            model_name = mcp_model_tool_name(server_name, name)
+            if get(model_name) is not None:
+                hits.append(model_name)
+        if not hits:
+            return None
+        if len(hits) > 1:
+            logger.warning(
+                "[SkillUseRail] include_tools entry '%s' matches %d MCP "
+                "servers (%s); using '%s'. Prefer the full "
+                "'mcp_<server>_<tool>' name in SKILL.md to disambiguate.",
+                name,
+                len(hits),
+                ", ".join(hits),
+                hits[0],
+            )
+        return hits[0]
+
+    async def _materialize_governed_mcp_cards(self, agent: Any) -> None:
+        """Materialize the agent-level MCP servers' tool cards.
+
+        ``AbilityManager.list_tool_info`` is what turns a registered server's
+        tools into registered ``McpToolCard`` entries (lazy on first list).
+        The bare claimed MCP names map onto their prefixed model names
+        through those cards, and the flagging targets the cards themselves —
+        so the mapping and the flagging both need the cards to exist before
+        they run.
+        """
+        ability_manager = (
+            getattr(agent, "ability_manager", None)
+            or self._governance_ability_manager
+        )
+        list_tool_info = getattr(ability_manager, "list_tool_info", None)
+        if not callable(list_tool_info):
+            return
+        try:
+            await list_tool_info()
+        except Exception as exc:
+            logger.warning(
+                "[SkillUseRail] failed to materialize MCP tool cards: %s",
+                exc,
+            )
+
+
+    def _find_skill_for_disclosure(self, skill_name: str, session: Any) -> Optional[Skill]:
+        """Locate the activated skill's metadata, live view first.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.find_skill_for_disclosure
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.find_skill_for_disclosure>`:
+        the live view is the same source the allowlist sync reads, so
+        include_tools-driven disclosure and the allowlist cannot diverge
+        when a SKILL.md is edited mid-session.
+        """
+        return self._disclosure.find_skill_for_disclosure(skill_name, session)
+
+    async def _disclose_skill_tools_on_activation(
+        self, ctx: AgentCallbackContext, inputs: Any
+    ) -> None:
+        """Disclose the activated skill's ``include_tools`` for this session.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.disclose_on_activation
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.disclose_on_activation>`.
+        """
+        await self._disclosure.disclose_on_activation(ctx, inputs)
+
+    def _append_relayed_schemas(self, inputs: Any, disclosed_names: Sequence[str]) -> None:
+        """Append the disclosed tools' schemas to the skill_tool result.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.append_relayed_schemas
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.append_relayed_schemas>`.
+        """
+        self._disclosure.append_relayed_schemas(inputs, disclosed_names)
+
+    def _build_relayed_schema_appendix(self, disclosed_names: Sequence[str]) -> str:
+        """Render the authorized tools' schemas for the model.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.build_relayed_schema_appendix
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.build_relayed_schema_appendix>`.
+        """
+        return self._disclosure.build_relayed_schema_appendix(disclosed_names)
+
+    def _governed_tool_schema(self, model_name: str) -> Optional[Dict[str, Any]]:
+        """Schema of a governed model-facing name, or None if unavailable.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.governed_tool_schema
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.governed_tool_schema>`.
+        """
+        return self._disclosure.governed_tool_schema(model_name)
+
+    async def _resolve_disclosure_names(
+        self, include_names: Sequence[str], session: Any
+    ) -> List[str]:
+        """Map ``include_tools`` entries to model-facing tool names.
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.resolve_disclosure_names
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.resolve_disclosure_names>`:
+        resolver form (per-name candidate cap) or list form (instance names
+        plus owned-server ``mcp_<server_name>_<tool>`` names).
+        """
+        return await self._disclosure.resolve_disclosure_names(include_names, session)
+
+
+    def _revoke_disclosed_skill_tools(
+        self, session: Any, skill_name: Optional[str] = None, context: Any = None
+    ) -> None:
+        """Drop the completed skill's disclosed tools (skill_complete).
+
+        Thin delegation to
+        :meth:`SkillToolDisclosure.revoke_disclosed_skill_tools
+        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.revoke_disclosed_skill_tools>`.
+        """
+        self._disclosure.revoke_disclosed_skill_tools(session, skill_name=skill_name, context=context)
+
+
+
+
+
+
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
         """Drop skill activation at the end of an invoke to avoid cross-turn bleed."""
@@ -948,8 +1389,23 @@ class SkillUseRail(DeepAgentRail):
 
         build() and get_context_window are deferred to _railed_model_call
         so that ContextProcessor has the accurate final token budget.
+        Also hides governed MCP tools whose listing skill has not been
+        activated (skill-gated tool disclosure).
         """
+        # Task-loop paths reach the model boundary without BEFORE_INVOKE:
+        # the protocol rail lookup is live (no cached state to refresh) and
+        # the degrade warning fires on the next before_invoke.
+
+        # Visibility: in pre-activation mode the catalog rail's own DEFERRED
+        # filter owns the tools array, so nothing is filtered here. Without a
+        # protocol rail the switch semantics apply — the governed tools
+        # DEGRADE to ordinary directly-visible tools (visible and callable,
+        # like any agent-level tool), so filtering here would wrongly hide
+        # the degraded tools from the model. Either way: no filtering.
+
         if self.system_prompt_builder is None:
+            # No prompt sync means no skill scan here either — the rail stays
+            # in whatever view before_invoke established.
             return
 
         try:
@@ -1132,6 +1588,10 @@ class SkillUseRail(DeepAgentRail):
         self._invalidate_if_language_changed()
         if self._skill_refresh_within_ttl():
             return True
+        # Capture the freshness token and the language/read-scope BEFORE the
+        # off-loop walk: the disk snapshot the walk returns is only valid to
+        # apply if the cache generation, scan sequence, language and read
+        # scope are all still the same after the await.
         token = (self._cache_generation, self._scan_seq)
         language = self._current_description_language()
         scope = self._skill_read_scope()
@@ -1140,7 +1600,10 @@ class SkillUseRail(DeepAgentRail):
             return False
         if language != self._current_description_language() or scope != self._skill_read_scope():
             return False
-        # Keep subclass visibility decisions on the loop, using only the off-loop disk snapshot.
+        # Keep subclass visibility decisions on the loop: the off-loop walk
+        # produced the snapshot, and the override bracket feeds it to the
+        # signature builder so a subclass override runs on the event loop
+        # using only that snapshot instead of re-walking on a worker thread.
         self._override_discovery_signature = signature
         try:
             current_signature = self._build_skills_snapshot_signature()
@@ -1156,6 +1619,15 @@ class SkillUseRail(DeepAgentRail):
         return True
 
     def _discover_with_signature(self):
+        """Walk the skill roots and return ``(roots, discovered, snapshot)``.
+
+        Bundles the directory normalization, the recursive discovery walk and
+        the snapshot signature into one off-loop call so a refresh can run the
+        whole disk-touching trio in a worker thread and then build the
+        subclass-aware signature on the event loop using only the returned
+        snapshot (via ``_override_discovery_signature``), keeping visibility
+        decisions off the worker thread.
+        """
         roots = self._normalize_skill_dirs(self.skills_dir)
         discovered = self._discover_skill_dirs(roots)
         return roots, discovered, self._snapshot_signature(discovered)
@@ -1408,6 +1880,7 @@ class SkillUseRail(DeepAgentRail):
                         name=skill.name,
                         description=current.description if current is not None else skill.description,
                         directory=skill.directory,
+                        include_tools=list(getattr(skill, "include_tools", None) or []),
                     )
                 )
             self._save_session_baseline(
@@ -1458,6 +1931,11 @@ class SkillUseRail(DeepAgentRail):
                     name=str(item["name"]),
                     description=str(item.get("description") or ""),
                     directory=Path(str(item["directory"])),
+                    include_tools=[
+                        str(tool_name)
+                        for tool_name in (item.get("include_tools") or [])
+                        if str(tool_name).strip()
+                    ],
                 )
             )
         return skills
@@ -1499,6 +1977,7 @@ class SkillUseRail(DeepAgentRail):
                     "name": skill.name,
                     "description": skill.description,
                     "directory": str(skill.directory),
+                    "include_tools": list(getattr(skill, "include_tools", None) or []),
                 }
                 for skill in skills
             ],
@@ -1597,7 +2076,11 @@ class SkillUseRail(DeepAgentRail):
                     lines.append(self._evolution_texts[skill.name].strip())
             return "\n".join(lines)
 
-        lines = [] if compact else ["Skill 环境状态更新。请根据当前任务需要，按需调用相关 Skill。"]
+        lines = (
+            []
+            if compact
+            else ["Skill 环境状态更新。请根据当前任务需要，按需调用相关 Skill。"]
+        )
         if additions:
             lines.append("新增可用 Skill：")
             lines.append(self._render_skill_lines(additions))

@@ -10,23 +10,27 @@ from openjiuwen.harness.prompts.tools.base import ToolMetadataProvider
 
 DESCRIPTION: Dict[str, str] = {
     "cn": (
-        "用当前 tool_search 结果的准确名称和符合 Schema 的参数执行工具。定义变更后重新查询，目录已移除的工具不可通过任何路径调用。"
+        "执行延迟工具。名称须来自 tool_search 结果，或技能激活授权的工具"
+        "（skill_tool 返回的 Authorized tools 段）。定义变更后重新查询，"
+        "目录已移除的工具不可通过任何路径调用。"
     ),
     "en": (
-        "Execute a current tool_search result with exact name/schema-compatible args. Re-search "
-        "changed contracts; removed tools cannot run by any route."
+        "Execute a deferred tool. The name must come from a tool_search result "
+        "or a skill-activated authorized tool (the Authorized tools section a "
+        "skill_tool call returns). Re-search changed contracts; removed tools "
+        "cannot run by any route."
     ),
 }
 
 
 TOOL_CALL_PARAMS: Dict[str, Dict[str, str]] = {
     "name": {
-        "cn": "tool_search 返回的准确工具名称",
-        "en": "Exact tool name returned by tool_search",
+        "cn": "tool_search 返回的准确工具名称，或技能激活授权的工具名称",
+        "en": "Exact tool name returned by tool_search, or a skill-activated authorized tool name",
     },
     "args": {
-        "cn": "按 tool_search 返回的 Schema 填写参数，无参数时用 {}。",
-        "en": "Arguments matching the searched schema; {} for no-argument tools.",
+        "cn": "按 tool_search 返回或技能激活提示的 Schema 填写参数，无参数时用 {}。",
+        "en": "Arguments matching the searched or skill-authorized schema; {} for no-argument tools.",
     },
 }
 

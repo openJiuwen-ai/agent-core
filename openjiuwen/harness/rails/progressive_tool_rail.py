@@ -51,6 +51,24 @@ _DEFERRED_TOOL_REGISTRY_REVISION_METADATA_KEY = "registry_revision"
 _DEFERRED_TOOL_FULL_SNAPSHOT_INTERVAL = 10
 _NESTED_TOOL_CALL_KEY = "__progressive_nested_tool_call__"
 _PROGRESSIVE_DISCOVERY_PROPERTY = "progressive_discovery"
+# Card property (under ``progressive_discovery`` metadata) marking a deferred
+# tool as NOT discoverable through ``tool_search``: it is pre-activated by an
+# explicit host mechanism (skill-gated disclosure) instead of by a search.
+# Such tools stay out of the deferred catalog entirely — searching for them
+# must return nothing — while ``tool_call`` dispatch (with authorization,
+# fingerprint guard, trace) works exactly like any other discovered tool.
+_PREACTIVATED_SEARCHABLE_FALSE = "searchable"
+# Session state key holding the pre-activation ledger:
+# ``{source: [tool name, ...]}`` — which source (e.g. a skill name) pre-
+# activated which names, so revocation can be scoped per source without
+# touching the user's own tool_search discoveries.
+_PREACTIVATED_TOOLS_KEY = "__progressive_pre_activated_tool_names__"
+# Session state key holding the pre-ACTIVATED name set (distinct from
+# ``_DISCOVERED_TOOLS_KEY``): a pre-activation authorizes ``tool_call``
+# exactly like a search hit, but revoking a skill's grants must never
+# un-search what the user found — hence separate storage, union at
+# authorization time.
+_PREACTIVATED_NAMES_KEY = "__progressive_pre_activated_names__"
 
 
 def _encode_name_map(value: Dict[str, Any]) -> str:
@@ -416,6 +434,14 @@ class ProgressiveToolRail(DeepAgentRail):
             if exposure != ToolExposure.DEFERRED:
                 continue
 
+            # Pre-activated tools (``searchable: False`` in their
+            # ``progressive_discovery`` metadata) are unlocked by an explicit
+            # host mechanism (skill-gated disclosure), not by search: they
+            # never enter the searchable catalog, so ``tool_search`` cannot
+            # find or leak them.
+            if self._is_preactivated_card(card):
+                continue
+
             try:
                 tool_info = card.tool_info()
                 extra_search_text, display_description = (
@@ -444,6 +470,25 @@ class ProgressiveToolRail(DeepAgentRail):
             document.tool_info
             for document in self._list_registered_deferred_tool_documents(agent)
         ]
+
+    @staticmethod
+    def _is_preactivated_card(card: ToolCard) -> bool:
+        """Whether a card is pre-activated (``searchable: False``).
+
+        Reads the same ``progressive_discovery`` metadata the catalog already
+        resolves; a pre-activated tool is unlocked by an explicit host
+        mechanism (skill-gated disclosure) and must stay out of the
+        searchable deferred catalog.
+        """
+        properties = getattr(card, "properties", None)
+        metadata = (
+            properties.get(_PROGRESSIVE_DISCOVERY_PROPERTY)
+            if isinstance(properties, dict)
+            else None
+        )
+        if not isinstance(metadata, dict):
+            return False
+        return metadata.get(_PREACTIVATED_SEARCHABLE_FALSE) is False
 
     def _resolve_progressive_discovery(
         self,
@@ -633,13 +678,13 @@ class ProgressiveToolRail(DeepAgentRail):
         if not target_name:
             return ToolOutput(success=False, error="tool_call requires a non-empty tool name.")
 
-        if target_name not in self._get_discovered_tools(session):
+        authorized = set(self._get_discovered_tools(session)) | set(
+            self._get_preactivated_names(session)
+        )
+        if target_name not in authorized:
             return ToolOutput(
                 success=False,
-                error=(
-                    f"Deferred tool '{target_name}' must be returned by tool_search "
-                    "before it can be called."
-                ),
+                error=self._unauthorized_tool_hint(target_name),
             )
 
         ability_manager = getattr(callback_context.agent, "ability_manager", None)
@@ -660,32 +705,27 @@ class ProgressiveToolRail(DeepAgentRail):
         if discovered_fingerprints is not None:
             expected_fingerprint = discovered_fingerprints.get(target_name)
             if not expected_fingerprint:
+                self._drop_stale_authorization(session, target_name)
                 return ToolOutput(
                     success=False,
-                    error=(
-                        f"Deferred tool '{target_name}' must be searched again "
-                        "before it can be called."
-                    ),
+                    error=self._stale_authorization_hint(target_name),
                 )
             try:
                 current_fingerprint = BM25ToolIndex.tool_fingerprint(card.tool_info())
             except Exception as exc:
-                self._invalidate_discovered_tools(session, {target_name})
+                self._drop_stale_authorization(session, target_name)
                 return ToolOutput(
                     success=False,
                     error=(
-                        f"Deferred tool '{target_name}' schema is unavailable; "
-                        f"search it again before calling it: {exc}"
+                        f"{self._stale_authorization_hint(target_name)} "
+                        f"(schema unavailable: {exc})"
                     ),
                 )
             if current_fingerprint != expected_fingerprint:
-                self._invalidate_discovered_tools(session, {target_name})
+                self._drop_stale_authorization(session, target_name)
                 return ToolOutput(
                     success=False,
-                    error=(
-                        f"Deferred tool '{target_name}' has changed; search it "
-                        "again before calling it."
-                    ),
+                    error=self._stale_authorization_hint(target_name),
                 )
 
         self._append_trace(
@@ -778,6 +818,260 @@ class ProgressiveToolRail(DeepAgentRail):
             fingerprints=fingerprints,
         )
 
+    # ------------------------------------------------------------------
+    # Pre-activation protocol (skill-gated disclosure and other hosts)
+    # ------------------------------------------------------------------
+
+    def _get_preactivated_map(self, session: Any) -> Dict[str, List[str]]:
+        """The pre-activation ledger ``{source: [tool names]}`` from session."""
+        if session is None:
+            return {}
+        state = _decode_name_map(session.get_state(_PREACTIVATED_TOOLS_KEY))
+        if not isinstance(state, dict):
+            return {}
+        return {
+            str(source): [str(n).strip() for n in names if str(n).strip()]
+            for source, names in state.items()
+            if isinstance(names, list)
+        }
+
+    def _set_preactivated_map(self, session: Any, mapping: Dict[str, List[str]]) -> None:
+        """Persist the pre-activation ledger to session state."""
+        if session is None:
+            return
+        session.update_state(
+            {_PREACTIVATED_TOOLS_KEY: _encode_name_map(mapping)}
+        )
+
+    def _get_preactivated_names(self, session: Any) -> List[str]:
+        """The pre-activated name set (union across sources), no sources."""
+        if session is None:
+            return []
+        state = session.get_state(_PREACTIVATED_NAMES_KEY)
+        if not isinstance(state, list):
+            return []
+        return [str(item).strip() for item in state if str(item).strip()]
+
+    def _set_preactivated_names(self, session: Any, names: List[str]) -> None:
+        """Persist the pre-activated name set to session state."""
+        if session is None:
+            return
+        session.update_state(
+            {_PREACTIVATED_NAMES_KEY: list(dict.fromkeys(names))}
+        )
+
+    def _preactivated_card_fingerprint(self, agent: Any, name: str) -> Optional[str]:
+        """Current fingerprint of a registered card by name (None if absent)."""
+        ability_manager = getattr(agent, "ability_manager", None) or self._tool_search_registry
+        get = getattr(ability_manager, "get", None)
+        card = get(name) if callable(get) else None
+        if not isinstance(card, ToolCard):
+            return None
+        try:
+            return BM25ToolIndex.tool_fingerprint(card.tool_info())
+        except Exception:
+            return None
+
+    def pre_activate_tools(
+        self,
+        session: Any,
+        names: List[str],
+        *,
+        source: str,
+        agent: Any = None,
+    ) -> List[str]:
+        """Pre-activate deferred tools for this session WITHOUT a search.
+
+        The skill-gated disclosure counterpart of a ``tool_search`` hit: the
+        host (e.g. ``SkillUseRail``) has verified its own unlock condition
+        (a skill was activated), and asks this rail to authorize the named
+        pre-activated tools (``searchable: False``) through the SAME native
+        channel a search hit uses — discovered-tools session state, the
+        current schema fingerprint (drift guard), and the discovery trace —
+        so subsequent ``tool_call`` dispatch gets the full native treatment
+        (authorization, fingerprint validation, trace).
+
+        Only registered DEFERRED cards are accepted — a DIRECT tool is
+        not governed by this rail. Whether the card is searchable is a
+        REGISTRATION-side concern (``skill_gated`` / ``searchable: False``
+        hides it from tool_search); include_tools may pre-activate any
+        deferred tool, searchable or not (a searchable tool simply gains an
+        extra unlock path without changing its visibility). Names failing
+        the guard are skipped with a warning (fail-closed), never raise —
+        the caller activates what it can and reports the result.
+
+        Args:
+            session: The session whose discovery state to update.
+            names: Candidate model-facing tool names.
+            source: The pre-activating source (e.g. the skill name) —
+                recorded in the per-source ledger so
+                :meth:`revoke_pre_activated_tools` can revoke exactly this
+                source's grants.
+            agent: Optional agent for card lookups; falls back to the rail's
+                captured registry.
+
+        Returns:
+            The names actually pre-activated (guard-passing subset).
+        """
+        if session is None or not names:
+            return []
+        normalized = [str(name).strip() for name in names if str(name).strip()]
+        if not normalized:
+            return []
+        source = str(source or "").strip()
+        if not source:
+            logger.warning(
+                "[ProgressiveToolRail] pre_activate_tools requires a non-empty source"
+            )
+            return []
+        ability_manager = (
+            getattr(agent, "ability_manager", None) or self._tool_search_registry
+        )
+        get = getattr(ability_manager, "get", None)
+        if not callable(get):
+            logger.warning(
+                "[ProgressiveToolRail] pre_activate_tools found no ability manager"
+            )
+            return []
+        accepted: List[str] = []
+        fingerprints: Dict[str, str] = {}
+        for name in normalized:
+            card = get(name)
+            if not isinstance(card, ToolCard):
+                logger.warning(
+                    "[ProgressiveToolRail] pre_activate_tools: '%s' is not a "
+                    "registered tool card; skipped",
+                    name,
+                )
+                continue
+            if getattr(card, "exposure", ToolExposure.DIRECT) != ToolExposure.DEFERRED:
+                logger.warning(
+                    "[ProgressiveToolRail] pre_activate_tools: '%s' is not a "
+                    "deferred tool; skipped",
+                    name,
+                )
+                continue
+            fingerprint = self._preactivated_card_fingerprint(agent, name)
+            if fingerprint is None:
+                logger.warning(
+                    "[ProgressiveToolRail] pre_activate_tools: '%s' has no "
+                    "computable schema fingerprint; skipped",
+                    name,
+                )
+                continue
+            accepted.append(name)
+            fingerprints[name] = fingerprint
+        if not accepted:
+            return []
+        # The ledger records the grants per source; the fingerprints ride the
+        # shared fingerprint store (also used by search hits — both channels
+        # drift-check the same way). The discovered set is NOT written:
+        # pre-activation and search are separate authorization channels that
+        # only meet at the union check in ``_call_discovered_tool``.
+        ledger = self._get_preactivated_map(session)
+        granted = ledger.get(source) or []
+        ledger[source] = list(dict.fromkeys(granted + accepted))
+        self._set_preactivated_map(session, ledger)
+        self._set_preactivated_names(
+            session,
+            list(dict.fromkeys(self._get_preactivated_names(session) + accepted)),
+        )
+        existing_fingerprints = self._get_discovered_tool_fingerprints(session) or {}
+        existing_fingerprints.update(fingerprints)
+        self._set_discovered_tool_fingerprints(session, existing_fingerprints)
+        self._append_trace(
+            session,
+            {
+                "action": "pre_activate_tools",
+                "source": source,
+                "pre_activated": accepted,
+            },
+        )
+        return accepted
+
+    def revoke_pre_activated_tools(
+        self,
+        session: Any,
+        source: Optional[str] = None,
+    ) -> List[str]:
+        """Revoke pre-activated tools for this session (per source, or all).
+
+        The skill-gated counterpart of ending a skill: the source's grants
+        are revoked, and a name keeps its ``tool_call`` authorization only
+        while some OTHER source still pre-activates it. The user's own
+        ``tool_search`` discoveries are NEVER touched — pre-activation and
+        search share the authorization set, but only the pre-activation
+        ledger is consulted here. ``source=None`` revokes every source
+        (fail-closed path for an unresolvable completion).
+
+        Args:
+            session: The session whose pre-activation ledger to update.
+            source: The revoking source (e.g. the completing skill name);
+                None revokes every source.
+
+        Returns:
+            The names whose authorization was actually dropped.
+        """
+        if session is None:
+            return []
+        ledger = self._get_preactivated_map(session)
+        if not ledger:
+            return []
+        if source is None:
+            revoked_sources = {key: names for key, names in ledger.items()}
+            revoked_names = sorted(
+                {name for names in ledger.values() for name in names}
+            )
+            self._set_preactivated_map(session, {})
+        else:
+            source = str(source).strip()
+            if source not in ledger:
+                return []
+            revoked_names = sorted(set(ledger[source]))
+            revoked_sources = {source: ledger[source]}
+            del ledger[source]
+            self._set_preactivated_map(session, ledger)
+        if not revoked_names:
+            return []
+        # A name's PRE-ACTIVATION authorization drops when no source still
+        # grants it; the search channel is untouched (the user's tool_search
+        # discoveries keep the name callable — separate storage makes the
+        # revoke precise instead of filtered away). Fingerprints are cleaned
+        # by reference: only names no channel still authorizes.
+        still_granted = {
+            name
+            for names in self._get_preactivated_map(session).values()
+            for name in names
+        }
+        preactivated = set(self._get_preactivated_names(session))
+        to_drop = [name for name in revoked_names if name not in still_granted]
+        if to_drop:
+            self._set_preactivated_names(
+                session, [n for n in preactivated if n not in to_drop]
+            )
+            # Fingerprint cleanup by reference: keep entries a still-live
+            # channel (search or pre-activation) may still need.
+            still_searched = set(self._get_discovered_tools(session))
+            still_authorized = still_granted | still_searched
+            fingerprints = self._get_discovered_tool_fingerprints(session) or {}
+            cleaned = {
+                name: fingerprint
+                for name, fingerprint in fingerprints.items()
+                if name in still_authorized
+            }
+            if cleaned != fingerprints:
+                self._set_discovered_tool_fingerprints(session, cleaned)
+        self._append_trace(
+            session,
+            {
+                "action": "revoke_pre_activated_tools",
+                "source": source,
+                "revoked": revoked_names,
+                "dropped": to_drop,
+            },
+        )
+        return to_drop
+
     def _get_discovered_tools(self, session: Any) -> List[str]:
         if session is None:
             return []
@@ -801,6 +1095,14 @@ class ProgressiveToolRail(DeepAgentRail):
             if str(name).strip() and isinstance(fingerprint, str) and fingerprint.strip()
         }
 
+    def _set_discovered_tool_fingerprints(self, session: Any, fingerprints: Dict[str, str]) -> None:
+        """Persist the shared fingerprint store (search + pre-activation)."""
+        if session is None:
+            return
+        session.update_state(
+            {_DISCOVERED_TOOL_FINGERPRINTS_KEY: _encode_name_map(fingerprints)}
+        )
+
     def _set_discovered_tools(
         self,
         session: Any,
@@ -822,13 +1124,22 @@ class ProgressiveToolRail(DeepAgentRail):
                     if str(name).strip() and str(fingerprint).strip()
                 }
             )
+        # The fingerprint store is SHARED by both authorization channels
+        # (search hits and skill pre-activations). Trimming to the search
+        # list alone would erase a pre-activated tool's fingerprint — the
+        # next tool_call would then see a missing expected fingerprint and
+        # wrongly revoke the authorization. Keep every still-live channel's
+        # entries: this search list plus the current pre-activated names.
+        fingerprint_keep = set(normalized_names) | set(
+            self._get_preactivated_names(session)
+        )
         session.update_state(
             {
                 _DISCOVERED_TOOLS_KEY: normalized_names,
                 _DISCOVERED_TOOL_FINGERPRINTS_KEY: _encode_name_map(
                     {
                         name: discovered_fingerprints[name]
-                        for name in normalized_names
+                        for name in fingerprint_keep
                         if name in discovered_fingerprints
                     }
                 ),
@@ -874,17 +1185,96 @@ class ProgressiveToolRail(DeepAgentRail):
 
         if (
             ctx.extra.get(_NESTED_TOOL_CALL_KEY)
-            and tool_name in self._get_discovered_tools(session)
+            and tool_name in (
+                set(self._get_discovered_tools(session))
+                | set(self._get_preactivated_names(session))
+            )
         ):
             # Isolated rail tests and lightweight adapters may expose only the
             # cached ToolInfo inventory. The real AbilityManager path still
             # requires a registered card above; the fallback only confirms
-            # that the name came from this rail's search catalog.
+            # that the name came from one of this rail's two authorization
+            # channels (a search hit or a skill pre-activation).
             return
 
-        self._reject_tool_call(
-            ctx,
-            f"Deferred tool '{tool_name}' must be found with tool_search before it can be called.",
+        self._reject_tool_call(ctx, self._unauthorized_tool_hint(tool_name))
+
+    def _stale_authorization_hint(self, tool_name: str) -> str:
+        """Rejection message for a stale authorization (drifted/missing schema).
+
+        A searchable tool is re-found through tool_search; a skill-gated
+        (``searchable: False``) tool cannot be searched — its unlock path is
+        re-activating the skill that lists it.
+        """
+        card = self._lookup_card(tool_name)
+        if card is not None and self._is_preactivated_card(card):
+            return (
+                f"Skill-gated tool '{tool_name}' has changed. Activate the "
+                "skill that lists it (skill_tool) again."
+            )
+        return (
+            f"Deferred tool '{tool_name}' has changed; search it "
+            "again before calling it."
+        )
+
+    def _lookup_card(self, tool_name: str) -> Optional[ToolCard]:
+        """The registered card by name through the captured registry."""
+        ability_manager = self._tool_search_registry
+        get = getattr(ability_manager, "get", None)
+        card = get(tool_name) if callable(get) else None
+        return card if isinstance(card, ToolCard) else None
+
+    def _drop_stale_authorization(self, session: Any, tool_name: str) -> None:
+        """Drop a stale authorization precisely (both channels, by name)."""
+        preactivated = [
+            name for name in self._get_preactivated_names(session)
+            if name != tool_name
+        ]
+        self._set_preactivated_names(session, preactivated)
+        # Remove the tool from EVERY source's grant list in the per-source
+        # ledger (not just the union name set) so a later revoke by source
+        # does not resurrect or miscount it.
+        ledger = self._get_preactivated_map(session)
+        cleaned_ledger = {
+            source: [name for name in names if name != tool_name]
+            for source, names in ledger.items()
+        }
+        self._set_preactivated_map(session, cleaned_ledger)
+        discovered = [
+            name for name in self._get_discovered_tools(session)
+            if name != tool_name
+        ]
+        self._set_discovered_tools(session, discovered)
+        # Pop the one stale fingerprint directly: a re-trim through the
+        # search write path is list-based and could again drop unrelated
+        # pre-activated entries.
+        fingerprints = self._get_discovered_tool_fingerprints(session) or {}
+        if tool_name in fingerprints:
+            fingerprints = {
+                name: fp for name, fp in fingerprints.items() if name != tool_name
+            }
+            self._set_discovered_tool_fingerprints(session, fingerprints)
+
+    def _unauthorized_tool_hint(self, tool_name: str) -> str:
+        """Rejection message that tells the model how to unlock the tool.
+
+        Pre-activated tools (``searchable: False``) are unlocked by
+        activating the skill that lists them — pointing them at
+        ``tool_search`` would be a dead end, since they never appear in
+        search results. Ordinary deferred tools keep the search hint.
+        """
+        ability_manager = getattr(self, "_tool_search_registry", None)
+        get = getattr(ability_manager, "get", None)
+        card = get(tool_name) if callable(get) else None
+        if isinstance(card, ToolCard) and self._is_preactivated_card(card):
+            return (
+                f"Skill-gated tool '{tool_name}' is not callable yet. "
+                "Activate the skill that lists it (call skill_tool to read "
+                "its SKILL.md) first."
+            )
+        return (
+            f"Deferred tool '{tool_name}' must be returned by tool_search "
+            "before it can be called."
         )
 
     @staticmethod

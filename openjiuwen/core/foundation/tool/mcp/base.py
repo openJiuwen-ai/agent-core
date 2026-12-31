@@ -179,6 +179,16 @@ class McpServerConfig(BaseModel):
             "Opt-in for servers whose images the model must see (e.g. cua-driver screenshots)."
         ),
     )
+    skill_gated: bool = Field(
+        default=False,
+        description=(
+            "Whether this server's tools are skill-gated: hidden from the "
+            "searchable deferred catalog (tool_search cannot find them) and "
+            "unlocked only through a skill's metadata.include_tools "
+            "pre-activation. Declared here — the registration owns the "
+            "hiding right, SKILL.md only names what to pre-activate."
+        ),
+    )
     allowed_tools: Optional[List[str]] = Field(
         default=None,
         description=(

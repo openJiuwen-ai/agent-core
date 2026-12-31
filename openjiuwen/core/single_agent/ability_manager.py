@@ -1652,6 +1652,19 @@ class AbilityManager:
                             description=mcp_tool.description,
                             input_params=mcp_tool.parameters or {},
                         )
+                        if getattr(mcp_server, "skill_gated", False):
+                            # The registration owns the hiding right: a
+                            # skill-gated server's cards are unsearchable
+                            # (out of the tool_search catalog) from the
+                            # moment they materialize; only a skill's
+                            # include_tools pre-activation unlocks them.
+                            properties = existing_card.properties or {}
+                            metadata = properties.get("progressive_discovery")
+                            if not isinstance(metadata, dict):
+                                metadata = {}
+                            metadata["searchable"] = False
+                            properties["progressive_discovery"] = metadata
+                            existing_card.properties = properties
                         self.add(existing_card)
                     tool_infos.append(mcp_tool)
 
