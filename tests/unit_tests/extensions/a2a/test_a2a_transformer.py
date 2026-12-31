@@ -19,6 +19,7 @@ from a2a.types.a2a_pb2 import (
 
 from openjiuwen.extensions.a2a.a2a_transformer import A2ATransformer
 from openjiuwen.core.controller.schema.task import TaskStatus
+from openjiuwen.core.single_agent.schema.agent_result import Part as OjwPart
 
 
 class TestA2ATransformer:
@@ -190,7 +191,31 @@ class TestA2ATransformer:
         assert result.artifacts[0].parts[0].filename == "report.pdf"
         assert result.artifacts[0].parts[0].media_type == "application/pdf"
         assert result.artifacts[0].parts[0].metadata == {"source": "upload"}
-        assert result.artifacts[0].parts[1].data == 'struct_value {\n  fields {\n    key: "title"\n    value {\n      string_value: "Quarterly Report"\n    }\n  }\n}\n'
+        assert result.artifacts[0].parts[1].data == {"title": "Quarterly Report"}
+
+    def test_part_data_round_trips_structured_and_string_values(self):
+        payload = {"a": 1, "nested": {"items": ["x", 2, True], "empty": None}}
+        a2a_part = A2ATransformer.to_a2a_part(OjwPart(data=payload))
+        restored = A2ATransformer._a2a_part_to_part(a2a_part)
+        assert restored.data == payload
+
+        text_part = A2ATransformer.to_a2a_part(OjwPart(data="hello"))
+        restored_text = A2ATransformer._a2a_part_to_part(text_part)
+        assert restored_text.data == "hello"
+
+    def test_a2a_value_kinds_are_decoded_to_python_values(self):
+        data_part = Part()
+        data_part.data.number_value = 3.5
+        assert A2ATransformer._a2a_part_to_part(data_part).data == 3.5
+
+        data_part.data.bool_value = True
+        assert A2ATransformer._a2a_part_to_part(data_part).data is True
+
+        data_part.data.list_value.values.add().string_value = "x"
+        assert A2ATransformer._a2a_part_to_part(data_part).data == ["x"]
+
+        data_part.data.null_value = 0
+        assert A2ATransformer._a2a_part_to_part(data_part).data is None
 
     def test_from_a2a_task_should_return_agent_result(self):
         task = Task(
