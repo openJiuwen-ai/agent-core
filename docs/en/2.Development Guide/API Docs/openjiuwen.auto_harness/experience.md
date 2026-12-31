@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.experience
+# openjiuwen.rsi.harness_rsi.auto_harness.experience
 
 Auto Harness Experience Store module, providing persistent storage for experience records and active context synthesis capabilities. Experiences are archived in JSONL format with keyword search and time-decay sorting support. The synthesizer condenses recent experiences into markdown snippets injectable into prompts.
 
@@ -8,7 +8,7 @@ Submodules:
 
 ---
 
-## class openjiuwen.auto_harness.experience.experience_store.ExperienceStore
+## class openjiuwen.rsi.harness_rsi.auto_harness.experience.experience_store.ExperienceStore
 
 ```python
 class ExperienceStore:
@@ -83,7 +83,7 @@ Get a single experience record by ID.
 
 ---
 
-## class openjiuwen.auto_harness.experience.synthesizer.ActiveContextSynthesizer
+## class openjiuwen.rsi.harness_rsi.auto_harness.experience.synthesizer.ActiveContextSynthesizer
 
 ```python
 class ActiveContextSynthesizer:

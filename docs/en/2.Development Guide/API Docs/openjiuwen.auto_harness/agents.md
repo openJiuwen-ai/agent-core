@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.agents
+# openjiuwen.rsi.harness_rsi.auto_harness.agents
 
 Agent factory function module, providing a unified entry point for creating agents required by each Auto Harness stage. Each factory function encapsulates the prompt, rails, toolset, and sub-agent configuration for the corresponding stage, returning a ready-to-run `DeepAgent` instance.
 
@@ -7,7 +7,7 @@ Submodules:
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_auto_harness_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_auto_harness_agent
 
 ```python
 def create_auto_harness_agent(
@@ -43,7 +43,7 @@ Create the main task implementation agent. This agent is the core coding agent i
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_commit_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_commit_agent
 
 ```python
 def create_commit_agent(
@@ -65,7 +65,7 @@ Create a dedicated commit stage agent. Built on the main agent but with task loo
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_assess_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_assess_agent
 
 ```python
 def create_assess_agent(
@@ -85,7 +85,7 @@ Create the assessment stage agent. Uses read-only rails (no edit safety rail), l
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_plan_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_plan_agent
 
 ```python
 def create_plan_agent(
@@ -105,7 +105,7 @@ Create the planning stage agent. Uses read-only rails, loads the `plan` skill, a
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_eval_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_eval_agent
 
 ```python
 def create_eval_agent(
@@ -125,7 +125,7 @@ Create the evaluation agent used in verify-fix loops. Uses read-only rails, load
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_select_pipeline_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_select_pipeline_agent
 
 ```python
 def create_select_pipeline_agent(
@@ -145,7 +145,7 @@ Create the pipeline selection agent. Uses read-only rails, loads the `select_pip
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_design_ext_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_design_ext_agent
 
 ```python
 def create_design_ext_agent(
@@ -165,7 +165,7 @@ Create the Phase 2 extension design agent. Uses read-only rails, loads the `desi
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_pr_draft_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_pr_draft_agent
 
 ```python
 def create_pr_draft_agent(
@@ -189,7 +189,7 @@ Create a communicate-only PR draft agent. Uses read-only rails, loads the `commu
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_learnings_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_learnings_agent
 
 ```python
 def create_learnings_agent(
@@ -213,7 +213,7 @@ Create the session experience reflection agent. Uses read-only rails, loads the 
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_merge_ext_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_merge_ext_agent
 
 ```python
 def create_merge_ext_agent(
@@ -235,7 +235,7 @@ Create the merge extension fix agent. The workspace is locked to the `merged_ext
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_activate_guide_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_activate_guide_agent
 
 ```python
 def create_activate_guide_agent(

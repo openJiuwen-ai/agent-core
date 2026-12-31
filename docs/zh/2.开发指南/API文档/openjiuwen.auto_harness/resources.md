@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.resources
+# openjiuwen.rsi.harness_rsi.auto_harness.resources
 
 Auto Harness 资源配置模板参考。包含两个 YAML 配置文件模板：`config.yaml`（主配置）和 `ci_gate.yaml`（CI 门禁配置）。这些文件定义了 auto-harness 运行时的行为参数，不是 Python API，而是部署和运维层面的配置参考。
 

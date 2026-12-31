@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.stages
+# openjiuwen.rsi.harness_rsi.auto_harness.stages
 
 内置 auto-harness 阶段模块。每个阶段（stage）对应流水线中的一个执行步骤，通过统一的 `BaseStage` 接口实现流式输出。阶段分为 session 级别（跨任务）和 task 级别（单任务）两种作用域，由 `SessionStage` 和 `TaskStage` 分别承载。
 
@@ -19,10 +19,10 @@
 
 ## 基础
 
-### class openjiuwen.auto_harness.stages.base.BaseStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.BaseStage
 
 ```
-class openjiuwen.auto_harness.stages.base.BaseStage
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.BaseStage
 
 def __init__(self) -> None
 ```
@@ -61,10 +61,10 @@ async stream(self, ctx: "SessionContext | TaskContext") -> AsyncIterator[StageEv
 
 ---
 
-### class openjiuwen.auto_harness.stages.base.SessionStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.SessionStage
 
 ```
-class openjiuwen.auto_harness.stages.base.SessionStage(BaseStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.SessionStage(BaseStage)
 ```
 
 Session 级别阶段的基类。`scope` 固定为 `"session"`。
@@ -82,10 +82,10 @@ async stream(self, ctx: "SessionContext") -> AsyncIterator[StageEvent]
 
 ---
 
-### class openjiuwen.auto_harness.stages.base.TaskStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.TaskStage
 
 ```
-class openjiuwen.auto_harness.stages.base.TaskStage(BaseStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.TaskStage(BaseStage)
 ```
 
 Task 级别阶段的基类。`scope` 固定为 `"task"`。
@@ -103,10 +103,10 @@ async stream(self, ctx: "TaskContext") -> AsyncIterator[StageEvent]
 
 ---
 
-### function openjiuwen.auto_harness.stages.base.scope_output_event_stage
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.base.scope_output_event_stage
 
 ```
-openjiuwen.auto_harness.stages.base.scope_output_event_stage(event: Any, stage: str) -> Any
+openjiuwen.rsi.harness_rsi.auto_harness.stages.base.scope_output_event_stage(event: Any, stage: str) -> Any
 ```
 
 将嵌套的 agent 进度事件限定到外部阶段。如果事件是 `OutputSchema` 且类型为 `"message"` 或 `"stage_result"`，则在 payload 中设置 `stage` 字段。
@@ -121,10 +121,10 @@ openjiuwen.auto_harness.stages.base.scope_output_event_stage(event: Any, stage: 
 
 ## Assess
 
-### class openjiuwen.auto_harness.stages.assess.AssessStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.AssessStage
 
 ```
-class openjiuwen.auto_harness.stages.assess.AssessStage(SessionStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.AssessStage(SessionStage)
 ```
 
 所有 assess 系列阶段的抽象基类。
@@ -146,10 +146,10 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.stages.assess.MetaAssessStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.MetaAssessStage
 
 ```
-class openjiuwen.auto_harness.stages.assess.MetaAssessStage(AssessStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.MetaAssessStage(AssessStage)
 ```
 
 评估当前 session 对应的仓库状态。调用 `run_assess_stream` 流式生成评估报告，并在完成后产出 `AssessmentArtifact`。
@@ -169,10 +169,10 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.stages.assess.ExtendAssessStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.ExtendAssessStage
 
 ```
-class openjiuwen.auto_harness.stages.assess.ExtendAssessStage(AssessStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.ExtendAssessStage(AssessStage)
 ```
 
 分析 runtime extension 能力缺口。使用 assess agent 执行差距分析，产出 `GapAnalysisArtifact`。
@@ -196,10 +196,10 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### function openjiuwen.auto_harness.stages.assess.run_assess_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_assess_stream
 
 ```
-openjiuwen.auto_harness.stages.assess.run_assess_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_assess_stream(
     config: AutoHarnessConfig,
     experience_store: "ExperienceStore",
     *,
@@ -220,10 +220,10 @@ openjiuwen.auto_harness.stages.assess.run_assess_stream(
 
 ---
 
-### function openjiuwen.auto_harness.stages.assess.run_gap_analysis
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_gap_analysis
 
 ```
-openjiuwen.auto_harness.stages.assess.run_gap_analysis(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_gap_analysis(
     config: AutoHarnessConfig,
     harness_state: str,
 ) -> List[Gap]
@@ -241,10 +241,10 @@ openjiuwen.auto_harness.stages.assess.run_gap_analysis(
 
 ## Plan
 
-### class openjiuwen.auto_harness.stages.plan.PlanStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.PlanStage
 
 ```
-class openjiuwen.auto_harness.stages.plan.PlanStage(SessionStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.PlanStage(SessionStage)
 ```
 
 所有 plan 系列阶段的抽象基类。
@@ -266,10 +266,10 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.stages.plan.MetaPlanStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.MetaPlanStage
 
 ```
-class openjiuwen.auto_harness.stages.plan.MetaPlanStage(PlanStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.MetaPlanStage(PlanStage)
 ```
 
 为当前 session 生成任务计划。调用 `run_plan_stream` 流式生成计划文本，解析为任务列表后产出 `TaskPlanArtifact`。规划阶段只保留最高优先级的 1 个任务。
@@ -290,10 +290,10 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.stages.plan.ExtendPlanStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.ExtendPlanStage
 
 ```
-class openjiuwen.auto_harness.stages.plan.ExtendPlanStage(PlanStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.ExtendPlanStage(PlanStage)
 ```
 
 将能力缺口转化为具体的扩展设计方案。消费 `gap_analysis` 产物，产出 `ExtensionDesignArtifact`。
@@ -318,10 +318,10 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### function openjiuwen.auto_harness.stages.plan.run_plan_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.run_plan_stream
 
 ```
-openjiuwen.auto_harness.stages.plan.run_plan_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.run_plan_stream(
     config: AutoHarnessConfig,
     assessment: str,
     experience_store: "ExperienceStore",
@@ -346,10 +346,10 @@ openjiuwen.auto_harness.stages.plan.run_plan_stream(
 
 ## Implement
 
-### class openjiuwen.auto_harness.stages.implement.ImplementStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ImplementStage
 
 ```
-class openjiuwen.auto_harness.stages.implement.ImplementStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ImplementStage(TaskStage)
 ```
 
 所有 implement 系列阶段的抽象基类。
@@ -371,10 +371,10 @@ async stream(self, ctx: TaskContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.stages.implement.MetaImplementStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.MetaImplementStage
 
 ```
-class openjiuwen.auto_harness.stages.implement.MetaImplementStage(ImplementStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.MetaImplementStage(ImplementStage)
 ```
 
 执行当前任务的代码修改。调用 `run_implement_stream` 流式驱动 task agent 完成改码，并通过 git status/diff 提取实际修改文件列表，产出 `CodeChangeArtifact`。
@@ -392,10 +392,10 @@ async stream(self, ctx: TaskContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.stages.implement.ExtendImplementStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ExtendImplementStage
 
 ```
-class openjiuwen.auto_harness.stages.implement.ExtendImplementStage(ImplementStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ExtendImplementStage(ImplementStage)
 ```
 
 将一个扩展设计物化到 task worktree 中。消费 `extension_target`（`ExtensionDesign`），产出 `ExtensionBuildArtifact`。
@@ -419,10 +419,10 @@ async stream(self, ctx: TaskContext) -> AsyncIterator[Any]
 
 ---
 
-### function openjiuwen.auto_harness.stages.implement.run_implement_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.run_implement_stream
 
 ```
-openjiuwen.auto_harness.stages.implement.run_implement_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.run_implement_stream(
     agent: "DeepAgent | None",
     task: OptimizationTask,
     related: list[Experience],
@@ -444,10 +444,10 @@ openjiuwen.auto_harness.stages.implement.run_implement_stream(
 
 ---
 
-### function openjiuwen.auto_harness.stages.implement.promote_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.promote_runtime
 
 ```
-openjiuwen.auto_harness.stages.implement.promote_runtime(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.promote_runtime(
     ctx: "TaskContext",
 ) -> "RuntimeExtensionArtifact"
 ```
@@ -463,10 +463,10 @@ openjiuwen.auto_harness.stages.implement.promote_runtime(
 
 ## Verify
 
-### class openjiuwen.auto_harness.stages.verify.VerifyStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.VerifyStage
 
 ```
-class openjiuwen.auto_harness.stages.verify.VerifyStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.VerifyStage(TaskStage)
 ```
 
 所有 verify 系列阶段的抽象基类。
@@ -488,10 +488,10 @@ async stream(self, ctx: TaskContext) -> Any
 
 ---
 
-### class openjiuwen.auto_harness.stages.verify.MetaVerifyStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.MetaVerifyStage
 
 ```
-class openjiuwen.auto_harness.stages.verify.MetaVerifyStage(VerifyStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.MetaVerifyStage(VerifyStage)
 ```
 
 为当前任务运行 CI 门禁和修复循环。消费 `code_change` 产物，产出 `VerifyReportArtifact`。
@@ -512,10 +512,10 @@ async stream(self, ctx: TaskContext) -> AsyncIterator[Any]
 
 ---
 
-### class openjiuwen.auto_harness.stages.verify.ExtendVerifyStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.ExtendVerifyStage
 
 ```
-class openjiuwen.auto_harness.stages.verify.ExtendVerifyStage(VerifyStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.ExtendVerifyStage(VerifyStage)
 ```
 
 验证扩展的 manifest、import、lint 和构造函数。消费 `extension_build` 产物，产出 `extension_build` 和 `verify_report`。
@@ -547,10 +547,10 @@ async stream(self, ctx: TaskContext) -> AsyncIterator[Any]
 
 ## Commit
 
-### class openjiuwen.auto_harness.stages.commit.CommitRoundResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitRoundResult
 
 ```
-class openjiuwen.auto_harness.stages.commit.CommitRoundResult
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitRoundResult
 ```
 
 单次提交尝试的结构化结果。
@@ -563,10 +563,10 @@ class openjiuwen.auto_harness.stages.commit.CommitRoundResult
 
 ---
 
-### class openjiuwen.auto_harness.stages.commit.CommitStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitStage
 
 ```
-class openjiuwen.auto_harness.stages.commit.CommitStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitStage(TaskStage)
 ```
 
 为当前任务创建 git 提交。消费 `verify_report` 产物，产出 `commit_result`。采用确定性提交策略：收集提交事实、校验 issue 目标对齐、自动 `git add` + `git commit`。
@@ -594,10 +594,10 @@ async stream(self, ctx: TaskContext) -> AsyncIterator[Any]
 
 ## Publish
 
-### class openjiuwen.auto_harness.stages.publish_pr.PublishPRStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.publish_pr.PublishPRStage
 
 ```
-class openjiuwen.auto_harness.stages.publish_pr.PublishPRStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.publish_pr.PublishPRStage(TaskStage)
 ```
 
 推送分支、创建 PR 并完成任务结果。消费 `verify_report` 和 `commit_result`，产出 `pull_request` 和 `task_result`。
@@ -632,10 +632,10 @@ async stream(self, ctx: TaskContext) -> AsyncIterator[StageResult]
 
 ## Learnings
 
-### class openjiuwen.auto_harness.stages.learnings.LearningsStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.LearningsStage
 
 ```
-class openjiuwen.auto_harness.stages.learnings.LearningsStage(SessionStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.LearningsStage(SessionStage)
 ```
 
 Session 结束后记录经验。消费 `session_results` 产物，产出更新后的 `session_results`。
@@ -661,10 +661,10 @@ async stream(self, ctx: SessionContext) -> AsyncIterator[Any]
 
 ---
 
-### function openjiuwen.auto_harness.stages.learnings.run_learnings
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.run_learnings
 
 ```
-openjiuwen.auto_harness.stages.learnings.run_learnings(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.run_learnings(
     config: AutoHarnessConfig,
     results: List[CycleResult],
     experience_store: "ExperienceStore",
@@ -687,10 +687,10 @@ Session 结束后的反思与经验记录（流式）。
 
 ## Activate
 
-### class openjiuwen.auto_harness.stages.activate.LoadedComponents
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.LoadedComponents
 
 ```
-class openjiuwen.auto_harness.stages.activate.LoadedComponents
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.LoadedComponents
 ```
 
 热加载的扩展组件信息。
@@ -702,10 +702,10 @@ class openjiuwen.auto_harness.stages.activate.LoadedComponents
 
 ---
 
-### class openjiuwen.auto_harness.stages.activate.ExtendActivateStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.ExtendActivateStage
 
 ```
-class openjiuwen.auto_harness.stages.activate.ExtendActivateStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.ExtendActivateStage(TaskStage)
 ```
 
 激活阶段：预览扩展信息、等待用户确认、执行热加载。消费 `runtime_extension` 和 `verify_report`，产出 `activate_decision`。
@@ -736,10 +736,10 @@ async stream(self, ctx: "TaskContext") -> AsyncIterator[Any]
 
 ---
 
-### function openjiuwen.auto_harness.stages.activate.unload_extension
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.unload_extension
 
 ```
-openjiuwen.auto_harness.stages.activate.unload_extension(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.unload_extension(
     runtime_ext: RuntimeExtensionArtifact,
     session_id: str,
 ) -> None
@@ -755,10 +755,10 @@ openjiuwen.auto_harness.stages.activate.unload_extension(
 
 ## Merge
 
-### class openjiuwen.auto_harness.stages.merge.MergeSuccessResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeSuccessResult
 
 ```
-class openjiuwen.auto_harness.stages.merge.MergeSuccessResult
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeSuccessResult
 ```
 
 合并成功时产出的结构化结果，与状态事件区分。
@@ -768,10 +768,10 @@ class openjiuwen.auto_harness.stages.merge.MergeSuccessResult
 
 ---
 
-### class openjiuwen.auto_harness.stages.merge.MergeActivationBlock
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeActivationBlock
 
 ```
-class openjiuwen.auto_harness.stages.merge.MergeActivationBlock
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeActivationBlock
 ```
 
 合并多个已验证的运行时扩展并执行静态检查。首次静态检查失败时创建 merge agent 进行修复，最多重试 3 轮。成功时 yield `MergeSuccessResult` 和 `"success"` 状态事件；耗尽重试时抛出 `MergedExtensionError`。
@@ -800,10 +800,10 @@ async stream(self, orchestrator: Any, verified_tasks: list[VerifiedExtensionTask
 
 ## Select Pipeline
 
-### function openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline_stream
 
 ```
-openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline_stream(
     config: AutoHarnessConfig,
     task: OptimizationTask,
     *,
@@ -824,10 +824,10 @@ openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline_stream(
 
 ---
 
-### function openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline
 
 ```
-openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline(
     config: AutoHarnessConfig,
     task: OptimizationTask,
     *,

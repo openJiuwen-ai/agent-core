@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.agents
+# openjiuwen.rsi.harness_rsi.auto_harness.agents
 
 Agent 工厂函数模块，提供 Auto Harness 各阶段所需 Agent 的统一创建入口。每个工厂函数封装了对应阶段的 prompt、rails、工具集和子 Agent 配置，返回一个可直接运行的 `DeepAgent` 实例。
 
@@ -7,7 +7,7 @@ Agent 工厂函数模块，提供 Auto Harness 各阶段所需 Agent 的统一�
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_auto_harness_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_auto_harness_agent
 
 ```python
 def create_auto_harness_agent(
@@ -43,7 +43,7 @@ def create_auto_harness_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_commit_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_commit_agent
 
 ```python
 def create_commit_agent(
@@ -65,7 +65,7 @@ def create_commit_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_assess_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_assess_agent
 
 ```python
 def create_assess_agent(
@@ -85,7 +85,7 @@ def create_assess_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_plan_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_plan_agent
 
 ```python
 def create_plan_agent(
@@ -105,7 +105,7 @@ def create_plan_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_eval_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_eval_agent
 
 ```python
 def create_eval_agent(
@@ -125,7 +125,7 @@ def create_eval_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_select_pipeline_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_select_pipeline_agent
 
 ```python
 def create_select_pipeline_agent(
@@ -145,7 +145,7 @@ def create_select_pipeline_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_design_ext_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_design_ext_agent
 
 ```python
 def create_design_ext_agent(
@@ -165,7 +165,7 @@ def create_design_ext_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_pr_draft_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_pr_draft_agent
 
 ```python
 def create_pr_draft_agent(
@@ -189,7 +189,7 @@ def create_pr_draft_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_learnings_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_learnings_agent
 
 ```python
 def create_learnings_agent(
@@ -213,7 +213,7 @@ def create_learnings_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_merge_ext_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_merge_ext_agent
 
 ```python
 def create_merge_ext_agent(
@@ -235,7 +235,7 @@ def create_merge_ext_agent(
 
 ---
 
-## openjiuwen.auto_harness.agents.factory.create_activate_guide_agent
+## openjiuwen.rsi.harness_rsi.auto_harness.agents.factory.create_activate_guide_agent
 
 ```python
 def create_activate_guide_agent(

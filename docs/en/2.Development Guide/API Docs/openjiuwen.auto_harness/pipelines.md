@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.pipelines
+# openjiuwen.rsi.harness_rsi.auto_harness.pipelines
 
 Auto Harness pipeline implementation subpackage, defining the base interface and concrete implementations of pipelines. Pipelines are the core orchestration units of auto-harness, responsible for combining multiple stages in sequence or dependency order. Two built-in pipelines: `meta_evolve_pipeline` (the default meta-evolution pipeline, executing assessment, planning, implementation, verification, commit, publishing, and experience summarization) and `extended_evolve_pipeline` (the extended evolution pipeline, executing competitor gap analysis, extension design, parallel implementation/verification, and activation merging).
 
@@ -9,7 +9,7 @@ Submodules:
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.normalize_pipeline_name
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.normalize_pipeline_name
 
 ```
 normalize_pipeline_name(name: str) -> str
@@ -24,11 +24,11 @@ Normalize legacy pipeline names to current built-in names. Mapping: `"pr_pipelin
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.base.PipelineStageMap
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.PipelineStageMap
 
 ```
 @dataclass(frozen=True)
-class openjiuwen.auto_harness.pipelines.base.PipelineStageMap
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.PipelineStageMap
 ```
 
 Slot -> stage class binding map. Used to declare the stage implementation class corresponding to each stage slot in a pipeline.
@@ -50,10 +50,10 @@ Instantiate the stage bound to the specified slot.
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.base.BasePipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.BasePipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.base.BasePipeline
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.base.BasePipeline
 ```
 
 Base interface for explicit pipeline orchestration. Subclasses declare pipeline metadata and stage bindings by setting `name`, `description`, `expected_outputs`, `stage_map`, and `stage_order` class attributes. Provides common capabilities for stage streaming execution, result capture, and failure detection.
@@ -99,10 +99,10 @@ Instantiate the stage bound to the specified slot.
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.MetaEvolvePipeline(BasePipeline)
 ```
 
 Built-in meta-evolution pipeline. Executes the full assess -> plan -> implement -> verify -> commit -> publish -> learnings flow. The assess and plan stages run in a read-only snapshot worktree to ensure analysis is based on the latest remote base branch.
@@ -173,7 +173,7 @@ Run the planning stage and capture results.
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.meta_evolve_task_pipeline.prepare_task_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.meta_evolve_task_pipeline.prepare_task_runtime
 
 ```
 async prepare_task_runtime(orchestrator: 'AutoHarnessOrchestrator', task: OptimizationTask) -> TaskRuntime
@@ -189,10 +189,10 @@ Prepare worktree, agents, and rails for a single task. Creates an isolated workt
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.meta_evolve_pipeline.PRTaskPipeline(BasePipeline)
 ```
 
 Task-level pipeline for the meta-evolution pipeline. Executes the full flow for a single task: implement -> verify -> commit -> publish PR. Stops subsequent stages on failure.
@@ -255,10 +255,10 @@ Run a single task within timeout protection. Creates worktree and runtime, execu
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtendedEvolvePipeline(BasePipeline)
 ```
 
 Session-level pipeline for isolated extension evolution. Executes competitor gap assessment -> extension design -> dependency-wave parallel implementation/verification -> activation (single extension activates directly, multiple extensions merge first then activate).
@@ -280,7 +280,7 @@ Execute the extended evolution pipeline. First ensures community skill source re
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.build_extension_task
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.build_extension_task
 
 ```
 build_extension_task(design: ExtensionDesign) -> OptimizationTask
@@ -295,7 +295,7 @@ Build task wrapper to reuse task context for extension execution. Generated topi
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.prepare_extension_task_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.prepare_extension_task_runtime
 
 ```
 async prepare_extension_task_runtime(orchestrator: 'AutoHarnessOrchestrator', design: ExtensionDesign, *, configure_shared_workspace: bool = True) -> TaskRuntime
@@ -312,11 +312,11 @@ Prepare clean worktree for single extension build. Creates isolated worktree, co
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
 
 ```
 @dataclass
-class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.extension_task_pipeline.VerifiedExtensionTask
 ```
 
 A verified, serially activatable extension task.
@@ -328,10 +328,10 @@ A verified, serially activatable extension task.
 
 ---
 
-### class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline
+### class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline
 
 ```
-class openjiuwen.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline(BasePipeline)
+class openjiuwen.rsi.harness_rsi.auto_harness.pipelines.extended_evolve_pipeline.ExtensionTaskPipeline(BasePipeline)
 ```
 
 Task-level pipeline to build, verify, commit, and publish PR for a single generated runtime extension.

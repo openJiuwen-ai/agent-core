@@ -10,4 +10,4 @@ This section contains the API documentation for the main openJiuwen packages.
 | [`openjiuwen.harness`](./openjiuwen.harness.README.md) | Agent harness framework: DeepAgent with built-in planning, context management, sub-agent spawning, rails, tools, and long-term memory. |
 | [`openjiuwen.agent_evolving`](./openjiuwen.agent_evolving.README.md) | Self-evolution framework: online RL training, experience store, signal collection, and trajectory management. |
 | [`openjiuwen.extensions`](./openjiuwen.extensions.README.md) | Optional extensions, such as `message_queue`. |
-| [`openjiuwen.auto_harness`](./openjiuwen.auto_harness.README.md) | Autonomous optimization harness framework: orchestrator, pipelines, stages, rails, and experience store. |
+| [`openjiuwen.rsi.harness_rsi.auto_harness`](./openjiuwen.auto_harness.README.md) | Autonomous optimization harness framework: orchestrator, pipelines, stages, rails, and experience store. |

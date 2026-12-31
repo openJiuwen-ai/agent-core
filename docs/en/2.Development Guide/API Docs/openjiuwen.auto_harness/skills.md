@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.skills
+# openjiuwen.rsi.harness_rsi.auto_harness.skills
 
 Auto Harness skill reference. Each skill is a `SKILL.md` prompt file defining behavioral specifications and workflow constraints for auto-harness stage agents. Skill files are loaded by agents at runtime and injected into the LLM context as part of the system prompt.
 

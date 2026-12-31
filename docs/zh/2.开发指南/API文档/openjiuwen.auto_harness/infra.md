@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.infra
+# openjiuwen.rsi.harness_rsi.auto_harness.infra
 
 Auto Harness 基础设施子包，提供 CI 门控执行、Git 操作、worktree 管理、运行时扩展清单解析与合并、agent 输出解析、流水线选择、PR 模板获取、社区 skill 管理以及编辑范围约束等能力。这些模块为 auto-harness 编排器（orchestrator）和各级流水线提供底层支撑，不包含业务逻辑本身。
 
@@ -25,10 +25,10 @@ Auto Harness 基础设施子包，提供 CI 门控执行、Git 操作、worktree
 
 ## 运行时与门控
 
-### class openjiuwen.auto_harness.infra.ci_gate_runner.CIGateRunner
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.ci_gate_runner.CIGateRunner
 
 ```
-class openjiuwen.auto_harness.infra.ci_gate_runner.CIGateRunner(workspace: str, config_path: str = '', python_executable: str = '', install_command: str = '')
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.ci_gate_runner.CIGateRunner(workspace: str, config_path: str = '', python_executable: str = '', install_command: str = '')
 ```
 
 执行 CI 门控检查并返回结构化结果。从 YAML 配置文件加载门控定义，支持 lint（ruff / codespell / pylint）、type-check（mypy）和 test（pytest）等门控类型，并对 lint 和 type-check 门控执行基于变更行范围的过滤，仅报告实际修改行上的违规。
@@ -57,7 +57,7 @@ class openjiuwen.auto_harness.infra.ci_gate_runner.CIGateRunner(workspace: str, 
 
 ---
 
-### function openjiuwen.auto_harness.infra.ci_gate_runner.decode_stdout
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.ci_gate_runner.decode_stdout
 
 ```
 decode_stdout(stdout: bytes) -> str
@@ -72,11 +72,11 @@ decode_stdout(stdout: bytes) -> str
 
 ---
 
-### class openjiuwen.auto_harness.infra.fix_loop.FixLoopResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.fix_loop.FixLoopResult
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopResult
 ```
 
 修复循环执行结果。
@@ -89,10 +89,10 @@ class openjiuwen.auto_harness.infra.fix_loop.FixLoopResult
 
 ---
 
-### class openjiuwen.auto_harness.infra.fix_loop.FixLoopController
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopController
 
 ```
-class openjiuwen.auto_harness.infra.fix_loop.FixLoopController(phase1_max_retries: int = 10, phase2_max_retries: int = 9, timeout_per_attempt: float = 600.0)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.fix_loop.FixLoopController(phase1_max_retries: int = 10, phase2_max_retries: int = 9, timeout_per_attempt: float = 600.0)
 ```
 
 两阶段 CI 修复循环。Phase 1 — 直接修复：运行 CI -> 解析错误 -> agent 修复 -> 重试。Phase 2 — 评审修复：evaluator 审查质量，不通过则继续修复。
@@ -119,10 +119,10 @@ async run(ci_runner: Callable[[], Coroutine[Any, Any, Any]], agent_fixer: Callab
 
 ---
 
-### class openjiuwen.auto_harness.infra.session_budget.SessionBudgetController
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.session_budget.SessionBudgetController
 
 ```
-class openjiuwen.auto_harness.infra.session_budget.SessionBudgetController(wall_clock_secs: float = 3600.0, cost_limit_usd: float = 10.0, task_timeout_secs: float = 1200.0)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.session_budget.SessionBudgetController(wall_clock_secs: float = 3600.0, cost_limit_usd: float = 10.0, task_timeout_secs: float = 1200.0)
 ```
 
 管理单次会话的时钟预算与 API 成本预算。当消耗达到 80% 阈值时自动发出警告日志。
@@ -187,10 +187,10 @@ print(f"剩余时间: {budget.remaining_secs:.0f}s")
 
 ## Git 与 Worktree
 
-### class openjiuwen.auto_harness.infra.git_operations.GitOperations
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.git_operations.GitOperations
 
 ```
-class openjiuwen.auto_harness.infra.git_operations.GitOperations(workspace: str, remote: str = '', base_branch: str = 'develop', fork_owner: str = '', upstream_owner: str = 'openJiuwen', upstream_repo: str = 'agent-core', gitcode_username: str = '', gitcode_token: str = '', user_name: str = '', user_email: str = '')
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.git_operations.GitOperations(workspace: str, remote: str = '', base_branch: str = 'develop', fork_owner: str = '', upstream_owner: str = 'openJiuwen', upstream_repo: str = 'agent-core', gitcode_username: str = '', gitcode_token: str = '', user_name: str = '', user_email: str = '')
 ```
 
 Git 操作（orchestrator 基础设施）。封装分支创建、状态收集、文件暂存、提交、推送和通过 GitCode API 创建 PR 等操作。所有 git 命令输出均自动清除凭据信息。
@@ -410,10 +410,10 @@ async create_pr(title: str, body: str, head_branch: str) -> Dict[str, Any]
 
 ---
 
-### class openjiuwen.auto_harness.infra.worktree_manager.WorktreeManager
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.worktree_manager.WorktreeManager
 
 ```
-class openjiuwen.auto_harness.infra.worktree_manager.WorktreeManager(config: 'AutoHarnessConfig')
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.worktree_manager.WorktreeManager(config: 'AutoHarnessConfig')
 ```
 
 为每个 task 创建和清理 git worktree。工作流：有 `local_repo` 时直接 fetch + worktree add；无 `local_repo` 时先确保 clone 缓存再 fetch + worktree add。
@@ -451,7 +451,7 @@ async cleanup(worktree_path: str) -> None
 
 ---
 
-### function openjiuwen.auto_harness.infra.git_auth.build_git_auth_env
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.git_auth.build_git_auth_env
 
 ```
 build_git_auth_env(*, username: str = '', token: str = '') -> Dict[str, str]
@@ -469,10 +469,10 @@ build_git_auth_env(*, username: str = '', token: str = '') -> Dict[str, str]
 
 ## 运行时扩展
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.MetaSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.MetaSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.MetaSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.MetaSchema(BaseModel)
 ```
 
 治理元数据 — 用于显示和权限管理。
@@ -484,10 +484,10 @@ class openjiuwen.auto_harness.infra.runtime_manifest.MetaSchema(BaseModel)
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.SectionSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SectionSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.SectionSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SectionSchema(BaseModel)
 ```
 
 单个 prompt 区段条目。
@@ -500,10 +500,10 @@ class openjiuwen.auto_harness.infra.runtime_manifest.SectionSchema(BaseModel)
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.ToolResourceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ToolResourceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.ToolResourceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ToolResourceSchema(BaseModel)
 ```
 
 工具资源规格。
@@ -520,10 +520,10 @@ class openjiuwen.auto_harness.infra.runtime_manifest.ToolResourceSchema(BaseMode
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.RailResourceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RailResourceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.RailResourceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RailResourceSchema(BaseModel)
 ```
 
 Rail 资源规格。
@@ -539,10 +539,10 @@ Rail 资源规格。
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.SkillsSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SkillsSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.SkillsSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.SkillsSchema(BaseModel)
 ```
 
 Skills 配置。
@@ -553,10 +553,10 @@ Skills 配置。
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.McpResourceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.McpResourceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.McpResourceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.McpResourceSchema(BaseModel)
 ```
 
 MCP 服务器规格。
@@ -577,10 +577,10 @@ MCP 服务器规格。
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.ResourcesSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ResourcesSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.ResourcesSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.ResourcesSchema(BaseModel)
 ```
 
 所有运行时资源：tools、rails、skills、MCPs。
@@ -593,10 +593,10 @@ class openjiuwen.auto_harness.infra.runtime_manifest.ResourcesSchema(BaseModel)
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.PromptsSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.PromptsSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.PromptsSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.PromptsSchema(BaseModel)
 ```
 
 Prompt 区段声明。
@@ -606,10 +606,10 @@ Prompt 区段声明。
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.WorkspaceSchema
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.WorkspaceSchema
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.WorkspaceSchema(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.WorkspaceSchema(BaseModel)
 ```
 
 工作区（文件操作根目录）。
@@ -619,10 +619,10 @@ class openjiuwen.auto_harness.infra.runtime_manifest.WorkspaceSchema(BaseModel)
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest
 
 ```
-class openjiuwen.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest(BaseModel)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest(BaseModel)
 ```
 
 运行时扩展的顶层 `harness_config.yaml` schema。定义了运行时扩展的完整配置结构，包括元数据、工作区、prompt、资源、语言、迭代限制、任务循环、子 agent、权限等。
@@ -654,7 +654,7 @@ class openjiuwen.auto_harness.infra.runtime_manifest.RuntimeHarnessManifest(Base
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_manifest.load_runtime_manifest
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_manifest.load_runtime_manifest
 
 ```
 load_runtime_manifest(path: Union[str, Path]) -> RuntimeHarnessManifest
@@ -673,7 +673,7 @@ load_runtime_manifest(path: Union[str, Path]) -> RuntimeHarnessManifest
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_loader.load_runtime_rails
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_loader.load_runtime_rails
 
 ```
 load_runtime_rails(runtime_ext: RuntimeExtensionArtifact, *, session_id: str) -> list[type[Any]]
@@ -689,7 +689,7 @@ load_runtime_rails(runtime_ext: RuntimeExtensionArtifact, *, session_id: str) ->
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_loader.load_runtime_tools
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_loader.load_runtime_tools
 
 ```
 load_runtime_tools(runtime_ext: RuntimeExtensionArtifact, *, session_id: str) -> list[type[Any]]
@@ -705,7 +705,7 @@ load_runtime_tools(runtime_ext: RuntimeExtensionArtifact, *, session_id: str) ->
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_loader.load_runtime_skill_dirs
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_loader.load_runtime_skill_dirs
 
 ```
 load_runtime_skill_dirs(runtime_ext: RuntimeExtensionArtifact) -> list[str]
@@ -720,21 +720,21 @@ load_runtime_skill_dirs(runtime_ext: RuntimeExtensionArtifact) -> list[str]
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_extension_merger.MergedExtensionError
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergedExtensionError
 
 ```
-class openjiuwen.auto_harness.infra.runtime_extension_merger.MergedExtensionError(Exception)
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergedExtensionError(Exception)
 ```
 
 当合并运行时扩展发生致命错误时抛出。
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensionsResult
 ```
 
 `merge_runtime_extensions` 的输出。
@@ -747,7 +747,7 @@ class openjiuwen.auto_harness.infra.runtime_extension_merger.MergeRuntimeExtensi
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_merger.merge_runtime_extensions
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_merger.merge_runtime_extensions
 
 ```
 merge_runtime_extensions(artifacts: list['RuntimeExtensionArtifact'], session_root: Path, merged_name: str = 'merged_extensions') -> MergeRuntimeExtensionsResult
@@ -767,11 +767,11 @@ merge_runtime_extensions(artifacts: list['RuntimeExtensionArtifact'], session_ro
 
 ---
 
-### class openjiuwen.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.ExtStaticCheckResult
 ```
 
 扩展的静态验证计数和错误。
@@ -785,7 +785,7 @@ class openjiuwen.auto_harness.infra.runtime_extension_static_checks.ExtStaticChe
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_static_checks.check_ruff
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.check_ruff
 
 ```
 async check_ruff(extension_root: Path) -> list[str]
@@ -800,7 +800,7 @@ async check_ruff(extension_root: Path) -> list[str]
 
 ---
 
-### function openjiuwen.auto_harness.infra.runtime_extension_static_checks.run_static_checks_against_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.runtime_extension_static_checks.run_static_checks_against_runtime
 
 ```
 async run_static_checks_against_runtime(*, runtime_ext: RuntimeExtensionArtifact, session_id_prefix: str) -> ExtStaticCheckResult
@@ -818,7 +818,7 @@ async run_static_checks_against_runtime(*, runtime_ext: RuntimeExtensionArtifact
 
 ## 解析与选择
 
-### function openjiuwen.auto_harness.infra.parsers.parse_tasks
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_tasks
 
 ```
 parse_tasks(raw: str) -> List[OptimizationTask]
@@ -833,7 +833,7 @@ parse_tasks(raw: str) -> List[OptimizationTask]
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_learnings
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_learnings
 
 ```
 parse_learnings(raw: str) -> List[dict]
@@ -848,7 +848,7 @@ parse_learnings(raw: str) -> List[dict]
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_pr_draft_with_error
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_pr_draft_with_error
 
 ```
 parse_pr_draft_with_error(raw: str) -> tuple[PullRequestDraft | None, str]
@@ -863,7 +863,7 @@ parse_pr_draft_with_error(raw: str) -> tuple[PullRequestDraft | None, str]
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_pr_draft
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_pr_draft
 
 ```
 parse_pr_draft(raw: str) -> PullRequestDraft | None
@@ -878,7 +878,7 @@ parse_pr_draft(raw: str) -> PullRequestDraft | None
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_pipeline_selection
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_pipeline_selection
 
 ```
 parse_pipeline_selection(raw: str) -> PipelineSelectionArtifact | None
@@ -893,7 +893,7 @@ parse_pipeline_selection(raw: str) -> PipelineSelectionArtifact | None
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.extract_text
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.extract_text
 
 ```
 extract_text(chunk: Any) -> str
@@ -908,7 +908,7 @@ extract_text(chunk: Any) -> str
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_gaps
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_gaps
 
 ```
 parse_gaps(raw_text: str) -> List[Gap]
@@ -923,7 +923,7 @@ parse_gaps(raw_text: str) -> List[Gap]
 
 ---
 
-### function openjiuwen.auto_harness.infra.parsers.parse_extension_designs
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.parsers.parse_extension_designs
 
 ```
 parse_extension_designs(raw: str) -> tuple[str | None, List[ExtensionDesign]]
@@ -938,7 +938,7 @@ parse_extension_designs(raw: str) -> tuple[str | None, List[ExtensionDesign]]
 
 ---
 
-### function openjiuwen.auto_harness.infra.pipeline_selector.detect_pipeline_signal
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.pipeline_selector.detect_pipeline_signal
 
 ```
 detect_pipeline_signal(tasks: Iterable[OptimizationTask] | None, config: AutoHarnessConfig) -> str | None
@@ -954,7 +954,7 @@ detect_pipeline_signal(tasks: Iterable[OptimizationTask] | None, config: AutoHar
 
 ---
 
-### function openjiuwen.auto_harness.infra.pipeline_selector.choose_session_pipeline
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.pipeline_selector.choose_session_pipeline
 
 ```
 choose_session_pipeline(*, tasks: list[OptimizationTask] | None, config: AutoHarnessConfig, available_pipelines: list[str]) -> PipelineSelectionArtifact
@@ -971,7 +971,7 @@ choose_session_pipeline(*, tasks: list[OptimizationTask] | None, config: AutoHar
 
 ---
 
-### function openjiuwen.auto_harness.pipelines.normalize_pipeline_name
+### function openjiuwen.rsi.harness_rsi.auto_harness.pipelines.normalize_pipeline_name
 
 ```
 normalize_pipeline_name(name: str) -> str
@@ -988,7 +988,7 @@ normalize_pipeline_name(name: str) -> str
 
 ## PR 模板与社区 skills
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.load_pr_template_fallback
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.load_pr_template_fallback
 
 ```
 load_pr_template_fallback() -> str
@@ -1000,7 +1000,7 @@ load_pr_template_fallback() -> str
 
 ---
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.template_suffix_for_language
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.template_suffix_for_language
 
 ```
 template_suffix_for_language(language: str) -> str
@@ -1015,7 +1015,7 @@ template_suffix_for_language(language: str) -> str
 
 ---
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.pick_pr_template_entry
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.pick_pr_template_entry
 
 ```
 pick_pr_template_entry(templates: Sequence[RepositoryGitCodeTemplate], preferred_suffix: str) -> Optional[RepositoryGitCodeTemplate]
@@ -1031,7 +1031,7 @@ pick_pr_template_entry(templates: Sequence[RepositoryGitCodeTemplate], preferred
 
 ---
 
-### function openjiuwen.auto_harness.infra.gitcode_pr_template.fetch_pr_template
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.gitcode_pr_template.fetch_pr_template
 
 ```
 async fetch_pr_template(config: 'AutoHarnessConfig') -> str
@@ -1046,11 +1046,11 @@ async fetch_pr_template(config: 'AutoHarnessConfig') -> str
 
 ---
 
-### class openjiuwen.auto_harness.infra.github_cli.GitHubCliStatus
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.github_cli.GitHubCliStatus
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.github_cli.GitHubCliStatus
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.github_cli.GitHubCliStatus
 ```
 
 GitHub CLI 预检结果。
@@ -1063,7 +1063,7 @@ GitHub CLI 预检结果。
 
 ---
 
-### function openjiuwen.auto_harness.infra.github_cli.ensure_github_cli_ready
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.github_cli.ensure_github_cli_ready
 
 ```
 ensure_github_cli_ready(emit: Callable[[str], None]) -> GitHubCliStatus
@@ -1078,11 +1078,11 @@ ensure_github_cli_ready(emit: Callable[[str], None]) -> GitHubCliStatus
 
 ---
 
-### class openjiuwen.auto_harness.infra.skill_source_manager.SkillMatch
+### class openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.SkillMatch
 
 ```
 @dataclass
-class openjiuwen.auto_harness.infra.skill_source_manager.SkillMatch
+class openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.SkillMatch
 ```
 
 发现的社区 skill 及其元数据。
@@ -1095,7 +1095,7 @@ class openjiuwen.auto_harness.infra.skill_source_manager.SkillMatch
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.ensure_skill_sources
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.ensure_skill_sources
 
 ```
 async ensure_skill_sources(config: 'AutoHarnessConfig', *, emit: Any = None) -> List[str]
@@ -1111,7 +1111,7 @@ async ensure_skill_sources(config: 'AutoHarnessConfig', *, emit: Any = None) -> 
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.scan_skills
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.scan_skills
 
 ```
 scan_skills(config: 'AutoHarnessConfig') -> Dict[str, SkillMatch]
@@ -1126,7 +1126,7 @@ scan_skills(config: 'AutoHarnessConfig') -> Dict[str, SkillMatch]
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.copy_skill_to_extension
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.copy_skill_to_extension
 
 ```
 copy_skill_to_extension(skill_name: str, extension_root: Path, config: 'AutoHarnessConfig') -> Optional[Path]
@@ -1143,7 +1143,7 @@ copy_skill_to_extension(skill_name: str, extension_root: Path, config: 'AutoHarn
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.community_skill_cache_skill_dirs
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.community_skill_cache_skill_dirs
 
 ```
 community_skill_cache_skill_dirs(config: 'AutoHarnessConfig') -> List[str]
@@ -1158,7 +1158,7 @@ community_skill_cache_skill_dirs(config: 'AutoHarnessConfig') -> List[str]
 
 ---
 
-### function openjiuwen.auto_harness.infra.skill_source_manager.format_community_skill_list
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.skill_source_manager.format_community_skill_list
 
 ```
 format_community_skill_list(config: 'AutoHarnessConfig') -> str
@@ -1175,7 +1175,7 @@ format_community_skill_list(config: 'AutoHarnessConfig') -> str
 
 ## 编辑范围
 
-### function openjiuwen.auto_harness.infra.commit_scope.is_documentation_file
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.is_documentation_file
 
 ```
 is_documentation_file(path: str) -> bool
@@ -1190,7 +1190,7 @@ is_documentation_file(path: str) -> bool
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.is_allowed_documentation_file
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.is_allowed_documentation_file
 
 ```
 is_allowed_documentation_file(path: str) -> bool
@@ -1205,7 +1205,7 @@ is_allowed_documentation_file(path: str) -> bool
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.derive_test_files
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.derive_test_files
 
 ```
 derive_test_files(task_files: list[str]) -> list[str]
@@ -1220,7 +1220,7 @@ derive_test_files(task_files: list[str]) -> list[str]
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.is_derived_test_file
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.is_derived_test_file
 
 ```
 is_derived_test_file(source_files: list[str], candidate: str) -> bool
@@ -1236,7 +1236,7 @@ is_derived_test_file(source_files: list[str], candidate: str) -> bool
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.extract_verify_related_files
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.extract_verify_related_files
 
 ```
 extract_verify_related_files(ci_result: dict | None, fix_logs: str | None = None) -> list[str]
@@ -1252,7 +1252,7 @@ extract_verify_related_files(ci_result: dict | None, fix_logs: str | None = None
 
 ---
 
-### function openjiuwen.auto_harness.infra.commit_scope.derive_legacy_related_test_files
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.commit_scope.derive_legacy_related_test_files
 
 ```
 derive_legacy_related_test_files(edited_files: list[str], verify_related_files: list[str]) -> list[str]
@@ -1268,7 +1268,7 @@ derive_legacy_related_test_files(edited_files: list[str], verify_related_files: 
 
 ---
 
-### function openjiuwen.auto_harness.infra.edit_scope.normalize_repo_path
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.edit_scope.normalize_repo_path
 
 ```
 normalize_repo_path(path: str) -> str
@@ -1283,7 +1283,7 @@ normalize_repo_path(path: str) -> str
 
 ---
 
-### function openjiuwen.auto_harness.infra.edit_scope.is_allowed_repo_edit_path
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.edit_scope.is_allowed_repo_edit_path
 
 ```
 is_allowed_repo_edit_path(path: str) -> bool
@@ -1298,7 +1298,7 @@ is_allowed_repo_edit_path(path: str) -> bool
 
 ---
 
-### function openjiuwen.auto_harness.infra.edit_scope.render_edit_scope
+### function openjiuwen.rsi.harness_rsi.auto_harness.infra.edit_scope.render_edit_scope
 
 ```
 render_edit_scope(header: str = '本轮允许变更范围') -> str

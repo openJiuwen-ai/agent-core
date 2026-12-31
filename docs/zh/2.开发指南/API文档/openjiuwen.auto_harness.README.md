@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness
+# openjiuwen.rsi.harness_rsi.auto_harness
 
 Auto Harness Agent — 自主优化 harness 框架的编码 agent。
 

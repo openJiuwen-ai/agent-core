@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.schema
+# openjiuwen.rsi.harness_rsi.auto_harness.schema
 
 Auto Harness Agent data model module, defining all data structures used during orchestrator execution, including optimization tasks, experience records, stage artifacts, configuration, runtime state, and more. All core data classes use the `@dataclass` decorator, and enum classes inherit from `str, Enum`.
 
@@ -7,7 +7,7 @@ Submodules:
 
 ---
 
-## openjiuwen.auto_harness.schema.normalize_pipeline_preference
+## openjiuwen.rsi.harness_rsi.auto_harness.schema.normalize_pipeline_preference
 
 ```
 normalize_pipeline_preference(value: Any) -> str
@@ -22,10 +22,10 @@ Normalize user-facing pipeline preference values. Supports alias mapping (e.g., 
 
 ---
 
-## class openjiuwen.auto_harness.schema.TaskStatus
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskStatus
 
 ```
-class openjiuwen.auto_harness.schema.TaskStatus(str, Enum)
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskStatus(str, Enum)
 ```
 
 Optimization task status.
@@ -43,10 +43,10 @@ Optimization task status.
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExperienceType
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExperienceType
 
 ```
-class openjiuwen.auto_harness.schema.ExperienceType(str, Enum)
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExperienceType(str, Enum)
 ```
 
 Experience record type.
@@ -61,10 +61,10 @@ Experience record type.
 
 ---
 
-## class openjiuwen.auto_harness.schema.StageSlot
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSlot
 
 ```
-class openjiuwen.auto_harness.schema.StageSlot(str, Enum)
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSlot(str, Enum)
 ```
 
 Canonical stage phase names shared across pipelines.
@@ -84,11 +84,11 @@ Canonical stage phase names shared across pipelines.
 
 ---
 
-## class openjiuwen.auto_harness.schema.Gap
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.Gap
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.Gap
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.Gap
 ```
 
 Competitor gap.
@@ -118,11 +118,11 @@ impact x feasibility.
 
 ---
 
-## class openjiuwen.auto_harness.schema.OptimizationTask
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.OptimizationTask
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.OptimizationTask
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.OptimizationTask
 ```
 
 Single optimization task.
@@ -139,11 +139,11 @@ Single optimization task.
 
 ---
 
-## class openjiuwen.auto_harness.schema.Experience
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.Experience
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.Experience
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.Experience
 ```
 
 Experience store record.
@@ -166,11 +166,11 @@ Experience store record.
 
 ---
 
-## class openjiuwen.auto_harness.schema.ResearchContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ResearchContext
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ResearchContext
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ResearchContext
 ```
 
 Context collected during the Research stage.
@@ -183,11 +183,11 @@ Context collected during the Research stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.CycleResult
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CycleResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CycleResult
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CycleResult
 ```
 
 Result of a single task execution.
@@ -203,11 +203,11 @@ Result of a single task execution.
 
 ---
 
-## class openjiuwen.auto_harness.schema.AssessmentArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AssessmentArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AssessmentArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AssessmentArtifact
 ```
 
 Structured output from the Assess stage.
@@ -218,11 +218,11 @@ Structured output from the Assess stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.TaskPlanArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskPlanArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.TaskPlanArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskPlanArtifact
 ```
 
 Structured output from the Plan stage.
@@ -234,11 +234,11 @@ Structured output from the Plan stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.PipelineSelectionArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSelectionArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PipelineSelectionArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSelectionArtifact
 ```
 
 Structured output from the select_pipeline stage.
@@ -255,11 +255,11 @@ Structured output from the select_pipeline stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.GapAnalysisArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.GapAnalysisArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.GapAnalysisArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.GapAnalysisArtifact
 ```
 
 Gap analysis output from the extended evolve pipeline.
@@ -272,11 +272,11 @@ Gap analysis output from the extended evolve pipeline.
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExtensionDesign
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesign
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ExtensionDesign
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesign
 ```
 
 Single extension design candidate.
@@ -295,11 +295,11 @@ Single extension design candidate.
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExtensionDesignArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesignArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ExtensionDesignArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesignArtifact
 ```
 
 Design artifact generated by runtime extension.
@@ -311,11 +311,11 @@ Design artifact generated by runtime extension.
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExtensionBuildArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionBuildArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ExtensionBuildArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionBuildArtifact
 ```
 
 Verified extension build artifact in task worktree.
@@ -328,11 +328,11 @@ Verified extension build artifact in task worktree.
 
 ---
 
-## class openjiuwen.auto_harness.schema.RuntimeExtensionArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.RuntimeExtensionArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.RuntimeExtensionArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.RuntimeExtensionArtifact
 ```
 
 Runtime extension promoted locally in session.
@@ -345,11 +345,11 @@ Runtime extension promoted locally in session.
 
 ---
 
-## class openjiuwen.auto_harness.schema.SessionResultsArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.SessionResultsArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.SessionResultsArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.SessionResultsArtifact
 ```
 
 Session aggregated results.
@@ -360,11 +360,11 @@ Session aggregated results.
 
 ---
 
-## class openjiuwen.auto_harness.schema.CodeChangeArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CodeChangeArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CodeChangeArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CodeChangeArtifact
 ```
 
 Output from the Implement stage.
@@ -376,11 +376,11 @@ Output from the Implement stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.VerifyReportArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.VerifyReportArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.VerifyReportArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.VerifyReportArtifact
 ```
 
 Output from the Verify stage.
@@ -394,11 +394,11 @@ Output from the Verify stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.CommitArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CommitArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitArtifact
 ```
 
 Output from the Commit stage.
@@ -414,11 +414,11 @@ Output from the Commit stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.PullRequestArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PullRequestArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestArtifact
 ```
 
 Output from the Publish stage.
@@ -430,11 +430,11 @@ Output from the Publish stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.PullRequestDraft
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestDraft
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PullRequestDraft
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestDraft
 ```
 
 Structured PR draft generated by communicate agent.
@@ -447,11 +447,11 @@ Structured PR draft generated by communicate agent.
 
 ---
 
-## class openjiuwen.auto_harness.schema.CommitFacts
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitFacts
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CommitFacts
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitFacts
 ```
 
 Fact snapshot for the commit stage.
@@ -473,11 +473,11 @@ Fact snapshot for the commit stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.ProjectProfile
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ProjectProfile
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ProjectProfile
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ProjectProfile
 ```
 
 Project profile carrying repo-specific defaults.
@@ -495,11 +495,11 @@ Project profile carrying repo-specific defaults.
 
 ---
 
-## class openjiuwen.auto_harness.schema.AutoHarnessPaths
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessPaths
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AutoHarnessPaths
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessPaths
 ```
 
 Path derivation results required for runtime.
@@ -515,11 +515,11 @@ Path derivation results required for runtime.
 
 ---
 
-## class openjiuwen.auto_harness.schema.AutoHarnessRuntimeState
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessRuntimeState
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AutoHarnessRuntimeState
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessRuntimeState
 ```
 
 Runtime state.
@@ -534,11 +534,11 @@ Runtime state.
 
 ---
 
-## class openjiuwen.auto_harness.schema.StageResult
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.StageResult
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageResult
 ```
 
 Unified stage execution result.
@@ -553,11 +553,11 @@ Unified stage execution result.
 
 ---
 
-## class openjiuwen.auto_harness.schema.StageSpec
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSpec
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.StageSpec
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSpec
 ```
 
 Declarative metadata for a stage.
@@ -574,11 +574,11 @@ Declarative metadata for a stage.
 
 ---
 
-## class openjiuwen.auto_harness.schema.PipelineSpec
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSpec
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PipelineSpec
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSpec
 ```
 
 Declarative template for a pipeline.
@@ -592,11 +592,11 @@ Declarative template for a pipeline.
 
 ---
 
-## class openjiuwen.auto_harness.schema.AutoHarnessConfig
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessConfig
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AutoHarnessConfig
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessConfig
 ```
 
 Auto Harness Agent configuration.
@@ -607,7 +607,7 @@ Auto Harness Agent configuration.
 
 **Example**:
 ```python
->>> from openjiuwen.auto_harness.schema import AutoHarnessConfig
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.schema import AutoHarnessConfig
 >>> config = AutoHarnessConfig(
 ...     data_dir="/tmp/auto_harness",
 ...     local_repo="/path/to/agent-core",
@@ -794,7 +794,7 @@ Build configuration from a dictionary, supporting nested YAML structures.
 
 ---
 
-## openjiuwen.auto_harness.schema.load_auto_harness_config
+## openjiuwen.rsi.harness_rsi.auto_harness.schema.load_auto_harness_config
 
 ```
 load_auto_harness_config(config_path: str, workspace_hint: str = '') -> AutoHarnessConfig
@@ -810,7 +810,7 @@ Load AutoHarnessConfig from a YAML file. Auto-generates a template and returns d
 
 ---
 
-## openjiuwen.auto_harness.schema.is_placeholder_local_repo
+## openjiuwen.rsi.harness_rsi.auto_harness.schema.is_placeholder_local_repo
 
 ```
 is_placeholder_local_repo(path: str) -> bool
@@ -825,11 +825,11 @@ Check if `path` is a template/example value.
 
 ---
 
-## class openjiuwen.auto_harness.schema.ActivateDecision
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ActivateDecision
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ActivateDecision
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ActivateDecision
 ```
 
 User decision result from the activate stage.

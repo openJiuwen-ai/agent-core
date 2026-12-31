@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.prompts
+# openjiuwen.rsi.harness_rsi.auto_harness.prompts
 
 Auto Harness prompt 组装模块，负责构建 Agent 系统提示词中的各个 section。包含身份定义、平台适配、CI 门控规则和经验库活跃上下文等 section 的生成逻辑。
 
@@ -7,7 +7,7 @@ Auto Harness prompt 组装模块，负责构建 Agent 系统提示词中的各�
 
 ---
 
-## openjiuwen.auto_harness.prompts.sections.build_auto_harness_sections
+## openjiuwen.rsi.harness_rsi.auto_harness.prompts.sections.build_auto_harness_sections
 
 ```python
 def build_auto_harness_sections(

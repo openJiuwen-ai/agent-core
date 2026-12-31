@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.orchestrator
+# openjiuwen.rsi.harness_rsi.auto_harness.orchestrator
 
 Auto Harness 编排器模块，负责会话控制与顶层 pipeline 调度。`AutoHarnessOrchestrator` 是整个 auto harness 运行时的入口控制器，管理 pipeline 选择、stage 执行、预算控制、经验库持久化、Git 操作与 CI 门控等子系统。
 
@@ -7,10 +7,10 @@ Auto Harness 编排器模块，负责会话控制与顶层 pipeline 调度。`Au
 
 ---
 
-## class openjiuwen.auto_harness.orchestrator.AutoHarnessOrchestrator
+## class openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.AutoHarnessOrchestrator
 
 ```
-class openjiuwen.auto_harness.orchestrator.AutoHarnessOrchestrator
+class openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.AutoHarnessOrchestrator
 ```
 
 会话控制器与顶层 pipeline 调度器。负责初始化所有运行子系统（经验库、预算控制器、Fix Loop 控制器、Worktree 管理器、Git 操作、CI 门控等），驱动 pipeline 选择与执行，并对外暴露统一的流式会话接口。
@@ -22,8 +22,8 @@ class openjiuwen.auto_harness.orchestrator.AutoHarnessOrchestrator
 
 **样例**：
 ```python
->>> from openjiuwen.auto_harness.schema import AutoHarnessConfig
->>> from openjiuwen.auto_harness.orchestrator import AutoHarnessOrchestrator
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.schema import AutoHarnessConfig
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.orchestrator import AutoHarnessOrchestrator
 >>> config = AutoHarnessConfig(data_dir="/tmp/auto_harness")
 >>> orchestrator = AutoHarnessOrchestrator(config)
 ```
@@ -131,7 +131,7 @@ last_cycle_result -> CycleResult
 
 ---
 
-## openjiuwen.auto_harness.orchestrator.create_auto_harness_orchestrator
+## openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.create_auto_harness_orchestrator
 
 ```
 create_auto_harness_orchestrator(
@@ -153,8 +153,8 @@ create_auto_harness_orchestrator(
 
 **样例**：
 ```python
->>> from openjiuwen.auto_harness.schema import AutoHarnessConfig
->>> from openjiuwen.auto_harness.orchestrator import create_auto_harness_orchestrator
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.schema import AutoHarnessConfig
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.orchestrator import create_auto_harness_orchestrator
 >>> config = AutoHarnessConfig(data_dir="/tmp/auto_harness")
 >>> orchestrator = create_auto_harness_orchestrator(config)
 ```
