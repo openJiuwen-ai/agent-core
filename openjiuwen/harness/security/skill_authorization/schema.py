@@ -10,12 +10,16 @@ import logging
 import os
 from typing import Any
 
-# Shell-like tools cannot be granted wholesale by a Skill manifest.  Keep this
-# list in the generic authorization schema so agent-core does not depend on a
-# product's credential-injection rail.
+from ..tool_catalog import _SHELL_TOOLS as _SHIELD_SHELL_TOOLS
+
+# Shell-like tools cannot be granted wholesale by a Skill manifest.  Keep the
+# base names in the generic authorization schema so agent-core does not depend
+# on a product's credential-injection rail; the security repo owns the shell
+# tool set (tool_catalog re-exports it), so union it in instead of copying it -
+# a stale copy let `tools.powershell=allow` through validation.
 SHELL_PERMISSION_TOOLS = frozenset(
     {"bash", "shell", "mcp_exec_command", "create_terminal", "exec_command"}
-)
+) | frozenset(_SHIELD_SHELL_TOOLS)
 
 SKILL_PERMISSION_FILENAME = "skill_permissions.json"
 SKILL_AUTHORIZATION_ENABLED_ENV = "SKILL_AUTHORIZATION_ENABLED"
@@ -88,7 +92,9 @@ def _validate_tools(tools: Any, errors: list[str]) -> None:
         if not isinstance(level, str) or level.strip().lower() not in _LEVEL_VALUES:
             errors.append(f"tools.{tool_name} 值域必须为 allow|ask|deny,实际为 {level!r}")
             continue
-        if tool_name in SHELL_PERMISSION_TOOLS and level.strip().lower() == "allow":
+        # 与 normalize_skill_permission 的 name.strip() 口径一致：带首尾空白的键
+        # 在归一化后仍会落到同名工具上，不能靠空白绕过整工具 allow 黑名单。
+        if tool_name.strip() in SHELL_PERMISSION_TOOLS and level.strip().lower() == "allow":
             errors.append(
                 f"tools.{tool_name} 禁止 shell 类工具整工具 allow;"
                 "请改用 rules[*].action=allow 按命令模式申请",
