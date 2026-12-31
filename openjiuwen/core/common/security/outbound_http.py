@@ -87,7 +87,10 @@ async def check_connection(url: str) -> ConnectionTarget:
         try:
             socket.inet_aton(host)
         except OSError as exc:
-            logger.warning("outbound_http.check_connection ignored OSError: %s", type(exc).__name__)
+            logger.debug(
+                "outbound_http.check_connection: host is not a numeric IP literal: %s",
+                type(exc).__name__,
+            )
         else:
             raise OutboundPermissionError("Non-canonical numeric outbound host") from None
         records = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -205,7 +208,10 @@ def requests_request(method: str, url: str, **kwargs):
     try:
         asyncio.get_running_loop()
     except RuntimeError as exc:
-        logger.warning("outbound_http.requests_request ignored RuntimeError: %s", type(exc).__name__)
+        logger.debug(
+            "outbound_http.requests_request: no running loop (worker thread path): %s",
+            type(exc).__name__,
+        )
     else:
         raise OutboundPermissionError("Synchronous outbound HTTP must run in a worker thread")
 

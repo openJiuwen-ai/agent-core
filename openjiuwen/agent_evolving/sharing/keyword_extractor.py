@@ -91,13 +91,20 @@ def _extract_query_json(raw: str) -> Optional[dict]:
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
-        logger.warning("keyword_extractor._extract_query_json ignored json.JSONDecodeError: %s", type(exc).__name__)
+        logger.debug(
+            "keyword_extractor._extract_query_json ignored json.JSONDecodeError: %s",
+            type(exc).__name__,
+        )
     matched = re.search(r"\{[\s\S]*\}", raw)
     if not matched:
         return None
     try:
         return json.loads(matched.group(0))
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        logger.warning(
+            "keyword_extractor._extract_query_json ignored json.JSONDecodeError: %s",
+            type(exc).__name__,
+        )
         return None
 
 

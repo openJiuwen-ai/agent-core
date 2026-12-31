@@ -106,8 +106,9 @@ class OpenAIAccountModelCatalog:
                 return model_ids
             except OpenAIAccountModelListError as exc:
                 logger.warning(
-                    "openai_account_models.list_model_ids ignored OpenAIAccountModelListError: %s",
+                    "openai_account_models.list_model_ids ignored OpenAIAccountModelListError: %s status_code=%s",
                     type(exc).__name__,
+                    exc.status_code,
                 )
 
         cached = self.read_cache_model_ids()
