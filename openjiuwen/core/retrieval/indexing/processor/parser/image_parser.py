@@ -34,13 +34,10 @@ class ImageParser(Parser):
             content = await self._parse(doc, llm_client=llm_client)
             if content is None:
                 content = ""
-            return [
-                Document(
-                    id_=doc_id,
-                    text=content,
-                    metadata={"image_path": saved_path},
-                )
-            ]
+            metadata = {"image_path": saved_path}
+            if doc_id:
+                return [Document(id_=doc_id, text=content, metadata=metadata)]
+            return [Document(text=content, metadata=metadata)]
         except Exception as e:
             logger.error(f"Failed to parse image {doc}: {e}")
             return []
