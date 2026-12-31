@@ -1529,13 +1529,19 @@ class ResourceMgr:
                 return results
         for remove_id in ids_to_remove:
             error = None
+            removed_tags = None
             try:
-                self._tag_mgr.remove_resource(remove_id)
+                removed_tags = self._tag_mgr.remove_resource(remove_id)
                 self._dispatch_remove(resource_type, remove_id)
             except Exception as e:
-                if not remove_by_tag:
-                    error = e
-            removed_card = self._id_to_card.pop(remove_id, None)
+                error = e
+            if error and remove_by_tag:
+                # 按标签删除失败：标签要挂回去并保留记录，调用方按 tag 重试才能命中
+                if removed_tags:
+                    self._tag_mgr.tag_resource(remove_id, removed_tags)
+                removed_card = self._id_to_card.get(remove_id)
+            else:
+                removed_card = self._id_to_card.pop(remove_id, None)
             if error:
                 logger.error("remove resource failed",
                              event_type=LogEventType.RESOURCE_MGR_REMOVE_RESOURCE,
