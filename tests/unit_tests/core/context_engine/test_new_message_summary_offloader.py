@@ -28,24 +28,29 @@ openai_module = types.ModuleType("openai")
 openai_module.BaseModel = BaseModel
 sys.modules.setdefault("openai", openai_module)
 
-dashscope_module = types.ModuleType("dashscope")
-dashscope_module.MultiModalConversation = type("MultiModalConversation", (), {})
-dashscope_module.VideoSynthesis = type("VideoSynthesis", (), {})
-dashscope_api_entities_module = types.ModuleType("dashscope.api_entities")
-dashscope_response_module = types.ModuleType("dashscope.api_entities.dashscope_response")
-dashscope_response_module.DashScopeAPIResponse = type("DashScopeAPIResponse", (), {})
-dashscope_api_entities_module.dashscope_response = dashscope_response_module
-dashscope_module.api_entities = dashscope_api_entities_module
-dashscope_common_module = types.ModuleType("dashscope.common")
-dashscope_constants_module = types.ModuleType("dashscope.common.constants")
-dashscope_constants_module.REQUEST_TIMEOUT_KEYWORD = "timeout"
-dashscope_common_module.constants = dashscope_constants_module
-dashscope_module.common = dashscope_common_module
-sys.modules.setdefault("dashscope", dashscope_module)
-sys.modules.setdefault("dashscope.api_entities", dashscope_api_entities_module)
-sys.modules.setdefault("dashscope.api_entities.dashscope_response", dashscope_response_module)
-sys.modules.setdefault("dashscope.common", dashscope_common_module)
-sys.modules.setdefault("dashscope.common.constants", dashscope_constants_module)
+try:
+    # 优先使用真实 dashscope：导入期无条件 setdefault 假模块会污染同进程其他
+    # 测试（例如 intelli_router 对 dashscope.MultiModalConversation.call 的 patch）。
+    import dashscope  # noqa: F401
+except ImportError:
+    dashscope_module = types.ModuleType("dashscope")
+    dashscope_module.MultiModalConversation = type("MultiModalConversation", (), {})
+    dashscope_module.VideoSynthesis = type("VideoSynthesis", (), {})
+    dashscope_api_entities_module = types.ModuleType("dashscope.api_entities")
+    dashscope_response_module = types.ModuleType("dashscope.api_entities.dashscope_response")
+    dashscope_response_module.DashScopeAPIResponse = type("DashScopeAPIResponse", (), {})
+    dashscope_api_entities_module.dashscope_response = dashscope_response_module
+    dashscope_module.api_entities = dashscope_api_entities_module
+    dashscope_common_module = types.ModuleType("dashscope.common")
+    dashscope_constants_module = types.ModuleType("dashscope.common.constants")
+    dashscope_constants_module.REQUEST_TIMEOUT_KEYWORD = "timeout"
+    dashscope_common_module.constants = dashscope_constants_module
+    dashscope_module.common = dashscope_common_module
+    sys.modules.setdefault("dashscope", dashscope_module)
+    sys.modules.setdefault("dashscope.api_entities", dashscope_api_entities_module)
+    sys.modules.setdefault("dashscope.api_entities.dashscope_response", dashscope_response_module)
+    sys.modules.setdefault("dashscope.common", dashscope_common_module)
+    sys.modules.setdefault("dashscope.common.constants", dashscope_constants_module)
 
 
 def _mock_is_successful(*args, **kwargs):
