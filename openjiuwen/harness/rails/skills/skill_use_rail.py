@@ -57,7 +57,6 @@ from openjiuwen.agent_evolving.checkpointing import EvolutionStore
 # references) that import them keep working against this module's namespace.
 from openjiuwen.harness.rails.skills.skill_disclosure import (  # noqa: E402,F401
     SkillToolDisclosure,
-    _extract_ability_names,
     completed_skill_name as _completed_skill_name_fn,
     parse_tool_args as _parse_tool_args_fn,
     skill_name_from_tool_args as _skill_name_from_tool_args_fn,
@@ -1375,61 +1374,11 @@ class SkillUseRail(DeepAgentRail):
         """
         self._disclosure.revoke_disclosed_skill_tools(session, skill_name=skill_name, context=context)
 
-    def _sessionless_disclosed_slot(self, context: Any) -> Optional[Dict[str, List[str]]]:
-        """The sessionless disclosed-tools store for one invocation.
 
-        Thin delegation to
-        :meth:`SkillToolDisclosure.sessionless_disclosed_slot
-        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.sessionless_disclosed_slot>`:
-        keyed by the invoke's ModelContext id with a strong reference kept
-        alongside, so a live entry can never be hit by id reuse.
-        """
-        return self._disclosure.sessionless_disclosed_slot(context)
 
-    def _drop_sessionless_disclosed_slot(self, context: Any) -> None:
-        """Drop this invocation's sessionless disclosure slot (boundary)."""
-        self._disclosure.drop_sessionless_disclosed_slot(context)
 
-    def _load_disclosed_map(self, session: Any, context: Any = None) -> Dict[str, List[str]]:
-        """Read ``{skill_name: [model-facing tool names]}`` for this session.
 
-        Thin delegation to
-        :meth:`SkillToolDisclosure.load_disclosed_map
-        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.load_disclosed_map>`:
-        a session that provides ``get_state`` is authoritative; sessionless
-        runs get invoke-scoped slots.
-        """
-        return self._disclosure.load_disclosed_map(session, context)
 
-    def _save_disclosed_map(self, session: Any, disclosed: Dict[str, List[str]], context: Any = None) -> None:
-        """Persist the disclosed-tools map for this session.
-
-        Thin delegation to
-        :meth:`SkillToolDisclosure.save_disclosed_map
-        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.save_disclosed_map>`.
-        """
-        self._disclosure.save_disclosed_map(session, disclosed, context)
-
-    def _get_disclosed_tool_names(self, session: Any, context: Any = None) -> Set[str]:
-        """Union of every skill's disclosed names, pruned to the current view.
-
-        Thin delegation to
-        :meth:`SkillToolDisclosure.get_disclosed_tool_names
-        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.get_disclosed_tool_names>`:
-        read-time pruning keeps the filter following the "edit the
-        include_tools line, next invoke takes effect" semantics; a resolver
-        configuration skips the pruning.
-        """
-        return self._disclosure.get_disclosed_tool_names(session, context)
-
-    def _current_disclosable_names(self) -> Set[str]:
-        """Model-facing names the current include_tools union still admits.
-
-        Thin delegation to
-        :meth:`SkillToolDisclosure.current_disclosable_names
-        <openjiuwen.harness.rails.skills.skill_disclosure.SkillToolDisclosure.current_disclosable_names>`.
-        """
-        return self._disclosure.current_disclosable_names()
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
         """Drop skill activation at the end of an invoke to avoid cross-turn bleed."""

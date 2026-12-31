@@ -13,11 +13,12 @@ The disclosure model
 SKILL.md front matter ``metadata.include_tools`` is the single opt-in: it
 claims AGENT-LEVEL registered cards (``create_deep_agent(tools=[...])`` by
 card name, ``mcps=[...]`` by bare underlying name — the framework maps the
-prefix). A claimed card is flagged ``searchable: False`` (out of the
-searchable catalog) and unlocked ONLY through the pre-activation protocol
-rail (``ProgressiveToolRail``): an activation pre-activates the claimed
-names on the session's native channel, and the model calls them through the
-protocol rail's ``tool_call``.
+prefix). A claimed card is unlocked ONLY through the pre-activation
+protocol rail (``ProgressiveToolRail``): an activation pre-activates the
+claimed names on the session's native channel, and the model calls them
+through the protocol rail's ``tool_call``. Whether a card is searchable is
+the REGISTRATION's declaration (``McpServerConfig.skill_gated`` / ToolCard
+``properties``), not this rail's concern.
 """
 
 from __future__ import annotations
@@ -34,20 +35,6 @@ from openjiuwen.harness.rails.skills.skill_lifecycle_events import (
 )
 
 
-def _extract_ability_names(tools: Any) -> List[str]:
-    """Model-facing names from resolver output (Tool / ToolCard / str items)."""
-    if tools is None:
-        return []
-    items = tools if isinstance(tools, (list, tuple)) else [tools]
-    names: List[str] = []
-    for item in items:
-        if isinstance(item, str):
-            name = item.strip()
-        else:
-            name = str(getattr(getattr(item, "card", None), "name", "") or getattr(item, "name", "") or "").strip()
-        if name:
-            names.append(name)
-    return names
 
 
 def parse_tool_args(inputs: Any) -> Optional[dict]:

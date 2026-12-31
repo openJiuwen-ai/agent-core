@@ -1124,13 +1124,22 @@ class ProgressiveToolRail(DeepAgentRail):
                     if str(name).strip() and str(fingerprint).strip()
                 }
             )
+        # The fingerprint store is SHARED by both authorization channels
+        # (search hits and skill pre-activations). Trimming to the search
+        # list alone would erase a pre-activated tool's fingerprint — the
+        # next tool_call would then see a missing expected fingerprint and
+        # wrongly revoke the authorization. Keep every still-live channel's
+        # entries: this search list plus the current pre-activated names.
+        fingerprint_keep = set(normalized_names) | set(
+            self._get_preactivated_names(session)
+        )
         session.update_state(
             {
                 _DISCOVERED_TOOLS_KEY: normalized_names,
                 _DISCOVERED_TOOL_FINGERPRINTS_KEY: _encode_name_map(
                     {
                         name: discovered_fingerprints[name]
-                        for name in normalized_names
+                        for name in fingerprint_keep
                         if name in discovered_fingerprints
                     }
                 ),
@@ -1222,14 +1231,29 @@ class ProgressiveToolRail(DeepAgentRail):
             if name != tool_name
         ]
         self._set_preactivated_names(session, preactivated)
+        # Remove the tool from EVERY source's grant list in the per-source
+        # ledger (not just the union name set) so a later revoke by source
+        # does not resurrect or miscount it.
+        ledger = self._get_preactivated_map(session)
+        cleaned_ledger = {
+            source: [name for name in names if name != tool_name]
+            for source, names in ledger.items()
+        }
+        self._set_preactivated_map(session, cleaned_ledger)
         discovered = [
             name for name in self._get_discovered_tools(session)
             if name != tool_name
         ]
         self._set_discovered_tools(session, discovered)
+        # Pop the one stale fingerprint directly: a re-trim through the
+        # search write path is list-based and could again drop unrelated
+        # pre-activated entries.
         fingerprints = self._get_discovered_tool_fingerprints(session) or {}
-        fingerprints.pop(tool_name, None)
-        self._set_discovered_tool_fingerprints(session, fingerprints)
+        if tool_name in fingerprints:
+            fingerprints = {
+                name: fp for name, fp in fingerprints.items() if name != tool_name
+            }
+            self._set_discovered_tool_fingerprints(session, fingerprints)
 
     def _unauthorized_tool_hint(self, tool_name: str) -> str:
         """Rejection message that tells the model how to unlock the tool.

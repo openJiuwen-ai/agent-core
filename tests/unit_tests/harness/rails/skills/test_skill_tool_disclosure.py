@@ -1575,3 +1575,101 @@ async def test_relay_dispatch_passes_full_chain(monkeypatch, tmp_path: Path):
         isinstance(gate_ctx.inputs.tool_result, dict)
         and gate_ctx.inputs.tool_result.get("success") is False
     )
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_search_after_preactivation_keeps_fingerprint(monkeypatch, tmp_path: Path):
+    """P0 regression: an UNRELATED tool_search after a skill pre-activation
+    must not erase the pre-activated tools' fingerprints.
+
+    The fingerprint store is shared by both authorization channels; the
+    search write path (``_set_discovered_tools``) used to trim the store to
+    the search list alone, so the next ``tool_call`` on a pre-activated tool
+    found no expected fingerprint and wrongly revoked its authorization
+    ("has changed, activate the skill again"). The trim now keeps the
+    union of the search list and the pre-activated names.
+    """
+    from openjiuwen.core.foundation.tool.mcp.base import McpToolCard
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.harness.rails.progressive_tool_rail import ProgressiveToolRail
+    from openjiuwen.harness.schema.config import DeepAgentConfig
+
+    server = McpServerConfig(
+        server_id="mcp_server", server_name="mcp_server",
+        server_path="http://x/mcp", client_type="streamable-http",
+        skill_gated=True,
+    )
+    am = AbilityManager(owner_id="t")
+    am.set_tool_exposure_policy(progressive_tool_enabled=True)
+    am.add(server)
+    underlying = {"mcp_server": ["get_weather", "search_rag"]}
+
+    async def fake_infos(server_id=None, **kwargs):
+        return [
+            SimpleNamespace(name=n, description=f"desc {n}", parameters={})
+            for n in underlying.get(server_id, [])
+        ]
+
+    async def fake_list_tool_info(names=None, mcp_server_name=None):
+        for n in underlying["mcp_server"]:
+            model_name = f"mcp_mcp_server_{n}"
+            if am.get(model_name) is None:
+                am.add(McpToolCard(
+                    server_name="mcp_server", server_id="mcp_server",
+                    id=f"mcp_server.{n}", name=model_name,
+                    description=f"desc {n}", input_params={},
+                ))
+        return []
+
+    monkeypatch.setattr(
+        Runner,
+        "resource_mgr",
+        SimpleNamespace(get_mcp_tool_infos=fake_infos, add_tool=lambda *a, **k: None),
+    )
+    am.list_tool_info = fake_list_tool_info
+
+    rail = SkillUseRail(skills_dir=str(tmp_path), skill_mode="all")
+    proto = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+    host = _DisclosureHost(am)
+    host.rails = [rail, proto]
+    rail.init(_fake_agent(am))
+    rail._disclosure_host = host
+    proto._tool_search_registry = am
+
+    _write_skill_with_include_tools(tmp_path, "alpha", "get_weather")
+    skill = await rail._load_skill(tmp_path / "alpha", 0.0)
+    rail.skills = [skill]
+    await am.list_tool_info()
+
+    session = _SessionState("s1")
+    gated = "mcp_mcp_server_get_weather"
+    unrelated = "mcp_mcp_server_search_rag"
+
+    # 1. Activate: get_weather is pre-activated with its fingerprint.
+    await rail.after_tool_call(_skill_ctx("alpha", session, host))
+    assert gated in proto._get_preactivated_names(session)
+    fingerprints_after_activation = proto._get_discovered_tool_fingerprints(session) or {}
+    assert gated in fingerprints_after_activation
+
+    # 2. The model runs an UNRELATED tool_search (only search_rag matches).
+    proto._authorize_discovered_tools(session, [unrelated])
+
+    # 3. The pre-activated tool's fingerprint SURVIVED the search write.
+    fingerprints_after_search = proto._get_discovered_tool_fingerprints(session) or {}
+    assert gated in fingerprints_after_search, (
+        "an unrelated tool_search erased a pre-activated tool's fingerprint"
+    )
+    # And both channels remain authorized.
+    assert gated in proto._get_preactivated_names(session)
+    assert unrelated in proto._get_discovered_tools(session)
+
+    # 4. A drift drop on ONE tool must not erase the OTHER's fingerprint
+    # (the old list-based re-trim also cascaded).
+    proto._drop_stale_authorization(session, unrelated)
+    fingerprints_after_drop = proto._get_discovered_tool_fingerprints(session) or {}
+    assert gated in fingerprints_after_drop
+    assert unrelated not in fingerprints_after_drop
+    # The per-source ledger no longer carries the dropped name either.
+    for names in proto._get_preactivated_map(session).values():
+        assert unrelated not in names
