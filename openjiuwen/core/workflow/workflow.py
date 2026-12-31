@@ -178,6 +178,8 @@ class Workflow(metaclass=_WorkflowMeta):
             stream_outputs_schema: dict | Transformer = None,
             comp_ability: list[ComponentAbility] = None,
             max_retries: int = 0,
+            retry_delay: float = 0.0,
+            retry_backoff: float = 1.0,
             timeout: float = -1.0,
             exception_config: ExceptionConfig = None,
             name: str = None,
@@ -195,6 +197,8 @@ class Workflow(metaclass=_WorkflowMeta):
             stream_outputs_schema: Schema for streaming outputs
             comp_ability: List of component capabilities (streaming, batching, etc.)
             max_retries: Maximum number of retries on failure (default: 0, no retry)
+            retry_delay: Base delay in seconds before retrying a failed attempt (default: 0.0)
+            retry_backoff: Exponential backoff multiplier applied per retry attempt (default: 1.0)
             timeout: Per-node execution timeout in seconds (<=0 means no timeout)
             exception_config: Exception handling configuration for error recovery
             name: Human-readable name for tracing; falls back to comp_id when None
@@ -211,6 +215,8 @@ class Workflow(metaclass=_WorkflowMeta):
                                          stream_outputs_schema=stream_outputs_schema,
                                          comp_ability=comp_ability,
                                          max_retries=max_retries,
+                                         retry_delay=retry_delay,
+                                         retry_backoff=retry_backoff,
                                          timeout=timeout,
                                          exception_config=exception_config,
                                          name=name)

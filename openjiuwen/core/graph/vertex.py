@@ -235,6 +235,20 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
             if event and not event.is_set():
                 event.set()
 
+    def _get_retry_sleep_seconds(self, attempt: int) -> float:
+        """Compute retry sleep seconds for the given zero-based retry attempt."""
+        retry_delay = getattr(self._node_config, "retry_delay", 0.0) if self._node_config else 0.0
+        if retry_delay <= 0.0:
+            return 0.0
+        retry_backoff = getattr(self._node_config, "retry_backoff", 1.0) if self._node_config else 1.0
+        return retry_delay * (retry_backoff ** attempt)
+
+    async def _sleep_before_retry(self, attempt: int) -> None:
+        """Pause asynchronously before the next retry attempt when retry_delay is configured."""
+        sleep_seconds = self._get_retry_sleep_seconds(attempt)
+        if sleep_seconds > 0.0:
+            await asyncio.sleep(sleep_seconds)
+
     async def _run_executable_with_retry(self, ability: ComponentAbility, is_subgraph: bool = False,
                                          config: Any = None, event: asyncio.Event = None) -> bool:
         max_retries = self._node_config.max_retries if self._node_config else 0
@@ -269,6 +283,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                         **self._log_message
                     )
                     await self.__trace_inner_error__(e)
+                    await self._sleep_before_retry(attempt)
                     continue
                 # All retries exhausted → error recovery
                 return await self._run_error_recovery(ability, wrapped)
@@ -282,6 +297,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                         **self._log_message
                     )
                     await self.__trace_inner_error__(e)
+                    await self._sleep_before_retry(attempt)
                     continue
                 # All retries exhausted → error recovery
                 return await self._run_error_recovery(ability, e)
