@@ -8,6 +8,7 @@ import copy
 from pathlib import Path
 from typing import Union
 from datetime import datetime
+from uuid import uuid4
 
 from dotenv import load_dotenv
 
@@ -134,11 +135,20 @@ class SkillEvaluator:
             f"Save evaluation report to '{report_dir}' foler." + requirement
         )
 
-        res = await Runner.run_agent(
-            agent=self.agent,
-            inputs={"query": query, "conversation_id": "skill_eval_001"},
-        )
-        return res
+        # A repeated evaluation must not inherit earlier prompts or results.
+        agent = self.agent
+        conversation_id = f"skill_eval_{uuid4().hex}"
+        try:
+            return await Runner.run_agent(
+                agent=agent,
+                inputs={"query": query, "conversation_id": conversation_id},
+            )
+        finally:
+            try:
+                await agent.clear_session(conversation_id)
+            except Exception:
+                # A cleanup failure must not mask the evaluation result or its error.
+                logger.exception("Failed to release skill evaluation session %s", conversation_id)
 
     @staticmethod
     def _create_subagent_tool(config: ReActAgentConfig, tools: list[ToolCard], default_skills_dir: str):
