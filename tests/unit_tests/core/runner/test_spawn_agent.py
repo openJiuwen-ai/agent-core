@@ -4,7 +4,8 @@
 
 import asyncio
 import importlib
-from typing import Any
+import json
+from typing import Any, Callable, Optional, cast
 
 import pytest
 import pytest_asyncio
@@ -13,8 +14,10 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.runner import runner as runner_module
 from openjiuwen.core.runner.spawn import (
     ClassAgentSpawnConfig,
+    Message,
     MessageType,
     SpawnConfig,
+    SpawnedProcessHandle,
 )
 from openjiuwen.core.runner.spawn import child_process as child_process_module
 from tests.unit_tests.core.runner.mock_agents import (
@@ -22,6 +25,7 @@ from tests.unit_tests.core.runner.mock_agents import (
     MockStreamingAgent,
     MockLongRunningAgent,
     MockShutdownIgnoringAgent,
+    MockGatedAgent,
 )
 
 
@@ -31,6 +35,14 @@ def _class_agent_config(agent_cls: type, **init_kwargs: Any) -> ClassAgentSpawnC
         agent_class=agent_cls.__name__,
         init_kwargs=init_kwargs,
     )
+
+
+async def _wait_until(condition: Callable[[], bool], timeout: float = 10.0) -> None:
+    """Poll ``condition`` until it holds; fail instead of hanging past ``timeout``."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "condition was not met in time"
+        await asyncio.sleep(0.01)
 
 
 class _DummyHandle:
@@ -239,6 +251,197 @@ class TestAsyncHealthCheck:
         assert handle.is_healthy
 
         await handle.wait_for_completion()
+
+
+class _FakeStdin:
+    """Stand-in for the child's stdin that records the messages written to it."""
+
+    def __init__(self) -> None:
+        self.messages: list[Message] = []
+
+    def write(self, data: bytes) -> None:
+        for raw in data.splitlines():
+            if raw:
+                self.messages.append(Message.from_dict(json.loads(raw)))
+
+    async def drain(self) -> None:
+        await asyncio.sleep(0)
+
+
+class _FakeProcess:
+    """Minimal stand-in for asyncio.subprocess.Process backed by in-memory pipes."""
+
+    def __init__(self) -> None:
+        self.stdout = asyncio.StreamReader()
+        self.stdin = _FakeStdin()
+        self.returncode: Optional[int] = None
+        self.pid = 0
+
+    def emit(self, message: Message) -> None:
+        self.stdout.feed_data(json.dumps(message.to_dict()).encode("utf-8") + b"\n")
+
+    async def wait(self) -> int:
+        return self.returncode if self.returncode is not None else 0
+
+
+def _fake_handle(process: _FakeProcess, config: Optional[SpawnConfig] = None) -> SpawnedProcessHandle:
+    """Build a handle around the in-memory fake process."""
+    return SpawnedProcessHandle(
+        process_id="fake",
+        process=cast(asyncio.subprocess.Process, process),
+        config=config if config is not None else SpawnConfig(),
+    )
+
+
+@pytest.mark.asyncio
+class TestStdoutDemultiplexing:
+    """A single reader owns stdout: protocol replies go to their request, everything else to the caller."""
+
+    async def test_health_check_reply_is_routed_to_its_request(self):
+        process = _FakeProcess()
+        handle = _fake_handle(process)
+
+        receive_task = asyncio.create_task(handle.receive_message())
+        await asyncio.sleep(0)
+        health_task = asyncio.create_task(handle._perform_health_check())
+        await _wait_until(lambda: bool(process.stdin.messages))
+
+        request = process.stdin.messages[0]
+        assert request.type == MessageType.HEALTH_CHECK
+        # The business message lands before the reply; the health check must not swallow it.
+        process.emit(Message(type=MessageType.OUTPUT, payload={"seq": 1}, message_id="out-1"))
+        process.emit(
+            Message(
+                type=MessageType.HEALTH_CHECK_RESPONSE,
+                payload={"status": "healthy"},
+                message_id=request.message_id,
+            )
+        )
+
+        assert await asyncio.wait_for(health_task, timeout=5.0) is True
+        message = await asyncio.wait_for(receive_task, timeout=5.0)
+        assert message is not None
+        assert message.type == MessageType.OUTPUT
+        assert message.payload == {"seq": 1}
+        process.stdout.feed_eof()
+
+    async def test_stale_health_check_reply_does_not_satisfy_next_check(self):
+        process = _FakeProcess()
+        handle = _fake_handle(process, SpawnConfig(health_check_timeout=0.1))
+
+        assert await handle._perform_health_check() is False
+        stale_reply_id = process.stdin.messages[0].message_id
+
+        health_task = asyncio.create_task(handle._perform_health_check())
+        await _wait_until(lambda: len(process.stdin.messages) == 2)
+        process.emit(Message(type=MessageType.HEALTH_CHECK_RESPONSE, payload={}, message_id=stale_reply_id))
+        # The marker proves the reader already processed the stale reply above.
+        process.emit(Message(type=MessageType.OUTPUT, payload={"marker": True}))
+        marker_task = asyncio.create_task(handle.receive_message())
+        marker = await asyncio.wait_for(marker_task, timeout=5.0)
+        assert marker is not None
+        assert marker.payload == {"marker": True}
+        assert not health_task.done()
+
+        process.emit(
+            Message(
+                type=MessageType.HEALTH_CHECK_RESPONSE,
+                payload={"status": "healthy"},
+                message_id=process.stdin.messages[1].message_id,
+            )
+        )
+        assert await asyncio.wait_for(health_task, timeout=5.0) is True
+        process.stdout.feed_eof()
+
+    async def test_eof_releases_every_pending_receiver(self):
+        process = _FakeProcess()
+        handle = _fake_handle(process)
+        process.emit(Message(type=MessageType.OUTPUT, payload={"seq": 1}))
+        process.emit(Message(type=MessageType.OUTPUT, payload={"seq": 2}))
+        receive_tasks = [asyncio.create_task(handle.receive_message()) for _ in range(3)]
+        await asyncio.sleep(0)
+
+        process.stdout.feed_eof()
+
+        results = await asyncio.wait_for(asyncio.gather(*receive_tasks), timeout=5.0)
+        delivered = sorted(message.payload["seq"] for message in results if message is not None)
+        assert delivered == [1, 2]
+        assert results.count(None) == 1
+        assert await asyncio.wait_for(handle.receive_message(), timeout=5.0) is None
+
+
+@pytest.mark.asyncio
+class TestHealthCheckWithConcurrentReceive:
+    """Health checks overlap with a parent blocked in receive_message()."""
+
+    async def test_health_check_passes_while_receive_is_pending(self, runner, tmp_path):
+        gate = tmp_path / "release"
+        handle = await runner.spawn_agent(
+            agent_config=_class_agent_config(MockGatedAgent, gate_path=str(gate)),
+            inputs={"query": "test"},
+            spawn_config=SpawnConfig(health_check_interval=60.0, health_check_timeout=5.0),
+        )
+        receive_task = asyncio.create_task(handle.receive_message())
+        await asyncio.sleep(0)
+
+        assert await handle._perform_health_check() is True
+        assert not receive_task.done()
+
+        gate.touch()
+        message = await asyncio.wait_for(receive_task, timeout=10.0)
+        assert message is not None
+        assert message.type == MessageType.DONE
+        assert message.payload == {"result": {"gated": True}}
+        await handle.wait_for_completion()
+
+    async def test_background_health_checks_leave_business_messages_intact(self, runner, tmp_path, monkeypatch):
+        gate = tmp_path / "release"
+        handle = await runner.spawn_agent(
+            agent_config=_class_agent_config(MockGatedAgent, gate_path=str(gate)),
+            inputs={"query": "test"},
+            spawn_config=SpawnConfig(health_check_interval=0.01, health_check_timeout=5.0),
+        )
+        outcomes: list[bool] = []
+        original_check = handle._perform_health_check
+
+        async def counting_health_check() -> bool:
+            passed = await original_check()
+            outcomes.append(passed)
+            return passed
+
+        monkeypatch.setattr(handle, "_perform_health_check", counting_health_check)
+
+        receive_task = asyncio.create_task(handle.receive_message())
+        await asyncio.sleep(0)
+        # The child cannot finish before the gate is released, so every check
+        # below overlaps with the pending business receive.
+        await _wait_until(lambda: len(outcomes) >= 3)
+
+        assert all(outcomes)
+        assert handle.is_healthy
+        assert handle._consecutive_failures == 0
+        assert not receive_task.done()
+
+        gate.touch()
+        message = await asyncio.wait_for(receive_task, timeout=10.0)
+        assert message is not None
+        assert message.type == MessageType.DONE
+        await handle.shutdown(timeout=5.0)
+
+    async def test_shutdown_ack_is_not_consumed_by_pending_receive(self, runner):
+        handle = await runner.spawn_agent(
+            agent_config=_class_agent_config(
+                MockLongRunningAgent,
+                duration=30.0,
+            ),
+            inputs={"query": "test"},
+        )
+        receive_task = asyncio.create_task(handle.receive_message())
+        await asyncio.sleep(0)
+
+        assert await handle.shutdown(timeout=5.0) is True
+
+        assert await asyncio.wait_for(receive_task, timeout=10.0) is None
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,8 @@
 """Mock agents for spawn agent testing."""
 
 import asyncio
+import os
+import time
 from typing import Any, AsyncIterator, List, Optional
 
 from openjiuwen.core.session.stream import StreamMode
@@ -115,6 +117,48 @@ class MockLongRunningAgent(BaseAgent):
             elapsed += self._check_interval
             yield {"elapsed": elapsed}
         yield {"completed": elapsed >= self._duration}
+
+
+class MockGatedAgent(BaseAgent):
+    """Mock agent that finishes only after a gate file exists.
+
+    The parent test creates the file when it is ready for the child to
+    emit its DONE message. Until then the child stays busy while its
+    message loop keeps answering health checks.
+    """
+
+    def __init__(self, gate_path: str, poll_interval: float = 0.01, timeout: float = 60.0):
+        card = AgentCard(id="mock_gated_agent")
+        super().__init__(card)
+        self._gate_path = gate_path
+        self._poll_interval = poll_interval
+        self._timeout = timeout
+
+    def configure(self, config) -> "MockGatedAgent":
+        return self
+
+    async def _wait_for_gate(self) -> dict[str, Any]:
+        deadline = time.monotonic() + self._timeout
+        while not os.path.exists(self._gate_path):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Gate {self._gate_path} was not released within {self._timeout}s")
+            await asyncio.sleep(self._poll_interval)
+        return {"gated": True}
+
+    async def invoke(
+        self,
+        inputs: Any,
+        session: Session | None = None,
+    ) -> Any:
+        return await self._wait_for_gate()
+
+    async def stream(
+        self,
+        inputs: Any,
+        session: Session | None = None,
+        stream_modes: Optional[List[StreamMode]] = None,
+    ) -> AsyncIterator[Any]:
+        yield await self._wait_for_gate()
 
 
 class MockShutdownIgnoringAgent(BaseAgent):
