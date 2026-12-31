@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import math
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -48,8 +49,9 @@ _ACTIVE_COMPRESSION_RESULT_NOOP = "noop"
 # How long a processor-lock acquire may block before it is worth a warning.
 # The lock itself has no timeout: a holder wedged on a never-completing await
 # silently hangs every later add_messages / get_context_window on the same
-# context. The guarded acquire keeps retrying (behavior is unchanged once the
-# holder releases) but logs a WARNING per interval so the stall is visible.
+# context. The guarded acquire waits once on the lock (preserving FIFO ordering
+# and external cancellation) while a timer callback logs a WARNING per interval
+# until the lock is acquired.
 _PROCESSOR_LOCK_WARN_INTERVAL_SECONDS = 120.0
 
 
@@ -471,32 +473,44 @@ class SessionModelContext(ModelContext):
                 warning so a stall points at who is blocked (the holder is
                 then found via the surrounding log context / a stack dump).
         """
+        loop = asyncio.get_running_loop()
+        lock = self._processor_lock
+        interval = _PROCESSOR_LOCK_WARN_INTERVAL_SECONDS
+        if not math.isfinite(interval) or interval <= 0:
+            interval = 120.0
         waited = 0.0
-        while True:
-            try:
-                await asyncio.wait_for(
-                    self._processor_lock.acquire(),
-                    timeout=_PROCESSOR_LOCK_WARN_INTERVAL_SECONDS,
-                )
-                if waited:
-                    logger.warning(
-                        "context %s (session %s): %s acquired the processor lock after waiting %.0fs",
-                        self._context_id,
-                        self._session_id,
-                        caller,
-                        waited,
-                    )
-                return
-            except asyncio.TimeoutError:
-                waited += _PROCESSOR_LOCK_WARN_INTERVAL_SECONDS
+
+        def warn(callback: Any) -> None:
+            nonlocal waited, handle
+            waited += interval
+            handle = loop.call_later(interval, callback, callback)
+            logger.warning(
+                "context %s (session %s): %s has been blocked %.0fs waiting for "
+                "the processor lock; its holder may be wedged",
+                self._context_id,
+                self._session_id,
+                caller,
+                waited,
+            )
+
+        handle = loop.call_later(interval, warn, warn)
+        acquired = False
+        try:
+            acquired = await lock.acquire()
+            if waited:
                 logger.warning(
-                    "context %s (session %s): %s has been blocked %.0fs waiting for "
-                    "the processor lock; its holder may be wedged",
+                    "context %s (session %s): %s acquired the processor lock after waiting %.0fs",
                     self._context_id,
                     self._session_id,
                     caller,
                     waited,
                 )
+        except BaseException:
+            if acquired:
+                lock.release()
+            raise
+        finally:
+            handle.cancel()
 
     @asynccontextmanager
     async def _guarded_processor_lock(self, caller: str):
