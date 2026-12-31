@@ -517,24 +517,25 @@ class ConversationSignalDetector:
         return None
 
     def _detect_skill_from_tool_calls(self, tool_calls: list) -> Optional[str]:
-        """Return skill name if any tool call reads a SKILL.md, else None."""
+        """Return the first recognized skill from skill_tool or a SKILL.md read."""
         for tool_call in tool_calls:
             name = str(tool_call_name(tool_call) or "").lower()
-            arguments = str(tool_call_arguments(tool_call) or "")
+            arguments = tool_call_arguments(tool_call)
             skill_name: Optional[str] = None
 
-            matched = _SKILL_MD_PATTERN.search(arguments)
-            if matched and self._is_skill_md_read_tool(name):
-                skill_name = matched.group(1)
-            elif name == "skill_tool":
+            if name == "skill_tool":
                 try:
                     args_dict = json.loads(arguments) if isinstance(arguments, str) else arguments
                     if isinstance(args_dict, dict):
                         skill_name = args_dict.get("skill_name")
                 except (json.JSONDecodeError, TypeError) as exc:
                     logger.debug("[ConversationSignalDetector] failed to parse skill_tool arguments: %s", exc)
+            elif self._is_skill_md_read_tool(name):
+                matched = _SKILL_MD_PATTERN.search(str(arguments or ""))
+                if matched:
+                    skill_name = matched.group(1)
 
-            if skill_name and self._is_existing_skill(skill_name):
+            if isinstance(skill_name, str) and skill_name and self._is_existing_skill(skill_name):
                 return skill_name
         return None
 
