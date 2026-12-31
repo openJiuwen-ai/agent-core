@@ -3,6 +3,7 @@
 DashScope embedding model implementation test cases
 """
 
+import ssl
 from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
@@ -441,7 +442,7 @@ class TestDashscopeEmbeddingConnectorOwnership:
 
     @staticmethod
     def _make_model_with_connector(embedding_config):
-        model = DashscopeEmbedding(config=embedding_config, verify="/tmp/ca.pem")
+        model = DashscopeEmbedding(config=embedding_config, verify=ssl.create_default_context())
         assert model.aio_connector is not None
         return model
 
@@ -539,7 +540,7 @@ class TestDashscopeEmbeddingAclose:
 
     @staticmethod
     def _make_model_with_connector(embedding_config):
-        model = DashscopeEmbedding(config=embedding_config, verify="/tmp/ca.pem")
+        model = DashscopeEmbedding(config=embedding_config, verify=ssl.create_default_context())
         assert model.aio_connector is not None
         return model
 
@@ -597,8 +598,9 @@ class TestDashscopeEmbeddingAclose:
     @staticmethod
     async def test_embed_documents_still_works_after_aclose(embedding_config):
         """aclose() is teardown-only; a later embed_documents rebuilds cleanly."""
-        import aiohttp as _aiohttp
         from unittest.mock import patch as _patch
+
+        import aiohttp as _aiohttp
 
         model = TestDashscopeEmbeddingAclose._make_model_with_connector(embedding_config)
         await model.aclose()

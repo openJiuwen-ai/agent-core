@@ -77,24 +77,29 @@ class SslUtils:
         )
 
         if ssl_cert:
-            if os.path.isfile(ssl_cert):
-                real_cert_path = os.path.realpath(ssl_cert)
+            if not os.path.isfile(ssl_cert):
+                raise build_error(
+                    StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED,
+                    error_msg="certificate file does not exist"
+                )
 
-                safe_cert_dir = os.getenv("SAFE_CERT_DIR")
-                if safe_cert_dir:
-                    safe_prefix = os.path.realpath(safe_cert_dir)
-                    if not real_cert_path.startswith(safe_prefix + os.sep):
-                        raise build_error(
-                            StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED,
-                            error_msg="certificate path is outside the allowed directory"
-                        )
-                else:
+            real_cert_path = os.path.realpath(ssl_cert)
+
+            safe_cert_dir = os.getenv("SAFE_CERT_DIR")
+            if safe_cert_dir:
+                safe_prefix = os.path.realpath(safe_cert_dir)
+                if not real_cert_path.startswith(safe_prefix + os.sep):
                     raise build_error(
                         StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED,
-                        error_msg="SAFE_CERT_DIR is not set"
+                        error_msg="certificate path is outside the allowed directory"
                     )
+            else:
+                raise build_error(
+                    StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED,
+                    error_msg="SAFE_CERT_DIR is not set"
+                )
 
-                SslUtils._secure_load_cert(ctx, real_cert_path)
+            SslUtils._secure_load_cert(ctx, real_cert_path)
 
         return ctx
 
