@@ -12,6 +12,10 @@ instructions. The server is the low-level :class:`mcp.server.lowlevel.Server`,
 so tools are driven through its registered request handlers.
 """
 
+import subprocess
+import sys
+from pathlib import Path
+
 import mcp.types as types
 import pytest
 
@@ -189,3 +193,31 @@ async def test_operator_create_task_effect(team_db, make_descriptor):
 
     tasks = await team_db.task.get_team_tasks(team_name="ext_team")
     assert any(t.title == "Ship it" for t in tasks)
+
+
+@pytest.mark.level0
+def test_main_isolates_protocol_stdout_from_diagnostics(tmp_path: Path) -> None:
+    """Ensure stdout/fd 1 diagnostics go to stderr while JSON-RPC keeps original stdout."""
+    proto_file = tmp_path / "protocol.out"
+    err_file = tmp_path / "stderr.out"
+    script = (
+        "import os, sys\n"
+        "from openjiuwen.agent_teams.mcp import server as m\n"
+        "sys.stdout.flush(); sys.stderr.flush()\n"
+        f"p = open({str(proto_file)!r}, 'wb')\n"
+        f"e = open({str(err_file)!r}, 'wb')\n"
+        "os.dup2(p.fileno(), 1)\n"
+        "os.dup2(e.fileno(), 2)\n"
+        "def fake_run(coro_fn, output):\n"
+        "    print('python-print-leak')\n"
+        "    os.write(1, b'raw-fd1-leak\\n')\n"
+        "    output.write('{\"jsonrpc\":\"2.0\"}\\n')\n"
+        "    output.flush()\n"
+        "m.anyio.run = fake_run\n"
+        "m.main()\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+    assert proto_file.read_text(encoding="utf-8") == '{"jsonrpc":"2.0"}\n'
+    err_text = err_file.read_text(encoding="utf-8")
+    assert "python-print-leak" in err_text
+    assert "raw-fd1-leak" in err_text
