@@ -8,7 +8,7 @@
 
 **子文档（详细 API）**：
 
-- [WorkflowDesigner](workflow_designer.md)：SE 工作流设计（基础 / 分支 / 反思）。
+- [WorkflowDesigner](workflow/workflow_designer.md)：SE 工作流设计（基础 / 分支 / 反思）。
 - [DLTransformer](workflow/dl_transformer.md)：DL ↔ Mermaid ↔ 平台 DSL。
 
 **包导出**：`WorkflowBuilder`、`IntentionDetector`、`WorkflowDesigner`、`DLGenerator`、`Reflector`、`DLTransformer`、`CycleChecker`。
@@ -28,7 +28,7 @@ class openjiuwen.dev_tools.agent_builder.builders.workflow.builder.WorkflowBuild
 
 **参数**：
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 * **history_manager**([HistoryManager](../executor.md))：会话历史。
 
 ### property workflow_name / workflow_name_en / workflow_desc / dl / mermaid_code
@@ -43,7 +43,7 @@ class openjiuwen.dev_tools.agent_builder.builders.workflow.builder.WorkflowBuild
 
 **参数**：
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 
 ### classmethod format_dialog_history(dialog_history: List[Dict[str, Any]]) -> str
 
@@ -77,7 +77,7 @@ class openjiuwen.dev_tools.agent_builder.builders.workflow.builder.WorkflowBuild
 
 **参数**：
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 
 ### generate(query: str, resource: Dict[str, List[Dict[str, Any]]]) -> str
 
@@ -115,7 +115,7 @@ class openjiuwen.dev_tools.agent_builder.builders.workflow.builder.WorkflowBuild
 
 **参数**：
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：用于环检测提示的大模型。
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md))：用于环检测提示的大模型。
 
 ### check_mermaid_cycle(mermaid_code: str) -> str
 
@@ -133,7 +133,7 @@ class openjiuwen.dev_tools.agent_builder.builders.workflow.builder.WorkflowBuild
 
 ## class openjiuwen.dev_tools.agent_builder.builders.workflow.workflow_designer.WorkflowDesigner
 
-详见 [workflow_designer.md](workflow_designer.md)。
+详见 [workflow_designer.md](workflow/workflow_designer.md)。
 
 ---
 

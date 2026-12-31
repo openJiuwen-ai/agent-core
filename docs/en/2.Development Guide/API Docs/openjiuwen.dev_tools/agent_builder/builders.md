@@ -26,7 +26,7 @@ Subclasses must implement `_handle_*`, `_reset_internal_state`, `_is_workflow_bu
 
 **Parameters**:
 
-* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model used for retrieval and generation.
+* **llm**([Model](../../openjiuwen.core/foundation/llm/llm.md)): Model used for retrieval and generation.
 * **history_manager**([HistoryManager](executor.md)): Session history manager.
 * **progress_reporter**([ProgressReporter](utils.md), optional): Progress reporter. Default: `None`.
 
@@ -91,7 +91,7 @@ Creates a builder for the given type.
 **Parameters**:
 
 * **agent_type**([AgentType](utils.md)): e.g. `AgentType.LLM_AGENT`, `AgentType.WORKFLOW`.
-* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 * **history_manager**([HistoryManager](executor.md)): History manager.
 
 **Raises**:

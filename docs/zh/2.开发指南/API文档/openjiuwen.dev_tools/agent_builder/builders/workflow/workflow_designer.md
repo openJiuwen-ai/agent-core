@@ -21,7 +21,7 @@ class openjiuwen.dev_tools.agent_builder.builders.workflow.workflow_designer.wor
 
 **参数**：
 
-* **llm**([Model](../../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
+* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md))：大模型实例。
 
 ### basic_design(user_input: str, tool_list: str) -> str
 

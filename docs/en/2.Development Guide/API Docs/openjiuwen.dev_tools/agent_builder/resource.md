@@ -21,7 +21,7 @@ Loads default `plugins.json` (or `load_resources`), preprocesses with `PluginPro
 
 **Parameters**:
 
-* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model used for retrieval.
+* **llm**([Model](../../openjiuwen.core/foundation/llm/llm.md)): Model used for retrieval.
 
 ### staticmethod load_resources(source_path: Optional[str] = None) -> List[Dict[str, Any]]
 

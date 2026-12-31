@@ -106,7 +106,7 @@
 
 ## progress_manager
 
-**ProgressManager** 全局单例，供执行器与外部查询 [AgentBuilder.get_progress](../agent_builder.md) 使用。
+**ProgressManager** 全局单例，供执行器与外部查询 [AgentBuilder.get_progress](agent_builder.md) 使用。
 
 ---
 
