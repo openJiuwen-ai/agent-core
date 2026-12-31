@@ -431,14 +431,32 @@ class SafeRotatingFileHandler(RotatingFileHandler):
             self._unlock_write_file(descriptor)
 
     def close(self) -> None:
-        self.acquire()
+        # FileHandler.close() takes the module lock under the handler lock,
+        # reversing the order used by dictConfig() during shutdown.
+        try:
+            self.acquire()
+            try:
+                self._close_streams()
+            finally:
+                self.release()
+        finally:
+            logging.Handler.close(self)
+
+    def _close_streams(self) -> None:
         try:
             if self._write_lock_stream is not None:
                 self._write_lock_stream.close()
-                self._write_lock_stream = None
-            super().close()
         finally:
-            self.release()
+            self._write_lock_stream = None
+            self._write_lock_pid = None
+            if self.stream is not None:
+                try:
+                    self.flush()
+                finally:
+                    stream = self.stream
+                    self.stream = None
+                    if hasattr(stream, "close"):
+                        stream.close()
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
