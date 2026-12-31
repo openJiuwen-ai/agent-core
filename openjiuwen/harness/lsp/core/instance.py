@@ -140,13 +140,29 @@ class LSPServerInstance:
                 self._config.workspace_folder,
             )
 
+        except asyncio.CancelledError:
+            self._state = LspServerState.ERROR
+            await self._stop_failed_client()
+            raise
         except Exception as error:
             self._state = LspServerState.ERROR
             self._last_error = error
-            if self._client:
-                await self._client.stop()
-                self._client = None
+            await self._stop_failed_client()
             raise
+
+    async def _stop_failed_client(self) -> None:
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        try:
+            await client.stop()
+        except Exception as stop_error:
+            logger.warning(
+                "[LSPServerInstance] '%s' failed to stop client after start failure: %s",
+                self._config.server_id,
+                stop_error,
+            )
 
     async def stop(self) -> None:
         """
