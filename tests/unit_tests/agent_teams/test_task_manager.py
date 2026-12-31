@@ -1095,6 +1095,25 @@ class TestAssign:
 
     @pytest.mark.asyncio
     @pytest.mark.level1
+    async def test_assign_succeeds_when_publish_fails(self, task_manager, message_bus):
+        """A publish failure after the DB commit must not fail assign().
+
+        The task is already persisted as IN_PROGRESS with its assignee; raising
+        from the notification would make the caller believe the assignment
+        failed while the database shows otherwise.
+        """
+        task = await task_manager.add(title="T", content="c")
+        message_bus.publish.side_effect = RuntimeError("broker down")
+
+        result = await task_manager.assign(task.task_id, "member1")
+
+        assert result.ok
+        refreshed = await task_manager.get(task.task_id)
+        assert refreshed.status == TaskStatus.IN_PROGRESS.value
+        assert refreshed.assignee == "member1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.level1
     async def test_assign_to_unknown_member_fails_at_manager_layer(self, task_manager):
         """Assignee must exist in team_member, otherwise the task would
         silently bind to a name no one serves (assignee has no DB FK)."""
