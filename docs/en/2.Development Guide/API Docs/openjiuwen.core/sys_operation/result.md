@@ -63,6 +63,7 @@ Shell command execution result data.
 * **command** (str): Original Shell command executed.
 * **cwd** (str, optional): Current working directory. Default value: `"."`.
 * **exit_code** (int, optional): Command exit code. Default value: `None`.
+* **memory_limit_exceeded** (bool, optional): Whether the operating system stopped a command limited by `tree_memory_bytes`, or denied it memory. Default value: `False`.
 * **stdout** (str, optional): Standard output stream. Default value: `""`.
 * **stderr** (str, optional): Standard error stream. Default value: `""`.
 

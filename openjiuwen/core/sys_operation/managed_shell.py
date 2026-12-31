@@ -76,11 +76,14 @@ class ManagedShellRun:
             if decoded:
                 if self._foreground is not None:
                     self._foreground[channel].append(decoded)
-                text = getattr(self, channel) + decoded
-                self.truncated |= len(text) > self._limit
-                setattr(self, channel, text[-self._limit:] if self._limit else "")
+                self._append_tail(channel, decoded)
             if not chunk:
                 return
+
+    def _append_tail(self, channel: str, added: str) -> None:
+        text = getattr(self, channel) + added
+        self.truncated |= len(text) > self._limit
+        setattr(self, channel, text[-self._limit:] if self._limit else "")
 
     async def collect(self, process: asyncio.subprocess.Process, encoding: str) -> None:
         """Signal readiness after pipes are attached; stop and reap on every exit."""
@@ -116,6 +119,12 @@ class ManagedShellRun:
         if self._foreground is None:
             return self.stdout, self.stderr
         return "".join(self._foreground["stdout"]), "".join(self._foreground["stderr"])
+
+    def append_stderr(self, text: str) -> None:
+        """Add a host notice to both the foreground result and the bounded tail."""
+        if self._foreground is not None:
+            self._foreground["stderr"].append(text)
+        self._append_tail("stderr", text)
 
     async def close(self, process: asyncio.subprocess.Process, tasks: Sequence[asyncio.Task] = ()) -> None:
         """Close the process tree, drain outstanding readers and reap the command."""

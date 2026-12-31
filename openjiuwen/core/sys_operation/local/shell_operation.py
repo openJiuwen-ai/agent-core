@@ -9,6 +9,7 @@ import platform
 import re
 import shlex
 import shutil
+import weakref
 from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple
 
 import pathlib
@@ -46,8 +47,11 @@ from openjiuwen.core.sys_operation.shell_process_registry import (
     terminate_shell_process,
     unregister_shell_process,
 )
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 from openjiuwen.core.sys_operation._process_owner import (
+    ProcessOwner,
     await_posix_process_group,
+    check_resource_limits_supported,
     create_process_owner,
     loop_supports_process_group_kwarg,
     wrap_posix_command,
@@ -113,6 +117,25 @@ _UNQUOTED_WINDOWS_PATH_PATTERN = re.compile(r"(?<![\w/])(?P<path>[A-Za-z]:\\[^\s
 # Unix-style absolute paths (/some/path). Requires ≥1 non-separator char after '/' so bare '/'
 # and short escape sequences (/n, /t …) are excluded.
 _UNIX_ABS_PATH_PATTERN = re.compile(r"(?:^|[\s\"'(=,])(/[a-zA-Z0-9_.][^\s\"'|&;()*?]*)")
+
+
+# Owners outlive their registry entry here so that the result can still report a limit event.
+_memory_limited: "weakref.WeakKeyDictionary[ProcessHandle, ProcessOwner]" = weakref.WeakKeyDictionary()
+_MEMORY_LIMIT_NOTICE = (
+    "\n[memory limit exceeded] The system stopped this command or its child processes, or denied them memory, "
+    "because the memory available to tool calls ran out. Output may be incomplete even if the exit code is 0. "
+    "Narrow the file set and read large files line by line or in chunks instead of loading them whole.\n"
+)
+
+
+def _memory_limit_notice(proc: ProcessHandle) -> str:
+    """Return the model-visible explanation if the OS reported a limit event, else an empty string."""
+    owner = _memory_limited.get(proc)
+    try:
+        return _MEMORY_LIMIT_NOTICE if owner is not None and owner.memory_limit_exceeded() else ""
+    except (OSError, ValueError) as exc:
+        sys_operation_logger.warning("Could not read memory limit events of shell %s: %s", proc.pid, exc)
+        return ""
 
 
 def _track_shell_process(proc: asyncio.subprocess.Process) -> str | None:
@@ -427,17 +450,25 @@ class ShellOperation(BaseShellOperation):
         try:
             from openjiuwen.core.sys_operation.local.process_launcher import get_process_launcher
 
+            limits = self._run_config.shell_resource_limits if isinstance(self._run_config, LocalWorkConfig) else None
+            if limits is not None:
+                check_resource_limits_supported(limits)
+            tree_limited = limits is not None and limits.tree_memory_bytes is not None
+            address_space = limits.process_address_space_bytes if limits is not None else None
+
             launcher = get_process_launcher() if os.name == "nt" else None
-            if launcher is None or managed is not None:
-                owner = create_process_owner()
+            if launcher is None or managed is not None or tree_limited:
+                owner = create_process_owner(limits) if tree_limited else create_process_owner()
             if managed is not None and owner is None:
                 raise RuntimeError("Background execution requires local process-tree ownership")
 
             def register_process(child: ProcessHandle) -> None:
                 if owner is not None:
                     owner.attach(child.pid)
+                    if tree_limited:
+                        _memory_limited[child] = owner
                 if ticket is not None:
-                    adopt_shell_process(ticket, child, owner)
+                    adopt_shell_process(ticket, child, owner, start=launcher is None)
 
             if launcher is not None:
                 async def spawn_before_resume(*_argv, **options):
@@ -464,13 +495,21 @@ class ShellOperation(BaseShellOperation):
             if use_shell:
                 args = self._wrap_command_with_buffering(args) if (stream and not background) else args
             pending_process_group = None
-            if owner is not None and os.name != "nt":
+            if os.name != "nt" and (owner is not None or address_space is not None):
                 # Joining a guardian in another session would fail with EPERM.
                 # Detach only the command's tty, then exec in the anchored group.
                 process_group = subprocess_kw.get("process_group")
+                limit_options: Dict[str, Any] = {}
+                if address_space is not None:
+                    limit_options["address_space_bytes"] = address_space
+                    # JW_START_NEW_SESSION=false: apply the limit without changing the terminal.
+                    limit_options["keep_terminal"] = owner is None
+                if tree_limited:
+                    limit_options["cgroup_procs"] = owner.cgroup_procs
                 args = wrap_posix_command(
                     ["/bin/sh", "-c", args] if use_shell else args,
                     process_group=process_group,
+                    **limit_options,
                 )
                 use_shell = False
                 # uvloop rejects process_group; the POSIX helper joins the group.
@@ -657,11 +696,16 @@ class ShellOperation(BaseShellOperation):
                     raise
                 finally:
                     _untrack_shell_process(track_sid, proc)
+            memory_notice = _memory_limit_notice(proc)
+            invoke_data.stderr += memory_notice
+            if managed is not None and memory_notice:
+                managed.append_stderr(memory_notice)  # Handoff results are rendered from the run itself.
             invoke_exception = getattr(invoke_data, "exception", None)
             if isinstance(invoke_exception, asyncio.TimeoutError):
                 return _create_exec_cmd_err(f"execution timeout after {timeout} seconds",
                                             data=ExecuteCmdData(
                                                 timed_out=True,
+                                                memory_limit_exceeded=bool(memory_notice),
                                                 command=command,
                                                 cwd=str(actual_cwd),
                                                 exit_code=invoke_data.exit_code,
@@ -675,6 +719,7 @@ class ShellOperation(BaseShellOperation):
                     command=command,
                     cwd=str(actual_cwd),
                     exit_code=invoke_data.exit_code,
+                    memory_limit_exceeded=bool(memory_notice),
                     stdout=invoke_data.stdout,
                     stderr=invoke_data.stderr
                 )
@@ -867,6 +912,12 @@ class ShellOperation(BaseShellOperation):
             events = process_handler.stream()
             try:
                 async for chunk in events:
+                    if chunk.type in (StreamEventType.ERROR, StreamEventType.EXIT):
+                        memory_notice = _memory_limit_notice(process)
+                        if memory_notice:
+                            yield _stream_event_trans(
+                                StreamEvent(type=StreamEventType.STDERR, data=memory_notice), chunk_index)
+                            chunk_index += 1
                     modify_data = _stream_event_trans(chunk, chunk_index)
                     if modify_data:
                         yield modify_data
@@ -984,6 +1035,7 @@ class ShellOperation(BaseShellOperation):
                 _untrack_shell_process(track_sid, process)
                 raise
             if err:
+                err += _memory_limit_notice(process)
                 terminate_shell_process(process)
                 _untrack_shell_process(track_sid, process)
                 return _create_exec_cmd_background_err(
