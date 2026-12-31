@@ -21,11 +21,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Sequence
 
 import aiofiles
+
+logger = logging.getLogger(__name__)
 
 
 def key_str(key: tuple) -> str:
@@ -151,25 +154,60 @@ class Journal:
         return self._wal_path
 
     @staticmethod
-    def _parse_records(text: str) -> "list[dict]":
-        """Parse JSONL into records, tolerating a torn trailing line.
+    def _decode_record_line(
+        stripped: bytes,
+        lineno: int,
+        is_torn_tail: bool,
+        source: str | None,
+    ) -> dict | None:
+        """Decode one non-empty JSONL line and emit a diagnostic warning on failure."""
+        try:
+            rec = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            kind = "torn trailing" if is_torn_tail else "corrupt"
+            logger.warning(
+                "Skipping %s journal/WAL line %d in %s (%d bytes): %s",
+                kind,
+                lineno,
+                source or "<memory>",
+                len(stripped),
+                exc,
+            )
+            return None
+        if isinstance(rec, dict) and "key" in rec:
+            return rec
+        return None
 
-        A crash mid WAL-append can leave a partial final record; that line fails to
-        parse and is skipped — its call simply re-executes on the next run.
-        Accepts both call records (keyed by structural path) and run-level
-        records (``pause`` / ``seal``), which carry a synthetic key of the form
-        ``__run__:{type}:{run_id}`` so they round-trip through ``load``.
+    @classmethod
+    def _parse_records(cls, data: str | bytes, *, source: str | None = None) -> "list[dict]":
+        """Parse JSONL into records, tolerating a torn trailing line (ASCII or UTF-8).
+
+        A crash mid WAL-append can leave a partial final record — including a
+        mid-codepoint UTF-8 sequence. Parsing raw bytes line-by-line prevents a
+        truncated trailing character from blocking earlier complete records,
+        and logs a diagnostic warning distinguishing a torn EOF tail from an
+        interior corrupt line. Accepts both call records (keyed by structural
+        path) and run-level records (``pause`` / ``seal``), which carry a
+        synthetic key of the form ``__run__:{type}:{run_id}`` so they
+        round-trip through ``load``.
         """
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        if not raw:
+            return []
+        ends_with_newline = raw.endswith(b"\n")
+        lines = raw.split(b"\n")
+        if ends_with_newline:
+            lines.pop()
+
         records: list[dict] = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
+        total_lines = len(lines)
+        for lineno, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
                 continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(rec, dict) and "key" in rec:
+            is_torn_tail = lineno == total_lines and not ends_with_newline
+            rec = cls._decode_record_line(stripped, lineno, is_torn_tail, source)
+            if rec is not None:
                 records.append(rec)
         return records
 
@@ -200,9 +238,9 @@ class Journal:
         for src in (*legacy_sources, path, wal_path):
             if not (src and Path(src).exists()):
                 continue
-            async with aiofiles.open(src, "r", encoding="utf-8") as f:
-                text = await f.read()
-            for rec in cls._parse_records(text):
+            async with aiofiles.open(src, "rb") as f:
+                raw = await f.read()
+            for rec in cls._parse_records(raw, source=src):
                 prior[rec["key"]] = rec  # last record wins (WAL overlays journal)
         return cls(prior, wal_path=wal_path)
 
@@ -279,14 +317,23 @@ class Journal:
 
         Async file I/O (``aiofiles``) keeps the write off the event loop; the lock
         serialises concurrent appends so parallel()/pipeline() completions never
-        interleave on disk.
+        interleave on disk. If an earlier crash left a torn final line without a
+        trailing newline, a leading ``\\n`` is written first so the new record is
+        never glued onto the corrupt tail.
         """
         if not self._wal_path:
             return
-        line = json.dumps(record, ensure_ascii=False) + "\n"
+        payload = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
         async with self._wal_lock:
-            async with aiofiles.open(self._wal_path, "a", encoding="utf-8") as f:
-                await f.write(line)
+            async with aiofiles.open(self._wal_path, "ab+") as f:
+                await f.seek(0, os.SEEK_END)
+                size = await f.tell()
+                if size > 0:
+                    await f.seek(size - 1)
+                    if await f.read(1) != b"\n":
+                        payload = b"\n" + payload
+                    await f.seek(0, os.SEEK_END)
+                await f.write(payload)
                 await f.flush()
 
     async def save(self, path: str) -> None:
