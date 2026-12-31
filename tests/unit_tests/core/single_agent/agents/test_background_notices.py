@@ -271,6 +271,9 @@ async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_pa
     session = create_agent_session(session_id="idle-background-session", card=react.card)
     operation = SysOperation(SysOperationCard(id="idle-notice-operation", mode=OperationMode.LOCAL))
     bash = BashTool(operation)
+    if manual:
+        assert bash.card.background.background_hint_after_ms == 30_000
+        bash.card.background.background_hint_after_ms = 5_000
     (tmp_path / "job.py").write_text(
         "from pathlib import Path\nimport time\n"
         "while not Path('release').exists(): time.sleep(0.01)\nprint('continuation result')\n",
@@ -307,6 +310,7 @@ async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_pa
                 update = await updates.get()
                 assert update.kind == "candidate"
                 [candidate] = agent.list_background_tasks().candidates
+                assert candidate.background_hint_after_ms == 5_000
                 call_id = candidate.tool_call_id
                 assert (await agent.move_to_background("stale", [call_id]))[call_id] == ("unavailable", None)
                 moved = await agent.move_to_background(candidate.origin_turn_id, [call_id])

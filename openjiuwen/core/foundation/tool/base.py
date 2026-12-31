@@ -116,6 +116,8 @@ class ToolBackgroundConfig(BaseModel):
     # Automatic handoff needs both switches; a missing or non-positive threshold disables it.
     allow_auto_background: bool = False
     auto_background_after_ms: int | None = 60_000
+    # None or a non-positive value hides the host hint without disabling manual handoff.
+    background_hint_after_ms: int | None = 30_000
     excerpt_max_chars: int = 4000
 
 

@@ -61,6 +61,7 @@ class ToolTask:
     command: str = field(default="", kw_only=True, repr=False)
     started_at: int | None = field(default=None, kw_only=True)
     elapsed_ms: int = field(default=0, kw_only=True)
+    background_hint_after_ms: int | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -384,6 +385,7 @@ class ToolRuntime:
         identity = ToolTask(
             f"bg_{uuid4().hex}", session_id, self._generations.get(session_id, 0),
             tool.card.name, tool_call_id, origin_turn_id, label[:60] or tool.card.name, command=command,
+            background_hint_after_ms=policy.background_hint_after_ms,
         )
         shell = ManagedShellRun(policy.excerpt_max_chars, keep_foreground_output=not explicit)
         hard_deadline = asyncio.get_running_loop().time() + exec_ctx.hard_timeout

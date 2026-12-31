@@ -31,6 +31,7 @@ class ToolCard(BaseCard)
 * **description**(str, 可选)：工具描述。
 * **input_params**(Dict[str, Any] | Type[BaseModel], 可选)：工具的输入参数模式（Schema）。可以是 JSON Schema 字典或 Pydantic 模型类。默认为空字典，表示没有输入参数模式，接受任何输入。
 * **execution**(ToolExecution, 可选)：谁执行该工具的调用。`"server"`：Agent 调用 `invoke`；`"client"`：由连接的客户端执行，见[客户端执行的工具](#客户端执行的工具)。仅供框架判断谁来执行，不会出现在发给模型的工具定义里。默认值：`"server"`。
+* **background**（ToolBackgroundConfig，可选）控制后台执行策略。在工具注册前设置 `tool.card.background.background_hint_after_ms` 可调整宿主的手动转后台提示时间，从命令启动时算起，默认 30,000 毫秒。设为 `None` 或非正数可关闭提示。该设置不影响手动转后台能力或自动转后台阈值 `auto_background_after_ms`。
 
 ### tool_info
 ```python
