@@ -227,7 +227,8 @@ class HTTPRequestExecutable(ComponentExecutable):
             # every later call send the first call's body.
             body_config = body_config.model_copy(deep=True)
             if isinstance(body_config.json_data, str):
-                body_config.json_data = self._resolve_template_to_dict(body_config.json_data, inputs)
+                resolved_json_data = self._resolve_template_to_dict(body_config.json_data, inputs)
+                body_config = body_config.model_copy(update={"json_data": resolved_json_data})
             processed['body'] = body_config
         else:
             processed['body'] = inputs.get('body', {})
