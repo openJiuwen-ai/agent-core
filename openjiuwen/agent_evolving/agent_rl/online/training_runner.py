@@ -554,8 +554,9 @@ class TrainingRunner:
         self._stop_requests.add(training_run_id)
         deadline = asyncio.get_running_loop().time() + STOP_WAIT_SECONDS
         try:
-            await asyncio.wait_for(self._lock.acquire(), timeout=STOP_WAIT_SECONDS)
-        except asyncio.TimeoutError as exc:
+            async with asyncio.timeout_at(deadline):
+                await self._lock.acquire()
+        except TimeoutError as exc:
             current = await self.get(training_run_id)
             if current is None:
                 raise build_error(

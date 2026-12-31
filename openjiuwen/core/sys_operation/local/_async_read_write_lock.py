@@ -159,8 +159,9 @@ class HybridAsyncReadWriteLock:
         if remaining <= 0:
             raise self._timeout()
         try:
-            await asyncio.wait_for(self._condition.wait_for(predicate), timeout=remaining)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout_at(deadline):
+                await self._condition.wait_for(predicate)
+        except TimeoutError:
             raise self._timeout() from None
 
     async def _acquire_file(self, mode: Literal["read", "write"], deadline: float) -> None:
