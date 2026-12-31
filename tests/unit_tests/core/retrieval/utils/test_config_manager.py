@@ -108,3 +108,26 @@ class TestConfigManager:
         manager = ConfigManager()
         config = manager.get_config(KnowledgeBaseConfig)
         assert config is None
+
+    @staticmethod
+    def test_update_knowledge_base_config_updates_lookup_and_save(tmp_path):
+        """update_config stores KnowledgeBaseConfig under 'knowledge_base' consistently."""
+        manager = ConfigManager()
+        manager.update_config(KnowledgeBaseConfig(kb_id="kb_initial", index_type="vector"))
+        assert manager.get_knowledge_base_config().kb_id == "kb_initial"
+
+        out_path = tmp_path / "kb.json"
+        manager.save_to_file(str(out_path))
+
+        reloaded = ConfigManager()
+        reloaded.load_from_file(str(out_path))
+        reloaded.update_config(KnowledgeBaseConfig(kb_id="kb_updated", index_type="hybrid"))
+
+        assert reloaded.get_knowledge_base_config().kb_id == "kb_updated"
+        assert reloaded.get_config(KnowledgeBaseConfig).kb_id == "kb_updated"
+
+        reloaded.save_to_file(str(out_path))
+        verify = ConfigManager()
+        verify.load_from_file(str(out_path))
+        assert verify.get_knowledge_base_config().kb_id == "kb_updated"
+        assert verify.get_knowledge_base_config().index_type == "hybrid"

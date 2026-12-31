@@ -108,5 +108,5 @@ class ConfigManager:
 
     def update_config(self, config: BaseModel) -> None:
         """Update configuration"""
-        type_name = type(config).__name__
-        self._configs[type_name] = config
+        key = "knowledge_base" if isinstance(config, KnowledgeBaseConfig) else type(config).__name__
+        self._configs[key] = config
