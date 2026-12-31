@@ -67,8 +67,9 @@ def _parse_llm_json(json_str: str) -> Optional[dict]:
         return out if isinstance(out, dict) else None
     except json.JSONDecodeError:
         try:
-            from json_repair import repair_json
-            repaired = repair_json(json_str)
+            from openjiuwen.core.common.safe_json_repair import safe_repair_json
+
+            repaired = safe_repair_json(json_str)
             out = json.loads(repaired)
             logger.debug("JSON parsed after repair_json")
             return out if isinstance(out, dict) else None

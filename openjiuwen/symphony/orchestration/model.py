@@ -9,9 +9,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from json_repair import repair_json
-
 from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.common.safe_json_repair import safe_repair_json
 from openjiuwen.core.foundation.llm import Model
 from openjiuwen.symphony.shared.identity import sanitize_metadata, stable_metadata_sha256
 
@@ -63,7 +62,7 @@ async def invoke_json(
         if not content:
             raise ValueError("response content is empty")
         await _observe_response(response_observer, response)
-        return repair_json(content, return_objects=False)
+        return safe_repair_json(content, return_objects=False)
     except BaseError:
         raise
     except Exception as exc:

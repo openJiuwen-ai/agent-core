@@ -5,12 +5,12 @@ import asyncio
 import os
 from typing import Any, List, Dict
 
-from json_repair import repair_json
 from pyoxigraph import Store, RdfFormat, NamedNode
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.safe_json_repair import safe_repair_json
 from openjiuwen.core.retrieval.common.document import TextChunk
 from openjiuwen.core.retrieval.common.triple import Triple
 from openjiuwen.core.retrieval.indexing.processor.extractor.base import Extractor
@@ -262,9 +262,13 @@ Passage:
             if content.startswith("```"):
                 content = "\n".join(content.split("\n")[1:-1])
 
-            parsed = repair_json(content, return_objects=True)
+            parsed = safe_repair_json(content, return_objects=True)
 
+            if parsed is None:
+                logger.error("Failed to parse entities from content: %s", content[:200])
+                return [], False
             if not isinstance(parsed, dict):
+                logger.debug("Entity parsing returned non-dict payload: %s", content[:200])
                 return [], False
 
             entities = parsed.get("entities")
@@ -429,10 +433,10 @@ Passage:
                 lines = content.split("\n")
                 content = "\n".join(lines[1:-1]) if len(lines) > 2 else content
 
-            try:
-                parsed = repair_json(content, return_objects=True)
-            except Exception as e:
-                logger.error("Failed to parse triples from content: %s. Content: %s", e, content[:200])
+            parsed = safe_repair_json(content, return_objects=True)
+
+            if parsed is None:
+                logger.error("Failed to parse triples from content: %s", content[:200])
                 return [], False
 
             if isinstance(parsed, dict):
@@ -442,6 +446,11 @@ Passage:
             elif isinstance(parsed, list):
                 triple_list = parsed
             else:
+                logger.debug(
+                    "Triple parsing returned unsupported payload type=%s content=%s",
+                    type(parsed).__name__,
+                    content[:200],
+                )
                 return [], False
 
             if not triple_list:
