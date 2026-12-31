@@ -6,7 +6,7 @@ import asyncio
 import shutil
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Literal
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal
 
 from pydantic import BaseModel, Field
 
@@ -281,13 +281,161 @@ class SessionMemoryUpdateAgent:
             CompressionRequest,
         )
 
-        request = CompressionRequest(
-            prompt=query,
-            context_messages=list(full_context_messages),
-            system_messages=([] if self._inherited_system_prompt else list(system_messages or [])),
-            tools=list(tools or []),
+        budget_system_messages = (
+            [] if self._inherited_system_prompt else list(system_messages or [])
         )
-        await self._agent.invoke(request)
+        agent = self._agent
+
+        async def send(messages: List[BaseMessage]) -> None:
+            await agent.invoke(
+                CompressionRequest(
+                    prompt=query,
+                    context_messages=messages,
+                    system_messages=budget_system_messages,
+                    tools=list(tools or []),
+                )
+            )
+
+        await self._invoke_with_overflow_degrade(
+            full_context_messages=full_context_messages,
+            system_messages=budget_system_messages,
+            prompt=query,
+            send=send,
+        )
+
+    async def _invoke_with_overflow_degrade(
+        self,
+        *,
+        full_context_messages: List[BaseMessage],
+        system_messages: List[BaseMessage],
+        prompt: str,
+        send: Callable[[List[BaseMessage]], Awaitable[Any]],
+    ) -> Any:
+        """Send one memory-update request and degrade instead of failing on overflow.
+
+        The prompt embeds the notes file, so a large enough notes file alone can
+        exceed the model window. The pre-check trims completed API rounds first;
+        a 400 then gets exactly one trimmed retry; a second overflow (or an
+        untrimmable prompt) skips this round instead of raising, because the
+        round must close while the pending notes stay for the next attempt.
+
+        ``send`` performs the actual call for the given context messages, which
+        keeps the agent-backed and direct-replace modes on one implementation.
+        Returns whatever ``send`` returned, or ``None`` when this round skipped.
+        """
+        context_messages = self._trim_context_messages_for_budget(
+            context_messages=list(full_context_messages),
+            system_messages=system_messages,
+            prompt=prompt,
+        )
+        try:
+            return await send(context_messages)
+        except Exception as exc:
+            if not self._is_context_overflow_exception(exc):
+                raise
+            trimmed_retry = self._trim_context_messages_for_budget(
+                context_messages=context_messages,
+                system_messages=system_messages,
+                prompt=prompt,
+                force_trim=True,
+            )
+            if len(trimmed_retry) == len(context_messages):
+                logger.warning(
+                    "[SessionMemory] update skipped due to context overflow: prompt itself exceeds "
+                    "budget (estimated_tokens=%s, budget_tokens=%s); no trimmable context messages",
+                    self._estimate_prompt_tokens(
+                        context_messages=context_messages,
+                        system_messages=system_messages,
+                        prompt=prompt,
+                    ),
+                    self._resolve_budget_tokens(),
+                )
+                return None
+            logger.warning(
+                "[SessionMemory] context overflow on session memory update; retrying once with trimmed "
+                "context messages (%s -> %s)",
+                len(full_context_messages),
+                len(trimmed_retry),
+            )
+            try:
+                return await send(trimmed_retry)
+            except Exception as retry_exc:
+                if not self._is_context_overflow_exception(retry_exc):
+                    raise
+                logger.warning(
+                    "[SessionMemory] update skipped due to context overflow: retry with trimmed context "
+                    "messages still failed (%s messages), giving up this round",
+                    len(trimmed_retry),
+                )
+                return None
+
+    def _resolve_budget_tokens(self) -> int:
+        model_config = self._config.model
+        model_name = None
+        if model_config is not None:
+            model_name = getattr(model_config, "model_name", None)
+        return ContextUtils.resolve_context_max(model_name=model_name)
+
+    @staticmethod
+    def _estimate_prompt_tokens(
+        *,
+        context_messages: List[BaseMessage],
+        system_messages: List[BaseMessage],
+        prompt: str,
+    ) -> int:
+        from openjiuwen.core.context_engine.usage.context_tokens import estimate_content_tokens
+
+        total = estimate_content_tokens(prompt)
+        for message in list(system_messages) + list(context_messages):
+            total += estimate_content_tokens(getattr(message, "content", ""))
+        return total
+
+    def _trim_context_messages_for_budget(
+        self,
+        *,
+        context_messages: List[BaseMessage],
+        system_messages: List[BaseMessage],
+        prompt: str,
+        force_trim: bool = False,
+    ) -> List[BaseMessage]:
+        """Drop oldest completed API rounds until the prompt fits the budget.
+
+        Keeps the most recent content: rounds are removed from the head of the
+        context. Returns the list unchanged when the prompt already fits.
+        With ``force_trim`` the "already fits" shortcut is skipped (used for
+        the post-overflow retry); if no round boundary brings the estimate
+        under the budget, the list is returned unchanged and the caller
+        treats the update as untrimmable.
+        """
+        budget = int(self._resolve_budget_tokens() * 0.8)
+        if not force_trim and self._estimate_prompt_tokens(
+            context_messages=context_messages,
+            system_messages=system_messages,
+            prompt=prompt,
+        ) <= budget:
+            return context_messages
+        for start, _end in group_completed_api_rounds(context_messages):
+            if start == 0:
+                continue
+            candidate = context_messages[start:]
+            if self._estimate_prompt_tokens(
+                context_messages=candidate,
+                system_messages=system_messages,
+                prompt=prompt,
+            ) <= budget:
+                return candidate
+        return context_messages
+
+    @staticmethod
+    def _is_context_overflow_exception(exc: Exception) -> bool:
+        from openjiuwen.core.context_engine.context_engine import ContextEngine
+        from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+            CompressionError,
+        )
+
+        if isinstance(exc, CompressionError):
+            return exc.is_context_overflow
+        return ContextEngine.is_context_overflow_error(exc)
 
     async def _invoke_direct_replace(
         self,
@@ -297,13 +445,29 @@ class SessionMemoryUpdateAgent:
         current_notes: str,
     ) -> None:
         model = self._ensure_direct_model()
-        prompt_messages: List[BaseMessage] = []
         inherited_system_prompt = (self._inherited_system_prompt or "").strip()
-        if inherited_system_prompt:
-            prompt_messages.append(SystemMessage(content=inherited_system_prompt))
-        prompt_messages.extend(full_context_messages)
-        prompt_messages.append(UserMessage(content=build_direct_session_memory_prompt(str(notes_path), current_notes)))
-        response = await self._invoke_direct_model_with_retry(model=model, prompt_messages=prompt_messages)
+        system_messages = [SystemMessage(content=inherited_system_prompt)] if inherited_system_prompt else []
+        prompt = build_direct_session_memory_prompt(str(notes_path), current_notes)
+
+        def _build_request_messages(context_messages: List[BaseMessage]) -> List[BaseMessage]:
+            prompt_messages: List[BaseMessage] = list(system_messages)
+            prompt_messages.extend(context_messages)
+            prompt_messages.append(UserMessage(content=prompt))
+            return prompt_messages
+
+        async def send(messages: List[BaseMessage]) -> Any:
+            return await self._invoke_direct_model_with_retry(
+                model=model, prompt_messages=_build_request_messages(messages)
+            )
+
+        response = await self._invoke_with_overflow_degrade(
+            full_context_messages=list(full_context_messages),
+            system_messages=system_messages,
+            prompt=prompt,
+            send=send,
+        )
+        if response is None:
+            return
         content = self._normalize_direct_response_content(response.content)
         if not content:
             raise RuntimeError("Session memory direct replace returned empty content")
