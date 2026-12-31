@@ -7,6 +7,7 @@ import json
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, AsyncContextManager, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -20,7 +21,7 @@ from openjiuwen.core.context_engine.context.cancellation import (
     CancellationCause,
     resolve_cancellation_cause,
 )
-from openjiuwen.core.context_engine.context.context_utils import ContextUtils
+from openjiuwen.core.context_engine.context.context_utils import CONTEXT_MESSAGE_ID_KEY, ContextUtils
 from openjiuwen.core.context_engine.context.message_buffer import ContextMessageBuffer, OffloadMessageBuffer
 from openjiuwen.core.context_engine.context.processor_state_recorder import (
     ContextProcessorStateInput,
@@ -51,6 +52,38 @@ _ACTIVE_COMPRESSION_RESULT_NOOP = "noop"
 # context. The guarded acquire keeps retrying (behavior is unchanged once the
 # holder releases) but logs a WARNING per interval so the stall is visible.
 _PROCESSOR_LOCK_WARN_INTERVAL_SECONDS = 120.0
+
+
+@dataclass
+class _ActiveCompression:
+    """Reserve one compression and protect its bypass-appended suffix across processor writes."""
+
+    operation_id: str | None = None
+    appended: int = 0
+    invalidated: bool = False
+
+    def merge_tail(self, messages: list[BaseMessage], buffer: ContextMessageBuffer) -> list[BaseMessage]:
+        if not self.appended:
+            # The buffer adopts its input list. Keep a hook's working list separate from later appends.
+            return list(messages)
+        # Read the retained suffix, so the buffer's cap and tool-group boundaries still apply.
+        tail = buffer.get_back(self.appended, with_history=False)
+        self.appended = len(tail)
+        # Keep each arrival in FIFO order, substituting a processor copy when it already saw that ID.
+        positions: Dict[str, List[int]] = {}
+        for index, msg in enumerate(tail):
+            msg_id = (msg.metadata or {}).get(CONTEXT_MESSAGE_ID_KEY)
+            if msg_id is not None:
+                positions.setdefault(str(msg_id), []).append(index)
+        prefix = []
+        for message in messages:
+            msg_id = (message.metadata or {}).get(CONTEXT_MESSAGE_ID_KEY)
+            slots = positions.get(str(msg_id)) if msg_id is not None else None
+            if slots:
+                tail[slots.pop(0)] = message
+            else:
+                prefix.append(message)
+        return prefix + tail
 
 
 class SessionModelContext(ModelContext):
@@ -103,6 +136,7 @@ class SessionModelContext(ModelContext):
             token_counter=token_counter,
         )
         self._processor_lock = asyncio.Lock()
+        self._active_compression: _ActiveCompression | None = None
         self._active_compression_in_progress = False
         self._compression_timeout = config.compression_timeout
         self._compaction_coordinator = None
@@ -403,6 +437,8 @@ class SessionModelContext(ModelContext):
         self._workspace = SimpleNamespace(root_path=workspace)
         self._sys_operation = None
         self._processor_lock = asyncio.Lock()
+        self._active_compression = None
+        self._active_compression_in_progress = False
         self._compaction_coordinator = None
         self._compaction_draft = True
         self._compaction_window = None
@@ -524,6 +560,8 @@ class SessionModelContext(ModelContext):
             retained_messages = self._message_buffer.get_back()
             self._message_buffer.add_back(messages_to_add)
             if messages_to_add:
+                if self._active_compression is not None:
+                    self._active_compression.appended += len(messages_to_add)
                 self._mark_message_changed("append")
                 self._invalidate_usage_if_append_changed_retained_prefix(retained_messages)
             return messages_to_add
@@ -588,7 +626,7 @@ class SessionModelContext(ModelContext):
         compression_trigger = kwargs.get("compression_trigger")
         if compression_trigger is None:
             compression_trigger = "manual"
-        if self._processor_lock.locked():
+        if self._active_compression is not None or self._processor_lock.locked():
             history_start = len(self._processor_state_recorder.history())
             logger.info("skip active compression because context processor is already running")
             await self._build_and_emit_compression_state(
@@ -619,8 +657,10 @@ class SessionModelContext(ModelContext):
                 history_start=history_start,
             )
 
-        await self._acquire_processor_lock("compress_context")
+        # Reserve before the first await, but enable bypass appends only once we own the lock.
+        self._active_compression = _ActiveCompression()
         try:
+            await self._acquire_processor_lock("compress_context")
             self._active_compression_in_progress = True
             history_start = len(self._processor_state_recorder.history())
             kwargs.setdefault("sys_operation", self._sys_operation)
@@ -688,8 +728,10 @@ class SessionModelContext(ModelContext):
                 history_start=history_start,
             )
         finally:
-            self._active_compression_in_progress = False
-            self._processor_lock.release()
+            self._active_compression = None
+            if self._active_compression_in_progress:
+                self._active_compression_in_progress = False
+                self._processor_lock.release()
 
     def pop_messages(self, size: int = 1, with_history: bool = True) -> List[BaseMessage]:
         if size is not None and size < 0:
@@ -713,6 +755,15 @@ class SessionModelContext(ModelContext):
     def set_messages(self, messages: List[BaseMessage], with_history: bool = True):
         ContextUtils.validate_messages(messages)
         messages = ContextUtils.ensure_context_message_ids(messages)
+        active = self._active_compression
+        if active is not None and self._active_compression_in_progress:
+            # The operation scope follows the hook into wait_for's task, unlike task identity.
+            if compression_scope.current_context_compression_operation_id() != active.operation_id:
+                active.invalidated = True
+            elif active.invalidated:
+                return
+            else:
+                messages = active.merge_tail(messages, self._message_buffer)
         self._message_buffer.set_messages(messages, with_history)
         ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
         self._mark_message_changed("replace")
@@ -1105,6 +1156,11 @@ class SessionModelContext(ModelContext):
         return self._message_revision
 
     def _mark_message_changed(self, kind: str) -> None:
+        if self._active_compression is not None and self._active_compression_in_progress and kind in (
+            "remove", "clear", "load"
+        ):
+            # A stale snapshot may itself contain the removed messages, even after a reread.
+            self._active_compression.invalidated = True
         self._message_revision += 1
         self._last_message_mutation = kind
 
@@ -1571,29 +1627,30 @@ class SessionModelContext(ModelContext):
         **kwargs,
     ) -> bool:
         changed = False
-        protected_window = getattr(self, "_compaction_window", None)
-        window = ContextWindow(
-            system_messages=list(protected_window.system_messages) if protected_window is not None else [],
-            context_messages=self.get_messages(),
-            tools=list(protected_window.tools) if protected_window is not None else [],
-        )
+        window = ContextWindow()
+        if self._compaction_window is not None:
+            window.system_messages = list(self._compaction_window.system_messages)
+            window.tools = list(self._compaction_window.tools)
         trigger = kwargs.get("compression_trigger")
         if trigger is None:
             trigger = "manual"
         for processor in processors:
-            operation_id = None
+            if self._active_compression is not None:
+                if self._active_compression.invalidated:
+                    break
+                self._active_compression.appended = 0
+            # A skipped trigger or state callback may have yielded since the preceding snapshot.
+            window.context_messages = self.get_messages()
+            operation_id = uuid.uuid4().hex
             started_at = None
-            before_messages = None
+            before_messages = list(window.context_messages)
             started_emitted = False
             use_window_hook = self._processor_overrides_get_context_window(processor)
-            is_offload_processor = ContextUtils.is_offload_processor(processor)
-            should_check_active_trigger = use_window_hook and (
-                is_offload_processor or processor.processor_type() == "DialogueCompressor"
-            )
             try:
-                if should_check_active_trigger:
-                    should_run = await processor.trigger_get_context_window(self, window, **kwargs)
-                    if not should_run:
+                if use_window_hook and (
+                    ContextUtils.is_offload_processor(processor) or processor.processor_type() == "DialogueCompressor"
+                ):
+                    if not await processor.trigger_get_context_window(self, window, **kwargs):
                         logger.info(
                             "skip active processor %s because trigger conditions are not met",
                             processor.processor_type(),
@@ -1604,9 +1661,7 @@ class SessionModelContext(ModelContext):
                     processor.processor_type(),
                     "GET" if use_window_hook else "ADD",
                 )
-                operation_id = uuid.uuid4().hex
                 started_at = time.time()
-                before_messages = list(window.context_messages if use_window_hook else self.get_messages())
                 context_max = ContextUtils.resolve_context_max(
                     model_name=self._resolve_context_model_name(kwargs),
                     fallback_context_window_tokens=self._context_window_tokens,
@@ -1632,6 +1687,8 @@ class SessionModelContext(ModelContext):
                 )
                 started_emitted = True
 
+                if self._active_compression is not None:
+                    self._active_compression.operation_id = operation_id
                 with context_compression_operation(operation_id):
                     if use_window_hook:
                         event, window = await asyncio.wait_for(
@@ -1646,7 +1703,6 @@ class SessionModelContext(ModelContext):
                         if event is not None:
                             ContextUtils.validate_and_fix_context_window(window)
                             self.set_messages(window.context_messages)
-                        after_messages = list(window.context_messages)
                     else:
                         event, _ = await asyncio.wait_for(
                             processor.on_add_messages(
@@ -1657,20 +1713,19 @@ class SessionModelContext(ModelContext):
                             ),
                             timeout=self._compression_timeout,
                         )
-                        after_messages = self.get_messages()
-                        window.context_messages = after_messages
-
-                status = "completed" if event is not None else "noop"
+                if self._active_compression is not None and self._active_compression.invalidated:
+                    event = None
+                window.context_messages = self.get_messages()
                 await self._build_and_emit_compression_state(
                     ContextProcessorStateInput(
                         operation_id=operation_id,
-                        status=status,
+                        status="completed" if event is not None else "noop",
                         phase="active_compress",
                         trigger=trigger,
                         processor=processor,
                         reason="processor_completed" if event is not None else "processor_noop",
                         before_messages=before_messages,
-                        after_messages=after_messages,
+                        after_messages=window.context_messages,
                         started_at=started_at,
                         ended_at=time.time(),
                         error=None,
@@ -1683,15 +1738,15 @@ class SessionModelContext(ModelContext):
                 )
                 if event is not None:
                     changed = True
-            except asyncio.CancelledError as cancelled:
+            except asyncio.CancelledError:
                 if started_emitted:
                     await self._build_and_emit_processor_cancelled_state(
                         operation_id=operation_id,
                         phase="active_compress",
                         trigger=trigger,
                         processor=processor,
-                        before_messages=before_messages or self.get_messages(),
-                        after_messages=list(window.context_messages if use_window_hook else self.get_messages()),
+                        before_messages=before_messages,
+                        after_messages=self.get_messages(),
                         started_at=started_at,
                         force=True,
                         context_max=ContextUtils.resolve_context_max(
@@ -1700,19 +1755,19 @@ class SessionModelContext(ModelContext):
                             model_context_window_tokens=self._model_context_window_tokens,
                         ),
                     )
-                raise cancelled
+                raise
             except Exception as e:
                 if self._compaction_draft:
                     raise e
                 await self._build_and_emit_compression_state(
                     ContextProcessorStateInput(
-                        operation_id=operation_id or uuid.uuid4().hex,
+                        operation_id=operation_id,
                         status="failed",
                         phase="active_compress",
                         trigger=trigger,
                         processor=processor,
                         reason="processor_error",
-                        before_messages=before_messages or self.get_messages(),
+                        before_messages=before_messages,
                         after_messages=self.get_messages(),
                         started_at=started_at or time.time(),
                         ended_at=time.time(),
