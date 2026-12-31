@@ -8,7 +8,6 @@ from typing import Optional
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.runner.drunner.dmessage_queue.dsubscription.response_collector import (
     DEFAULT_TTL,
-    UNLIMITED_TTL,
     _UnlimitedTTL,
     ResponseCollector,
 )

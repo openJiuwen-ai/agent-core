@@ -478,3 +478,72 @@ async def test_stop_message_not_expired_when_request_timeout_is_zero():
         assert stop.expire_at is not None
         assert stop.expire_at > now
     await collector.close()
+
+
+@pytest.mark.asyncio
+async def test_invoke_unregisters_collector_when_stop_raises_base_exception():
+    """STOP raising BaseException (e.g. CancelledError) must not skip collector unregistration.
+
+    invoke() and stream() must both use nested try/finally so that the collector
+    is always unregistered even when sending STOP fails with a BaseException.
+    """
+    from unittest.mock import AsyncMock
+
+    for mode in ("invoke", "stream"):
+        client, sent = _make_stop_client()
+        # _send_stop_message only catches Exception; CancelledError escapes it.
+        def _produce(topic, msg):
+            if msg.type == DMessageType.STOP:
+                raise asyncio.CancelledError("stop failed")
+            sent.append(msg)
+
+        client.mq.produce_message = AsyncMock(side_effect=_produce)
+        collector = ResponseCollector(message_id="m", receiver_id="r", ttl=None, idle_ttl=(mode == "stream"))
+        await collector.start()
+        await collector.put_message(_chunk(0))
+        await collector.put_message(_chunk(1, last=True))
+        sub = client.system_reply_sub
+        sub.register_collector = AsyncMock(return_value=collector)
+
+        with pytest.raises(asyncio.CancelledError, match="stop failed"):
+            if mode == "invoke":
+                await client.invoke({"k": "v"}, timeout=0)
+            else:
+                async for _ in client.stream({"k": "v"}, timeout=0):
+                    pass
+        sub.unregister_collector.assert_awaited_once()
+        await collector.close()
+
+
+@pytest.mark.asyncio
+async def test_take_message_refreshes_idle_clock_on_wait():
+    """Entering the waiting state must refresh _last_activity and wake the TTL task.
+
+    Otherwise the idle TTL task can stay parked forever in _activity_event.wait(),
+    and consumer processing time is wrongly counted against the idle deadline.
+    """
+    collector = ResponseCollector(message_id="s8", receiver_id="r", ttl=0.12, idle_ttl=True)
+    # Deliberately stale idle clock and cleared event before entering the wait state.
+    collector._last_activity = 0.0
+    collector._activity_event.clear()
+
+    waiter = asyncio.create_task(collector._take_message())
+    await asyncio.sleep(0)
+    assert collector._consumer_waiting is True
+    assert collector._last_activity > 0.0, "entering wait must refresh the idle clock"
+    assert collector._activity_event.is_set(), "entering wait must wake the TTL task"
+
+    await collector.put_message(_chunk(0))
+    assert await waiter == _chunk(0)
+    await collector.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_ttl_expires_when_waiting_without_messages():
+    """An idle_ttl collector waiting on an empty queue must still expire on time."""
+    collector = ResponseCollector(message_id="s9", receiver_id="r", ttl=0.12, idle_ttl=True)
+    await collector.start()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(collector.result(), timeout=1.0)
+    assert collector.is_expired()
+    await collector.close()

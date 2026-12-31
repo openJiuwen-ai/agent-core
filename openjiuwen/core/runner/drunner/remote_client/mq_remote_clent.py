@@ -92,8 +92,13 @@ class MqRemoteClient(RemoteClient):
         finally:
             # Any exit path (CancelledError, TimeoutError, BaseError, etc.)
             # must notify the server so it does not keep an orphan task running.
-            await self._send_stop_message(message_id)
-            await self.system_reply_sub.unregister_collector(message_id, self.remote_id)
+            # Mirror stream(): unregister_collector must run even if sending STOP
+            # raises a BaseException (e.g. CancelledError), otherwise the
+            # collector and its background TTL task leak.
+            try:
+                await self._send_stop_message(message_id)
+            finally:
+                await self.system_reply_sub.unregister_collector(message_id, self.remote_id)
 
     async def stream(self, inputs: Dict, timeout: float = None) -> AsyncGenerator:
         message_id = str(uuid.uuid4())

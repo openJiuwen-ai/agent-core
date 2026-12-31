@@ -154,6 +154,13 @@ class ResponseCollector:
     async def _take_message(self) -> DmqResponseMessage | CancelEvent:
         """Take one message; track waiting/processing state around the get."""
         self._consumer_waiting = True
+        if self._idle_ttl and self.ttl is not None:
+            # Start the idle clock when the consumer actually begins waiting,
+            # not when it finishes processing the previous message. Also wake
+            # the TTL task: it may be parked in _activity_event.wait() while
+            # the consumer was busy, so it must re-evaluate the new deadline.
+            self._last_activity = time.monotonic()
+            self._activity_event.set()
         try:
             msg = await self.queue.get()
         finally:
