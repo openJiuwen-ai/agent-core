@@ -144,6 +144,25 @@ def test_map_none_and_empty_string_preserve_defaults():
     assert result[APIParamLocation.BODY] == {}
 
 
+def test_form_params_preserve_false_and_numeric_zeros():
+    schema = {
+        "type": "object",
+        "properties": {
+            "enabled": {"type": "boolean", "location": "form"},
+            "retries": {"type": "integer", "location": "form"},
+            "ratio": {"type": "number", "location": "form", "form_handler_type": "custom"},
+        },
+    }
+    inputs = {"enabled": False, "retries": 0, "ratio": 0.0}
+    form = APIParamMapper(schema).map(inputs)[APIParamLocation.FORM]
+
+    assert form.keys() == inputs.keys()
+    for name, value in inputs.items():
+        assert form[name]["value"] == value
+        assert type(form[name]["value"]) is type(value)
+    assert form["ratio"]["form_handler_type"] == "custom"
+
+
 FORM_TYPE_SCHEMA = {
     "type": "object",
     "properties": {

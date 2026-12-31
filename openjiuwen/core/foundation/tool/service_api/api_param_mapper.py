@@ -93,7 +93,8 @@ class APIParamMapper:
 
                 if location == APIParamLocation.FORM:
                     form_handler_type = param_schema.get(self._FORM_HANDLER_TYPE, "default")
-                    if value:
+                    # False and numeric zeros are valid form fields, even when no other field is set.
+                    if value or isinstance(value, (bool, int, float)):
                         result[APIParamLocation.FORM][param_name] = {
                             "form_handler_type": form_handler_type,
                             "value": value

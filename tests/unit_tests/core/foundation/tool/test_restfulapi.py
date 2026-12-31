@@ -7,6 +7,7 @@ import os
 from contextlib import contextmanager
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from urllib.parse import parse_qs
 
 import aiohttp
 import pytest
@@ -247,6 +248,37 @@ class TestRestFulApi:
     def restful_api(self, mock_card):
         """Create a RestfulApi instance with mocked card"""
         return RestfulApi(mock_card)
+
+    @pytest.mark.parametrize("extra", [{}, {"note": "paused"}])
+    async def test_invoke_preserves_false_and_zeros_in_encoded_form(self, extra):
+        card = RestfulApiCard(
+            name="settings",
+            description="Update settings",
+            url="https://example.com/settings",
+            method="POST",
+            input_params={
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "location": "form"},
+                    "retries": {"type": "integer", "location": "form"},
+                    "ratio": {"type": "number", "location": "form"},
+                    "note": {"type": "string", "location": "form"},
+                },
+                "required": ["enabled", "retries", "ratio"],
+            },
+        )
+        session = self._create_mocked_session_context(self._create_json_response({"ok": True}))
+        with patch("aiohttp.ClientSession", return_value=session), self._ssl_mock_context():
+            await RestfulApi(card).invoke({"enabled": False, "retries": 0, "ratio": 0.0, **extra})
+
+        kwargs = session.request.call_args.kwargs
+        assert "json" not in kwargs
+        payload = kwargs["data"]()
+        assert payload.content_type == "application/x-www-form-urlencoded"
+        expected = {"enabled": ["False"], "retries": ["0"], "ratio": ["0.0"]}
+        if extra:
+            expected["note"] = ["paused"]
+        assert parse_qs(payload.decode(), keep_blank_values=True) == expected
 
     @pytest.mark.asyncio
     async def test_invoke_with_json_response(self, restful_api):
