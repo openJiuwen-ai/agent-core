@@ -450,12 +450,12 @@ class TestToolDecorator:
         properties = parameters.get("properties", {})
         line_range_prop = properties.get("line_range", {})
         self.assertEqual(line_range_prop.get("type"), "array")
-        items = line_range_prop.get("items", {})
-        self.assert_in("anyOf", items)
-        items_any_of = items.get("anyOf", [])
-        self.assertEqual(len(items_any_of), 2)
-        self.assertEqual(items_any_of[0], {"type": "integer"})
-        self.assertEqual(items_any_of[1], {"type": "integer"})
+        self.assertEqual(
+            line_range_prop.get("prefixItems"),
+            [{"type": "integer"}, {"type": "integer"}],
+        )
+        self.assertEqual(line_range_prop.get("minItems"), 2)
+        self.assertEqual(line_range_prop.get("maxItems"), 2)
 
 
 class TestLocalFunctionPublicIdentity:

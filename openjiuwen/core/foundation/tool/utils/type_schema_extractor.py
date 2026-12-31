@@ -135,12 +135,11 @@ class TupleSchemaExtractor(TypeSchemaExtractor):
                     "items": extractor.get_type_schema(args[0])
                 }
             else:
-                # Fixed length tuple
+                # Fixed length tuple: prefixItems binds each position to its
+                # declared type; minItems/maxItems reject length mismatches.
                 return {
                     "type": "array",
-                    "items": {
-                        "anyOf": [extractor.get_type_schema(arg) for arg in args]
-                    },
+                    "prefixItems": [extractor.get_type_schema(arg) for arg in args],
                     "minItems": len(args),
                     "maxItems": len(args)
                 }
