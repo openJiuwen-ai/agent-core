@@ -20,6 +20,9 @@ class Stop:
         field = "reasoning_content" if self.channel == "reasoning" else "content"
         setattr(message, field, (getattr(message, field) or "")[: self.cut])
         message.provider_content = None
+        for field in ("completion_token_ids", "logprobs", "parser_content"):
+            if hasattr(message, field):
+                setattr(message, field, None)
         message.tool_calls = [call for call in message.tool_calls or () if _complete(call)]
 
 

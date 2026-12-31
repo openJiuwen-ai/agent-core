@@ -2346,7 +2346,8 @@ class ReActAgent(BaseAgent):
             # Close the model stream as soon as this loop stops (an inspector or
             # session write fails, or the task is cancelled), so its connection
             # is not left open until garbage collection.
-            async with closing_quietly(chunks) as stream, output or nullcontext():
+            source = nullcontext(chunks) if output else closing_quietly(chunks)
+            async with source as stream, output or nullcontext():
                 async for chunk in output.wrap_stream(stream) if output else stream:
                     # Typed updates alone are no model output: passed on, never counted or timed.
                     if _model_stream.carries_only_stream_events(chunk):

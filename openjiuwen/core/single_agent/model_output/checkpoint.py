@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -53,6 +54,7 @@ class Request:
         self.controller = lane.controller
         self.background = parent is not None
         self.window = parent.window if parent else lane.window()
+        self.evidence = parent.evidence if parent else None
         self.plan = self.hold_at = self.suggestion = self.completed = None
         self.waiting = None
         self.active = True
@@ -69,7 +71,7 @@ class Request:
             self.controller.streaming,
             final,
             None if parent else copied(lane.state),
-            None if parent else copied(lane.result),
+            None if parent else json.loads(json.dumps(lane.result)),
             lane.job is not None,
             parent.plan[3] if parent else None,
         )
@@ -129,8 +131,10 @@ class Request:
             return Ack("rejected")
         if not self.background:
             if self.hold_at is None:
+                self.evidence = copied(evidence)
                 self.hold_at = cut
             return Ack("staged")
+        self.evidence = copied(evidence)
         self.waiting = asyncio.get_running_loop().create_future()
         self.controller.wake.set()
         return await self.waiting
@@ -145,6 +149,7 @@ class Request:
             or not self.window.start <= cut < self.window.end
             or not isinstance(evidence, dict)
             or evidence.get("start") != cut
+            or self.evidence != evidence
             or self.verified_end != self.lane.end
             or not isinstance(reason, str)
             or not reason
@@ -163,7 +168,10 @@ class Request:
                     Event(CHECKPOINT, self.data), self.controller.ctx.session, trigger_context=self.inv
                 )
             return self.inv.returned and self.inv.arrivals == 1 and self.inv.live()
-        except Exception:
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "Output check skipped phase=%s error=%s", self.data.phase, type(error).__name__
+            )
             return False
         finally:
             CURRENT.reset(token)

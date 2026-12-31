@@ -27,6 +27,7 @@ generated: true
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/session](#module-core-session) |
 | [core/single_agent](#module-core-single_agent) |
+| [events](#module-events) |
 | [extensions/observability](#module-extensions-observability) |
 | [external-harness](#module-external-harness) |
 | [harness](#module-harness) |
@@ -40,6 +41,7 @@ generated: true
 | [llm](#module-llm) |
 | [observability](#module-observability) |
 | [persistent-agent](#module-persistent-agent) |
+| [single-agent](#module-single-agent) |
 | [subagents](#module-subagents) |
 | [swarmflow](#module-swarmflow) |
 | [symphony](#module-symphony) |
@@ -272,6 +274,16 @@ generated: true
 | [D-20261125-1725-team-prompt-event-identity](active/D_20261125_1725_team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
 | [D-20261127-1102-responses-native-support](active/D_20261127_1102_responses-native-support/design.md) | Native Responses API support in agent-core (issue 2898) | in-development | AlbertYulius | core | 2026-12-09 |
 
+<a id="module-events"></a>
+
+## events
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261231-0905-model-output-checkpoint](active/D_20261231_0905_model-output-checkpoint/design.md) | 单次模型调用的输出检查与受控恢复 | in-development | CodehubTTG | core | 2026-12-31 |
+
 <a id="module-extensions-observability"></a>
 
 ## extensions/observability
@@ -456,6 +468,16 @@ generated: true
 | [D-20261106-1713-persistent-agent-group-history-and-sharing](archive/D_20261106_1713_persistent-agent-group-search-and-share/design.md) | Persistent Agent 群历史检索与分享确认 | shipped | henry hu | harness | 2026-11-06 |
 | [D-20261106-1713-persistent-agent-output-and-file-handoff](archive/D_20261106_1713_persistent-agent-result-handoff/design.md) | Persistent Agent 结果与文件交接 | shipped | henry hu | harness | 2026-11-06 |
 | [D-20261106-1713-persistent-agent-workspace-and-tool-effects](archive/D_20261106_1713_persistent-agent-workspace-and-tool-effects/design.md) | Persistent Agent 工作空间访问与工具副作用 | shipped | henry hu | harness | 2026-11-06 |
+
+<a id="module-single-agent"></a>
+
+## single-agent
+
+### 开发中 (active)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261231-0905-model-output-checkpoint](active/D_20261231_0905_model-output-checkpoint/design.md) | 单次模型调用的输出检查与受控恢复 | in-development | CodehubTTG | core | 2026-12-31 |
 
 <a id="module-subagents"></a>
 

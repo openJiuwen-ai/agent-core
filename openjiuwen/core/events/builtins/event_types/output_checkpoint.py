@@ -39,6 +39,7 @@ class Invocation:
     returned: bool = False
     arrivals: int = 0
     authorized: Any = None
+    invocation_guard: Any = None
 
     def live(self):
         return self.authorized is not None and self.authorized()
@@ -48,6 +49,8 @@ def checked(ops):
     inv = CURRENT.get()
     if inv is None or inv.owner is not asyncio.current_task() or ops is not inv.ops or inv.returned or not inv.live():
         raise PermissionError("Inactive output checkpoint")
+    if inv.invocation_guard is not None and not inv.invocation_guard(ops):
+        raise PermissionError("Output handler is no longer active")
     return inv.service
 
 

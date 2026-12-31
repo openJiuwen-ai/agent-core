@@ -1,8 +1,11 @@
 """Optional attempt-local stream controller. No policy or model classifier lives here."""
 
 import asyncio
+from collections import deque
 from contextvars import Context
 from uuid import uuid4
+
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 
 from .buffer import OutputWriter
 from .checkpoint import Ack, Request, Window
@@ -14,7 +17,7 @@ class Lane:
         self.controller, self.sub, self.name = controller, sub, channel
         self.next_at = sub.start
         self.end = self.last_scan = 0
-        self.text = ""
+        self.text = deque(maxlen=sub.history)
         self.job = self.task = self.state = self.result = None
 
     @property
@@ -22,7 +25,9 @@ class Lane:
         return self.controller.writer.owners.get(self.name)
 
     def window(self):
-        return Window(self.text, self.end - len(self.text), self.end, self.controller.writer.committed[self.name])
+        return Window(
+            "".join(self.text), self.end - len(self.text), self.end, self.controller.writer.committed[self.name]
+        )
 
     def cancel(self):
         if self.task:
@@ -34,7 +39,7 @@ class Lane:
         if self.sub.revoked.is_set():
             return
         if text:
-            self.text = (self.text + text)[-self.sub.history :]
+            self.text.extend(text[-self.sub.history :])
             self.end += len(text)
         if final:
             if not self.sub.final or self.end < self.sub.start or self.end == self.last_scan:
@@ -76,7 +81,7 @@ class Lane:
         if not job:
             return
         writer = self.controller.writer
-        if self.sub.revoked.is_set():
+        if self.sub.revoked.is_set() or (job.inv and job.inv.authorized and not job.inv.live()):
             self.cancel()
             if self.owner is job:
                 await writer.release(self.name)
@@ -112,6 +117,7 @@ class ModelOutputController:
         self.lanes = [Lane(self, s, ch) for s in subs for ch in s.channels]
         self.wake = asyncio.Event()
         self.tasks = set()
+        self.reader = None
         self.stop = None
         self.key = uuid4().hex
 
@@ -121,9 +127,13 @@ class ModelOutputController:
 
         bus = Runner.get_extension_bus()
         provider = getattr(type(bus), "output_subscriptions", None)
+        # Typed provider events may duplicate text outside the writer.
         if not provider or (typed and ctx.extra.get("_streaming")):
             return None
-        subs, limits = provider(bus, ctx.session, ctx)
+        try:
+            subs, limits = provider(bus, ctx.session, ctx)
+        except Exception:
+            return None
         if not subs:
             return None
         return cls(bus, ctx, llm, model, subs, limits)
@@ -172,6 +182,7 @@ class ModelOutputController:
                         self.ctx.extra["_stream_chunk_inspectors"] = self.original
         for lane in self.lanes:
             lane.cancel()
+        await self._close_reader()
         for task in tuple(self.tasks):
             task.cancel()
         if self.tasks:
@@ -203,31 +214,50 @@ class ModelOutputController:
         for name in list(self.writer.owners):
             await self.writer.release(name)
 
+    async def _close_reader(self):
+        if self.reader is not None:
+            if not self.reader.done():
+                self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
+            self.reader = None
+
     async def wrap_stream(self, stream):
-        iterator = aiter(stream)
-        read = None
+        # Keep iteration and close in the same task. Some providers bind tracing
+        # tokens and cancellation scopes at first yield and reset them on exit.
+        demand = asyncio.Event()
+        ready = asyncio.Queue(maxsize=1)
+
+        async def pump():
+            async with closing_quietly(stream):
+                iterator = aiter(stream)
+                while True:
+                    await demand.wait()
+                    demand.clear()
+                    try:
+                        ready.put_nowait(await anext(iterator))
+                    except StopAsyncIteration:
+                        return
+                    self.wake.set()
+
+        self.reader = asyncio.create_task(pump())
+        self.reader.add_done_callback(lambda _: self.wake.set())
+        demand.set()
         try:
             while not self.stop:
                 await self.poll()
                 if self.stop:
                     break
-                if read is None:
-                    read = asyncio.ensure_future(anext(iterator))
-                    read.add_done_callback(lambda _: self.wake.set())
-                if not read.done():
+                if self.reader.done():
+                    self.reader.result()
+                    break
+                if ready.empty():
                     await self.wake.wait()
                     continue
-                try:
-                    chunk = read.result()
-                except StopAsyncIteration:
-                    break
-                read = None
-                yield chunk
-            await self.finish()
+                yield ready.get_nowait()
+                demand.set()
         finally:
-            if read is not None:
-                read.cancel()
-                await asyncio.gather(read, return_exceptions=True)
+            await self._close_reader()
+        await self.finish()
 
     def trim_pending(self, message):
         for channel in self.writer.owners:

@@ -125,3 +125,64 @@ async def test_cancel_never_drains_held_text():
         await ctrl.writer.write(chunk())
         await ctrl.bus.started.wait()
     assert frames == [(0, "12"), (1, "answer")] and not ctrl.tasks
+
+
+@pytest.mark.asyncio
+async def test_stream_keeps_same_task_and_context_on_close():
+    from contextvars import ContextVar
+
+    token = ContextVar("test_stream")
+    closed = []
+    ctrl, _ = setup("skip")
+
+    async def source():
+        owner = asyncio.current_task()
+        marker = token.set(owner)
+        try:
+            yield chunk()
+            assert token.get() is owner is asyncio.current_task()
+            yield chunk()
+        finally:
+            token.reset(marker)
+            closed.append(asyncio.current_task() is owner)
+
+    async with ctrl:
+        async for _ in ctrl.wrap_stream(source()):
+            pass
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_incomplete_tool_cannot_survive_output_trim():
+    stop = recovery.Stop("content", 3, None, 2)
+    complete = NS(id="1", name="tool", arguments="{}")
+    broken = NS(id="2", name="tool", arguments="{")
+    message = NS(
+        content="yesrepeat",
+        tool_calls=[complete, broken],
+        provider_content="yesrepeat",
+        completion_token_ids=[1],
+        logprobs=[2],
+    )
+    stop.sanitize(message)
+    assert message.content == "yes" and message.tool_calls == [complete]
+    assert message.provider_content is message.completion_token_ids is message.logprobs is None
+
+
+@pytest.mark.asyncio
+async def test_mixed_call_attempts_and_channel_bounds():
+    left, _ = setup("skip")
+    right, _ = setup("skip")
+
+    def extra(text):
+        return NS(reasoning_content=text, content="", tool_calls=[])
+
+    async with left, right:
+        await left.inspect_chunk(left.ctx, extra("123"))
+        await right.inspect_chunk(right.ctx, extra("456"))
+        assert not left.bus.calls and not right.bus.calls
+        await left.inspect_chunk(left.ctx, extra("😀" * 30))
+        assert left.lanes[0].window().text == "😀" * 20
+        assert left.lanes[0].window().start == 13
+        assert len(left.bus.calls) == 1 and not right.bus.calls
+        assert right.lanes[0].window().text == "456"
