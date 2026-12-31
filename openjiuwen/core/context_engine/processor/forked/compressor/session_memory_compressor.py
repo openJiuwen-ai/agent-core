@@ -185,6 +185,15 @@ class SessionMemoryCompressor(ContextProcessor):
         if not notes:
             return None
         if len(notes) > self.config.max_notes_chars:
+            logger.warning(
+                "[SessionMemoryCompressor] disabled: notes length %d chars exceeds "
+                "max_notes_chars=%d, session_id=%s notes_path=%s. The notes file must be "
+                "condensed below the limit before this compressor can run again.",
+                len(notes),
+                self.config.max_notes_chars,
+                resolve_session_id(context),
+                self._resolve_notes_path(context),
+            )
             return None
 
         runtime = self._get_runtime(context)
