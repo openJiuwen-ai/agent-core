@@ -4,7 +4,8 @@ import typing
 from typing import Any, Optional, Type, Union, Dict, List, get_type_hints
 from copy import deepcopy
 from jsonschema import validate as jsonschema_validate, ValidationError as JsonSchemaValidationError
-from pydantic import BaseModel, create_model, Field, ConfigDict
+from jsonschema.validators import validator_for
+from pydantic import BaseModel, create_model, Field, ConfigDict, model_validator
 from pydantic.fields import FieldInfo
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -223,8 +224,27 @@ class SchemaUtils:
         properties = schema_dict.get("properties", {})
         required = schema_dict.get("required", [])
         additional_properties = schema_dict.get("additionalProperties", False)
-        extra_config = "ignore"
-        if additional_properties is True:
+        validators = {}
+        if isinstance(additional_properties, dict):
+            extra_config = "allow"
+            # The Pydantic fallback must not silently accept invalid extras.
+            # Keep the root resolver for local references and validate only
+            # extras so declared fields retain their normal coercion rules.
+            root = validator_for(schema_dict)(schema_dict)
+            extra_schema = {"additionalProperties": additional_properties}
+            if "patternProperties" in schema_dict:
+                extra_schema["patternProperties"] = schema_dict["patternProperties"]
+
+            @model_validator(mode="after")
+            def validate_extras(self):
+                if self.model_extra:
+                    error = next(root.descend(self.model_extra, extra_schema), None)
+                    if error is not None:
+                        raise ValueError(f"{error.json_path}: {error.message}") from error
+                return self
+
+            validators["_validate_extras"] = validate_extras
+        elif additional_properties is True:
             extra_config = "allow"
         elif additional_properties is False:
             extra_config = "forbid"
@@ -278,6 +298,7 @@ class SchemaUtils:
         model = create_model(
             model_name,
             __config__=config,
+            __validators__=validators,
             **field_definitions
         )
 

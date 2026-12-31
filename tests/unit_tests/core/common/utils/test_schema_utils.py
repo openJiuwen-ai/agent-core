@@ -27,6 +27,46 @@ class UserModel(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+@pytest.mark.parametrize("properties", [{}, {"batch": {"type": "string"}}])
+def test_typed_additional_properties_keep_measurements(properties):
+    schema = {"type": "object", "properties": properties, "additionalProperties": {"type": "number"}}
+    data = {"sensor_a": 21.5, "sensor_b": 0}
+    if properties:
+        data["batch"] = "R1"
+    result = SchemaUtils.format_with_schema(data, schema)
+    assert result == data
+    assert type(result["sensor_b"]) is int
+
+
+@pytest.mark.parametrize("value", ["3", False, -1, None])
+def test_typed_additional_properties_reject_invalid_values_even_on_fallback(value):
+    schema = {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}}
+    with pytest.raises(ValidationError):
+        SchemaUtils.format_with_schema({"sensor": value}, schema)
+
+
+def test_typed_extras_respect_local_references_and_pattern_properties():
+    schema = {
+        "type": "object",
+        "$defs": {"reading": {"type": "array", "items": {"type": "integer"}}},
+        "patternProperties": {"^label_": {"type": "string"}},
+        "additionalProperties": {"$ref": "#/$defs/reading"},
+    }
+    data = {"label_x": "sample", "x": [0, 1]}
+    assert SchemaUtils.format_with_schema(data, schema) == data
+    with pytest.raises(ValidationError):
+        SchemaUtils.format_with_schema({"x": ["bad"]}, schema)
+
+
+def test_extras_keep_defaults_and_existing_boolean_policy():
+    schema = {"type": "object", "properties": {"count": {"type": "integer", "default": 2}}}
+    for policy in (True, {}):
+        result = SchemaUtils.format_with_schema({"active": False}, {**schema, "additionalProperties": policy})
+        assert result == {"count": 2, "active": False}
+    with pytest.raises(ValidationError):
+        SchemaUtils.format_with_schema({"active": False}, {**schema, "additionalProperties": False})
+
+
 def test_skip_none_preserves_empty_containers_and_list_positions():
     data = {"items": [None, [], {}, False, 0, ""], "options": {}, "missing": None}
     assert SchemaUtils.remove_none_values(data) == {"items": [[], {}, False, 0, ""], "options": {}}
