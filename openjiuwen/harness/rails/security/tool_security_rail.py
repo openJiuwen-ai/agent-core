@@ -566,6 +566,38 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         """Backward-compatible classmethod hook over the module-level helper."""
         return _compute_auto_confirm_key(tool_call, static_config)
 
+    def remember_unavailable_for_call(self, tool_call: Optional[ToolCall]) -> bool:
+        """Whether no remember option (session or permanent) is available.
+
+        A shell call only becomes single-use when it can neither persist a
+        durable command override nor obtain a session auto-confirm key.
+        Single-leaf commands with expansions or heredoc are not persistable
+        but still keep their valid session auto-confirm key, so remember
+        options remain available and hosts must not hide them.
+        """
+        if tool_call is None:
+            return False
+
+        from agent_shield.tool_permission.fileguard.tool_categories import (
+            is_shell_tool,
+            shell_tools_from_config,
+        )
+        from openjiuwen.harness.security.approval_rules import (
+            shell_structure_is_persistable,
+        )
+
+        normalized_name = self._normalize_tool_name(tool_call.name or "")
+        if not is_shell_tool(normalized_name, shell_tools_from_config(self._static_config)):
+            return False
+        tool_args = self.parse_tool_args(tool_call)
+        command = tool_args.get("command", tool_args.get("cmd", ""))
+        text = str(command or "").strip()
+        if not text:
+            return False
+        if shell_structure_is_persistable(text):
+            return False
+        return not self._get_auto_confirm_key(tool_call)
+
     @staticmethod
     def build_shell_auto_confirm_key(tool_name: str, command: str) -> str:
         """Session auto-confirm key for shell tools: single leaf only.
@@ -1449,6 +1481,11 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             "ask_title": presentation.title,
             "ask_summary": presentation.summary,
             "matched_rule": result.matched_rule or "",
+            **(
+                {"remember_unavailable": True}
+                if self.remember_unavailable_for_call(tool_call)
+                else {}
+            ),
         }
 
     def _build_always_allow_hint(
