@@ -523,6 +523,7 @@ generated: true
 | [B_20261220_1349_skill-frontmatter-fences](harness/B_20261220_1349_skill-frontmatter-fences.md) | B | 已安装的Skill在Harness校验或目录展示中丢失元数据 | yangchunwanwusheng | 无独立 D：修正Harness读取现有SKILL.md格式时的边界判断，沿用安装、校验和目录读取契约。 |
 | [B_20261222_2213_fetch-provider-config-rebuild](harness/personal_context/B_20261222_2213_fetch-provider-config-rebuild.md) | B | Fetch 服务 time_range 热更新不生效 | g_mi | 无独立 D：无独立 D：修复 provider 配置快照不随 time_range 与 max_items_per_run 变化重建的问题，沿用既有 _create_fetch_provider 重建机制，不改 provider 接口契约。 |
 | [B_20261230_1940_native-v2-pause-model-items](agent_teams/B_20261230_1940_native-v2-pause-model-items.md) | B | native_v2 暂停时关闭模型流 item 并保留已用 ID | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
+| [B_20261229_2127_deep-agent-overlap](harness/B_20261229_2127_deep-agent-overlap.md) | B | DeepAgent 任务循环拒绝重叠调用 | xry | 无独立 D：局部缺陷修复，沿用已有任务循环和运行时错误码，无独立设计。 |
 
 <a id="module-harness-moa"></a>
 
