@@ -68,6 +68,11 @@ contain turns from multiple agents. The single-agent harness API therefore uses
   `HostCapability.MODEL_REQUEST_OBSERVATION`. Usage follows the GenAI
   conventions: `input_tokens` is the whole prompt and cached input is a
   breakdown inside it.
+- `HostCapability.MODEL_STREAM_OBSERVATION`: when the host declares it, each
+  output item the model writes (reasoning, message, function call) is one
+  `ItemLifecycleEvent` sequence with that `item_type`; text and reasoning still
+  arrive as `OutputEvent` deltas. Only a model in Responses mode streams these
+  updates: with Chat Completions or another API the host gets no model items.
 - `HarnessEventCursor`: a closable async cursor that releases the observation
   consumer lease on normal completion or early `aclose()`.
 - `EventBufferConfig` and `event_retention`: bounded backpressure with derived
@@ -192,6 +197,13 @@ class MyHarness:
 17. `set_model` never changes the model of a running turn: it applies at once
     while idle, otherwise before the next turn starts, and survives provider
     reconnects within the cycle. `list_models` issues no model request.
+18. When the host declares `MODEL_STREAM_OBSERVATION` and the model runs in
+    Responses mode, every model output item is one `ItemLifecycleEvent`
+    sequence: `STARTED`, `UPDATED` only for function-call arguments (sent in
+    batches), and exactly one `COMPLETED` whose `data["status"]` says how it
+    ended, also when the stream breaks, is stopped or the turn ends. Without
+    the capability a host sees none of them, and a model on Chat Completions
+    or another API gives none.
 
 ## Documents
 

@@ -249,7 +249,7 @@ message/turn ID 在 agent + host session 内唯一，item/call ID 在 Turn 内�
 | 载荷 | 用途 |
 |---|---|
 | `OutputEvent` | 稳定 block ID/index，TEXT/STRUCTURED 表示，ANSWER/REASONING/SYSTEM channel，DELTA/SNAPSHOT/FINAL operation |
-| `ItemLifecycleEvent` | `item_type="step"` 表示 Agent Loop 控制循环；tool、command、subagent 等是普通 provider item |
+| `ItemLifecycleEvent` | `item_type="step"` 表示 Agent Loop 控制循环；tool、command、subagent 等是普通 provider item；宿主声明 `MODEL_STREAM_OBSERVATION` 且模型使用 Responses 模式时，模型的每个输出项（reasoning、message、function_call）也是一组 item，参数分批 UPDATED，必有一个 COMPLETED |
 | `UsageUpdatedEvent` | 标准化 token usage |
 | `ModelRequestEvent` | 一次物理模型请求：请求消息、回复与本次 usage；仅当宿主声明 `MODEL_REQUEST_OBSERVATION` 时发出，先于其引发的 item 与 terminal |
 | `StateChangedEvent` | Harness state 转换 |

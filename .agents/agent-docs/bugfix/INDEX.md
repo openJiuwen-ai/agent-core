@@ -101,6 +101,7 @@ generated: true
 | [B_20261220_1541_resume-owned-team-work](agent_teams/B_20261220_1541_resume-owned-team-work.md) | B | 团队暂停恢复后原成员未续跑在手任务 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 | [B_20261220_1542_reassigned-work-claimable](agent_teams/B_20261220_1542_reassigned-work-claimable.md) | B | 执行中任务改派后替补未开工 | zhanglongmin | 无独立 D：本次缺陷修复没有独立 D 文档，依据现有 AgentTeams 规约和 Issue 中的修复决策。 |
 | [B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock](agent_teams/B_20261222_1605_async-task-cancel-swarmflow-idle-deadlock.md) | B | async_task_cancel 绕过 BackgroundTaskController 取消 swarmflow 导致未发 WORKFLOW_STOPPED、会话永久卡在处理中 | weichenhao | 无独立 D：日常明确缺陷修复，未新增工具或改变公开契约，依据现有 S_18 / S_20 与 BackgroundTaskController 三步终止契约直接进入 jw-dev 修复；宿主侧 jiuwenswarm（WorkflowMonitorHandler + TeamHelpers）核实已支持 WORKFLOW_STOPPED 收敛与释放 held_idle，无需配套改动。关联 issue：jiuwenswarm#8742。 |
+| [B_20261230_1940_native-v2-pause-model-items](agent_teams/B_20261230_1940_native-v2-pause-model-items.md) | B | native_v2 暂停时关闭模型流 item 并保留已用 ID | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 
 <a id="module-agent_teams"></a>
 
@@ -521,6 +522,7 @@ generated: true
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
 | [B_20261220_1349_skill-frontmatter-fences](harness/B_20261220_1349_skill-frontmatter-fences.md) | B | 已安装的Skill在Harness校验或目录展示中丢失元数据 | yangchunwanwusheng | 无独立 D：修正Harness读取现有SKILL.md格式时的边界判断，沿用安装、校验和目录读取契约。 |
 | [B_20261222_2213_fetch-provider-config-rebuild](harness/personal_context/B_20261222_2213_fetch-provider-config-rebuild.md) | B | Fetch 服务 time_range 热更新不生效 | g_mi | 无独立 D：无独立 D：修复 provider 配置快照不随 time_range 与 max_items_per_run 变化重建的问题，沿用既有 _create_fetch_provider 重建机制，不改 provider 接口契约。 |
+| [B_20261230_1940_native-v2-pause-model-items](agent_teams/B_20261230_1940_native-v2-pause-model-items.md) | B | native_v2 暂停时关闭模型流 item 并保留已用 ID | AlbertYulius | [D-20261127-1102-responses-native-support](../designs/active/D_20261127_1102_responses-native-support/design.md) |
 
 <a id="module-harness-moa"></a>
 

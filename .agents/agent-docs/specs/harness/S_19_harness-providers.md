@@ -18,7 +18,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness_providers/`（`base.py` / `stream.py` / `io_adapter.py` / `factory.py` / `inputs.py` / `jsonsafe.py` / `native/` / `claudecode/` / `codex/` / `dsh/`） |
-| 最近一次修订日期 | 2026-10-13 |
+| 最近一次修订日期 | 2026-12-30 |
 | 关联 feature | F_03_harness-providers-and-manifest-factory.md、F_07_third-party-harness-provider-packages.md、F_08_provider-owned-model-config.md、F_09_auth-fallback-as-a-protocol-capability.md、F_10_hot-replacing-installed-providers.md、agent_teams F_113_external-harness-builtin-model-selection.md |
 
 ## 范围 / 边界
@@ -41,8 +41,8 @@ author_email: chengshuo5@huawei.com
 
    | provider | card | capabilities | optional host capabilities |
    |---|---|---|---|
-   | `native` | `deepagent` | STEER, FORCE_ABORT | USER_INPUT, TOOL_APPROVAL, DYNAMIC_TOOL_CALL |
-   | `native_v2` | `native_v2` | STEER, GRACEFUL_ABORT, FORCE_ABORT, PAUSE_RESUME, CHECKPOINT, PERSISTENT_SESSION | USER_INPUT, CHECKPOINT_SINK |
+   | `native` | `deepagent` | STEER, FORCE_ABORT | USER_INPUT, TOOL_APPROVAL, DYNAMIC_TOOL_CALL, MODEL_STREAM_OBSERVATION |
+   | `native_v2` | `native_v2` | STEER, GRACEFUL_ABORT, FORCE_ABORT, PAUSE_RESUME, CHECKPOINT, PERSISTENT_SESSION | USER_INPUT, CHECKPOINT_SINK, MODEL_STREAM_OBSERVATION |
    | `claudecode` | `claude-code` | STEER, GRACEFUL_ABORT, PERSISTENT_SESSION, CHECKPOINT, MCP_TOOLS | TOOL_APPROVAL, USER_INPUT, CHECKPOINT_SINK, MCP_SERVERS, PROVIDER_INTERACTION, MODEL_REQUEST_OBSERVATION |
    | `codex` | `codex` | 同 claudecode | TOOL_APPROVAL, USER_INPUT, CHECKPOINT_SINK, MCP_SERVERS, PROVIDER_INTERACTION, MODEL_REQUEST_OBSERVATION |
    | `dsh` | `deepseek-harness` | MCP_TOOLS | MCP_SERVERS |
@@ -57,6 +57,11 @@ author_email: chengshuo5@huawei.com
    provider-private 构造参数是 `ClaudeCodeHarness(transport_factory)`（宿主提供 SDK transport）。
    模型请求观测由 provider 内部完成（Claude 请求日志 / Codex rollout trace），以
    `ModelRequestEvent` 交付，见 [[F_112_harness-protocol-trajectory-observation]]。
+   宿主声明 `MODEL_STREAM_OBSERVATION` 时，`native` / `native_v2` 把模型流更新（仅 Responses 模式的模型
+   产生；Chat Completions 等其他 API 没有）映射为 item 事件，每个
+   打开的 item 都会关闭；`llm_stream_restart`（语义见 S_04 不变量 22）对所有宿主仍是同一个 ProviderEvent，
+   部分回答由 `AnswerStart` 从 Turn 结果中丢弃；harness 不设置 `interrupt_stream_on_steer`。细节见
+   `harness_providers/AGENTS.md` 不变量 13。
 6. **用户输入是 interaction**：Claude `AskUserQuestion`、Codex `request_user_input`
    （App Server 请求 `item/tool/requestUserInput`）与 DeepAgent `ask_user` 中断映射为
    `UserInputRequest`，Turn 在应答前保持 RUNNING；宿主未提供 handler 时 Claude 拒绝该工具、Codex 回
@@ -93,7 +98,9 @@ author_email: chengshuo5@huawei.com
    IO adapter 的交互值带 `interrupt_id`（= request id），可用 `answer(interrupt_id, ...)`、
    `update(request_id, ...)` 或 `update(tool_call_id, ...)` 回答。
 7. **IO adapter 是唯一 DeepAgent 投影**：`HarnessIOAdapter` 输出 `llm_output` / `llm_reasoning` /
-   `tool_call` / `tool_result` / `__interaction__`（`InteractionOutput(id=request_id, value=...)`）；
+   `tool_call` / `tool_result` / `llm_stream_restart` / `__interaction__`（`InteractionOutput(id=request_id, value=...)`）；
+   开启 `emit_turn_answer` 时，结束帧 `answer` 只包含最后一次工具调用之后的回复。回答重启时，若能确定
+   该段在 Turn 文本中的起点，则按 `TurnResult.messages` 中保留的助手文本截取；否则按已收到的事件重建。
    `tool_result` 的 `result` 是结构化值，provider 提供模型可见文本时另带独立字段 `rendered_result`
    （DeepAgent：`_ObservationRail` 写入流式块，`_consume_chunk` 放进 `ItemLifecycleEvent.data` 与
    `ContentBlock.data`，见 `S_05` 不变量 11）；

@@ -53,6 +53,7 @@ from openjiuwen.harness_providers.native.harness import (
     _ObservationRail,
     _TurnState,
     _append_context_prompt,
+    enable_model_stream_events,
 )
 
 _CONTROL_CHUNK = "native_protocol.control"
@@ -89,7 +90,11 @@ class NativeHarnessProtocolAdapter(DeepAgentHarness):
             HarnessCapability.CHECKPOINT,
             HarnessCapability.PERSISTENT_SESSION,
         }),
-        optional_host_capabilities=frozenset({HostCapability.USER_INPUT, HostCapability.CHECKPOINT_SINK}),
+        optional_host_capabilities=frozenset({
+            HostCapability.USER_INPUT,
+            HostCapability.CHECKPOINT_SINK,
+            HostCapability.MODEL_STREAM_OBSERVATION,
+        }),
     )
 
     def __init__(
@@ -207,6 +212,9 @@ class NativeHarnessProtocolAdapter(DeepAgentHarness):
         await agent.subscribe(on_state=self._on_native_state, on_round=self._on_native_round)
         # NativeHarness.start owns _prepare, including manifest loading.
         await agent.start(session=session)
+        if self._host_declares(HostCapability.MODEL_STREAM_OBSERVATION):
+            # _prepare may rebuild the inner ReAct agent, so the option is set once it is done.
+            enable_model_stream_events(agent)
         if restored is not None:
             agent.loop_coordinator.load_state(restored.deepagent.get("stop_condition_state"))
         self._native_outputs = agent.outputs()
@@ -266,6 +274,8 @@ class NativeHarnessProtocolAdapter(DeepAgentHarness):
                     await self._transition(HarnessState.PAUSING)
                 elif phase == HarnessState.PAUSED.value:
                     self._resumed_observed.clear()
+                    # A hard-cancelled model call can leave the stream without a closing update.
+                    await self._close_model_items(turn, state, reason="paused")
                     await self._transition(HarnessState.PAUSED)
                     await self._emit(TurnLifecycleEvent(kind=TurnEventKind.PAUSED), turn=turn)
                     try:
@@ -412,10 +422,20 @@ class NativeHarnessProtocolAdapter(DeepAgentHarness):
         state = self._current_output_state
         if state is None:
             return {}
-        return {name: to_json_safe(getattr(state, name)) for name in _OUTPUT_STATE_FIELDS}
+        values = {name: to_json_safe(getattr(state, name)) for name in _OUTPUT_STATE_FIELDS}
+        if state.model_stream is not None:
+            # The turn continues after a cold resume, but the interrupted items are already closed.
+            values["reserved_item_ids"] = state.model_stream.reserved_item_ids()
+        return values
 
     @staticmethod
     def _restore_output_state(state: _TurnState, values: dict[str, Any]) -> None:
+        reserved_ids = values.get("reserved_item_ids", [])
+        if not isinstance(reserved_ids, list) or not all(isinstance(item_id, str) for item_id in reserved_ids):
+            raise ValueError("reserved_item_ids must be a list of strings")
+        if state.model_stream is not None:
+            for item_id in reserved_ids:
+                state.model_stream.reserve(item_id)
         state.answer_parts = list(values.get("answer_parts", []))
         state.reasoning_parts = list(values.get("reasoning_parts", []))
         state.final_output = values.get("final_output")
