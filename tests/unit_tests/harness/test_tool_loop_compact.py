@@ -295,6 +295,10 @@ async def test_bailout_on_third_trigger():
         ("cn", _CN_BAILOUT),
         ("zh", _CN_BAILOUT),
         ("en", _EN_BAILOUT),
+        ("en-US", _EN_BAILOUT),
+        (" EN_gb ", _EN_BAILOUT),
+        ("zh-CN", _CN_BAILOUT),
+        ("unknown", _CN_BAILOUT),
     ],
 )
 async def test_bailout_message_follows_ui_language(ui_language, expected):
