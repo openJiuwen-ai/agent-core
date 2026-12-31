@@ -34,17 +34,19 @@ class Utf8FirstDecoder:
         """Decode the next chunk; ``final`` flushes everything still buffered."""
         data = self._pending + data
         self._pending = b""
-        # 0x0A is never part of a multi-byte character in UTF-8 or a Windows ANSI code page.
-        head, newline, tail = data.rpartition(b"\n")
-        return self._decode_lines(head + newline) + self._decode_tail(tail, final)
+        # Progress output may overwrite a line with CR alone. Both CR and LF
+        # are single-byte delimiters in UTF-8 and Windows ANSI code pages.
+        boundary = max(data.rfind(b"\r"), data.rfind(b"\n")) + 1
+        return self._decode_lines(data[:boundary]) + self._decode_tail(data[boundary:], final)
 
     def _decode_lines(self, data: bytes) -> str:
         if not data:
             return ""
         prefix = ""
         if self._line_uses_fallback:
-            line, newline, data = data.partition(b"\n")
-            prefix = self._fallback.decode(line + newline, True)
+            line = data.splitlines(keepends=True)[0]
+            prefix = self._fallback.decode(line, True)
+            data = data[len(line):]
             self._line_uses_fallback = False
         try:
             return prefix + data.decode("utf-8")

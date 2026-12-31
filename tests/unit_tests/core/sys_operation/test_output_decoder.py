@@ -18,6 +18,12 @@ def _decode(payload: bytes, size: int, fallback: str | None = "cp936") -> str:
     return "".join(decoder.decode(chunk) for chunk in chunks) + decoder.decode(b"", True)
 
 
+@pytest.mark.parametrize("size", [1, 2, 4, 5, 8, 1024])
+def test_carriage_return_resets_the_output_encoding(size: int) -> None:
+    payload = "完成".encode("gbk") + b"\r" + "下载中".encode("utf-8") + b"\r\n"
+    assert _decode(payload, size) == "完成\r下载中\r\n"
+
+
 @pytest.mark.parametrize("size", [*range(1, 12), 1024])
 def test_each_line_uses_its_own_encoding_at_any_chunk_size(size: int) -> None:
     assert _decode(MIXED, size) == MIXED_TEXT
