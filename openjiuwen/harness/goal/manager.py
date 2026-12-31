@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Awaitable, Callable, Optional, Protocol
 
 from openjiuwen.harness.goal.schema import (
@@ -61,12 +62,14 @@ class GoalManager:
         cancel_active_round: CancelRound,
         emit_event: Callable[[InteractionEvent], None],
         notify_work: Callable[[], None],
+        resume_output: Callable[[], AbstractAsyncContextManager[bool]] | None = None,
         language: str = "cn",
     ) -> None:
         self._store = store
         self._event_manager = event_manager
         self._control_lock = control_lock
         self._has_output_stream = has_output_stream
+        self._resume_output = resume_output
         self._cancel_active_round = cancel_active_round
         self._emit_event = emit_event
         self._notify_work = notify_work
@@ -220,8 +223,12 @@ class GoalManager:
                 # do not queue a duplicate round.
                 record.touch(bump_revision=not in_flight)
                 self._store.save(record)
-                await self._commit_store_locked()
-                if self._has_output_stream():
+                # Pin just the reused reader during persistence. Shutdown may
+                # still close it, so check availability again before scheduling.
+                output = self._resume_output() if self._resume_output is not None else nullcontext(True)
+                async with output as ready:
+                    await self._commit_store_locked()
+                if ready and self._has_output_stream():
                     if not in_flight:
                         self._ensure_goal_work_locked(record)
                     self._emit_goal_updated_locked(record)

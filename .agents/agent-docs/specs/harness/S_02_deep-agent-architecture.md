@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/deep_agent.py`、`openjiuwen/harness/schema/interaction.py`、`openjiuwen/harness/schema/state.py`、`openjiuwen/harness/schema/agent_mode.py` |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联 feature | `F_04_authoritative-terminal-stream.md`、`F_06_opt-in-stream-task-lifecycle.md` |
 
 ## 范围 / 边界
@@ -62,9 +62,9 @@ author_email: yangzequ1@huawei.com
    `_interaction_start_lock` 持有期间禁止 re-enter `start` / `stop`。
 5. 交互循环的入站只有 `SendInputRequest`（`inputs["query"]` 是唯一用户文本源；可携带
    `InteractiveInput` 做中断恢复）；`mode` 只能是 `InputDispatchMode.FOLLOW_UP` 或 `STEER`。
-6. 输出消费是**单消费者租约**模型：`OutputLeaseManager.attach()` 同一时刻至多一个租约；
-   `attach_output()` 在已有消费者时返回 `None`。租约用 `token` 标识，`detach_output(token, ...)`
-   只认租约持有 token。
+6. **同一时刻至多一个读者接收新输出**。已有读者时，`attach_output()` 通常返回 `None`。
+   目标处于暂停、阻塞或执行状态，且旧流正在结束时，前台可挂接新流。
+   此后旧读者只能读完自己的队列，关闭旧流不会取消新轮次。专用后台请求仍需等待原读者释放。
 7. 交互 phase 状态机：`IDLE → RUNNING → TERMINATED`。`phase()` 暴露当前值；
    `_try_transition_interaction_phase` 是唯一转换入口。
 8. `EventManager` 是 supervisor 的唯一工作队列：`push_user` / `push_goal` 分工，
@@ -133,7 +133,7 @@ def loop_coordinator(self) -> Optional[LoopCoordinator]
 - `invoke` 未初始化 / `_react_agent is None` → `build_error`（`StatusCode`），不返回半结果。
 - `start` 已停（TERMINATED）→ `RuntimeError("interaction_terminated")`。
 - `start` 绑到第二个 session → `RuntimeError`。
-- `attach_output` 已有消费者 → 返回 `None`（非异常）。
+- `attach_output` 已有读者接收新输出时返回 `None`。目标恢复的交接条件见不变量 6。
 - `detach_output(token, *, abort_active_round)`：token 不匹配 → `False`。
 - `abort` 触发 `_cancel_session_deep_tasks` + `_release_session_subagent_controls`，
   不抛异常（幂等）。
@@ -152,14 +152,20 @@ def loop_coordinator(self) -> Optional[LoopCoordinator]
 
 | 成员 | 语义 |
 |---|---|
-| `attach()` | 无消费者时创建租约，返回 `OutputLease(token)`；否则 `None` |
-| `detach(token, discard_buffer=True)` | 释放租约、置 `closed`；token 不匹配返回 `False` |
-| `emit(item, expected_token=None)` | 无消费者 / token 不匹配 / finishing 时丢弃 |
-| `finish_current()` | 排 `_OUTPUT_END` 哨兵，drain 完关闭 |
-| `next_item(lease)` | 阻塞取一个输出；租约关闭返回 `None` |
-| `shutdown()` | 置 `_closed`，释放当前租约，清空队列 |
+| `attach()` | 无当前读者或满足目标交接条件时创建独立队列和租约，已停机时拒绝挂接 |
+| `detach(token, discard_buffer=True)` | 只关闭匹配的流。仅释放当前读者时返回 `True`，允许取消关联工作 |
+| `emit(item, expected_token=None)` | 只写当前队列，缺少读者或指定的 token 不匹配时丢弃 |
+| `finish_current()` | 标记当前流正在结束，停止写入并唤醒读者 |
+| `resume_goal_output()` | 恢复落盘期间保留当前前台流，成功后撤销该流尚未确认的结束。无读者或仅有专用后台流时上下文给出 `False` |
+| `next_item(lease)` | 仅读取该租约的队列。队列排空后在输出锁内确认仍需结束，或流已关闭时，返回 `None` |
+| `shutdown()` | 关闭当前流及仍在读取尾包的旧流，清空各自队列 |
 
-
+普通流空闲时，监督循环通过 `InteractionControlLock.when_idle()` 等待已经排队的控制操作完成，
+再持锁检查待执行工作和目标状态。宿主连续挂接、查询和恢复目标时，空闲检查不能抢在已等待锁的操作前关流。
+取消排队请求也要解除等待。若宿主在查询和恢复之间等待其他操作，旧流仍可能进入结束状态。
+目标恢复和读者确认结束在同一输出锁下检查租约。恢复先保留租约时，读者可以继续读取尾包，
+排空后等待落盘结果。落盘失败就按原状态收尾，关停会直接唤醒读者。读者先退出则需要重新挂接。
+相关回归见 [Goal 恢复时的输出流交接](../../bugfix/harness/B_20261231_1134_goal-resume-output.md)。
 
 ### DeepAgentState 字段生命周期
 
