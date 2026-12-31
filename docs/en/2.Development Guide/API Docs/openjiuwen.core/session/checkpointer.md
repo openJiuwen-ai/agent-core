@@ -14,7 +14,7 @@ Abstract base class for checkpoints (Checkpointer), used to manage state persist
 staticmethod get_thread_id(session: BaseSession) -> str
 ```
 
-Get the thread ID of the session, formatted as `session_id:workflow_id`.
+Get the thread ID of the session, formatted as `session_id:workflow_id`. A `%` in either id is encoded as `%25` and a `:` as `%3A`, so the two parts can always be told apart: session `tenant:42` with workflow `wf` produces `tenant%3A42:wf`. Ids that contain neither character keep the plain format.
 
 **Parameters**:
 
