@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import math
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -70,6 +71,15 @@ class LlmVerifierProgressScorer:
         self._factory = tracker_factory
         self._model = model
         self._n_evaluations = n_evaluations
+
+    @classmethod
+    def for_anthropic_text(cls, *, model: Model, n_evaluations: int = 3) -> LlmVerifierProgressScorer:
+        """Score Anthropic Messages using the answer text without requesting token probabilities."""
+        validate_chat_model(model, anthropic_text=True)
+        return cls(
+            model=model, n_evaluations=n_evaluations,
+            tracker_factory=partial(ProgressTracker, anthropic_text=True),
+        )
 
     def for_invoke(self, problem: str, n_evaluations: int | None = None) -> _TrackerScore:
         """Synchronously create a tracker isolated from other invocations."""
