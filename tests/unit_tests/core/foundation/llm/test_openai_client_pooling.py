@@ -3,7 +3,11 @@
 """Tests for OpenAIModelClient shared/cached AsyncOpenAI client lifecycle."""
 
 import asyncio
+import gc
+import http.server
+import json
 import threading
+import weakref
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -103,13 +107,24 @@ class TestSharedClientPooling:
 
         mock_async_client = _mock_async_client()
         build_mock = MagicMock(return_value=mock_async_client)
-        with patch.object(client, "_build_async_openai_client", build_mock):
+        with (
+            patch.object(client, "_build_async_openai_client", build_mock),
+            patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as log,
+        ):
             await model.invoke(messages=[UserMessage(content="hi")])
             await model.invoke(messages=[UserMessage(content="hi again")])
 
         # Built once, reused for the second call.
         assert build_mock.call_count == 1
         assert mock_async_client.chat.completions.create.call_count == 2
+        creation_logs = [
+            call for call in log.info.call_args_list
+            if call.args == ("Created shared long-lived AsyncOpenAI client.",)
+        ]
+        assert len(creation_logs) == 1
+        context = creation_logs[0].kwargs["metadata"]
+        assert context["client_id"] == id(mock_async_client)
+        assert context["event_loop_id"] == id(asyncio.get_running_loop())
         # Never closed on the hot path.
         assert mock_async_client.close.call_count == 0
 
@@ -316,12 +331,7 @@ async def test_close_connection_identity_on_all_owner_loops():
         worker_client = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(acquire(), owner))
         await OpenAIModelClient.aclose_connections([model.model_client_config])
 
-        async def wait_for_close():
-            async with asyncio.timeout(5):
-                while not worker_client.is_closed():
-                    await asyncio.sleep(0.01)
-
-        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(wait_for_close(), owner))
+        assert worker_client.is_closed()
         assert current_client.is_closed()
         assert closed_on == [owner]
         assert not untouched.is_closed()
@@ -377,3 +387,134 @@ async def test_cancelled_eviction_still_dispatches_close_to_other_owner():
         owner.call_soon_threadsafe(owner.stop)
         await asyncio.to_thread(thread.join)
         owner.close()
+
+
+class TestCrossEventLoopPooling:
+    def test_sequential_asyncio_run_reuses_within_loop_and_closes_on_exit(self, monkeypatch):
+        monkeypatch.setenv("NO_PROXY", "*")
+        body = json.dumps(
+            {
+                "id": "chatcmpl-pool",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "pong"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+            }
+        ).encode("utf-8")
+        requests_seen = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                requests_seen.append(1)
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            model = Model(
+                model_client_config=ModelClientConfig(
+                    client_provider=ProviderType.OpenAI,
+                    api_key="sk-test",
+                    api_base=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+                    verify_ssl=False,
+                    use_shared_llm_http_client=True,
+                ),
+                model_config=ModelRequestConfig(model="gpt-4o-mini"),
+            )
+            orig_build = model._client._build_async_openai_client
+            builds = []
+
+            def counting_build(timeout=None):
+                c = orig_build(timeout=timeout)
+                builds.append(c)
+                return c
+
+            with patch.object(model._client, "_build_async_openai_client", side_effect=counting_build):
+                for _ in range(3):
+                    async def _two_turns():
+                        r1 = await model.invoke(messages=[UserMessage(content="hi")])
+                        r2 = await model.invoke(messages=[UserMessage(content="hi2")])
+                        return r1.content, r2.content
+
+                    assert asyncio.run(_two_turns()) == ("pong", "pong")
+                    assert builds[-1].is_closed()
+
+            assert len(builds) == 3
+            assert len(requests_seen) == 6
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_manual_loop_closed_without_shutdown_asyncgens_reclaims_loop_and_rebuilds(self):
+        model = _make_model(use_shared=True)
+        client = model._client
+        built = []
+
+        def fake_build(timeout=None):
+            mc = _mock_async_client()
+            mc.owner_loop = asyncio.get_running_loop()
+            built.append(weakref.ref(mc))
+            return mc
+
+        with patch.object(client, "_build_async_openai_client", side_effect=fake_build):
+            loop1 = asyncio.new_event_loop()
+            loop1_ref = weakref.ref(loop1)
+            try:
+                loop1.run_until_complete(model.invoke(messages=[UserMessage(content="hi")]))
+            finally:
+                loop1.close()
+            del loop1
+            gc.collect()
+            assert loop1_ref() is None
+            assert built[0]() is None
+
+            loop2 = asyncio.new_event_loop()
+            try:
+                loop2.run_until_complete(model.invoke(messages=[UserMessage(content="hi2")]))
+                loop2.run_until_complete(OpenAIModelClient.aclose())
+            finally:
+                loop2.close()
+
+        assert len(built) == 2
+
+    def test_sync_acquire_outside_running_loop_is_claimed_by_first_running_loop(self):
+        model = _make_model(use_shared=True)
+        client = model._client
+        mock_async_client = _mock_async_client()
+        build_mock = MagicMock(return_value=mock_async_client)
+
+        with patch.object(client, "_build_async_openai_client", build_mock):
+            first = client._create_async_openai_client()
+            second = client._create_async_openai_client()
+            assert first is mock_async_client
+            assert second is first
+            assert build_mock.call_count == 1
+
+            async def _use_and_close():
+                await model.invoke(messages=[UserMessage(content="hi")])
+                assert OpenAIModelClient._client_cache.snapshot()[client._client_cache_key()] is mock_async_client
+                await OpenAIModelClient.aclose()
+
+            asyncio.run(_use_and_close())
+
+        assert build_mock.call_count == 1
+        mock_async_client.close.assert_awaited_once()
+

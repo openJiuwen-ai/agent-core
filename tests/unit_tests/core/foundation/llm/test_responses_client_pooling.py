@@ -297,18 +297,14 @@ class TestEventLoops:
         thread = threading.Thread(target=other_loop.run_forever)
         thread.start()
 
-        async def wait_closed(client):
-            while not client.is_closed:
-                await asyncio.sleep(0.01)
-
         try:
             with endpoint.serve():
                 call = model.invoke(messages=[UserMessage(content="hi")])
                 asyncio.run_coroutine_threadsafe(call, other_loop).result(timeout=10)
             # Closed from this thread's loop, as on a config reload.
             asyncio.run(OpenAIModelClient.aclose_connections([model.model_client_config]))
-            # The close runs on the loop that owns the client's connections.
-            asyncio.run_coroutine_threadsafe(wait_closed(endpoint.clients[0]), other_loop).result(timeout=5)
+            # The close runs on the loop that owns the client's connections before returning.
+            assert endpoint.clients[0].is_closed is True
         finally:
             other_loop.call_soon_threadsafe(other_loop.stop)
             thread.join(timeout=10)
@@ -318,10 +314,15 @@ class TestEventLoops:
         model = _make_model()
         endpoint = _Endpoint()
 
-        with endpoint.serve():
-            asyncio.run(model.invoke(messages=[UserMessage(content="hi")]))
+        loop = asyncio.new_event_loop()
+        try:
+            with endpoint.serve():
+                loop.run_until_complete(model.invoke(messages=[UserMessage(content="hi")]))
+        finally:
+            loop.close()
 
-        # That loop is gone and can't run a close, so the client is only dropped.
+        # That loop closed without draining async generators and can't run a close,
+        # so aclose() only drops the stale entry instead of awaiting on a foreign loop.
         assert asyncio.run(OpenAIModelClient._responses_client_cache.aclose()) == 0
         assert endpoint.clients[0].is_closed is False
 
@@ -583,7 +584,9 @@ class TestOpenAIAccountClientPooling:
     @pytest.mark.asyncio
     async def test_client_without_a_manager_stays_keyed_by_its_own_store(self, monkeypatch, tmp_path):
         store = tmp_path / "first.json"
-        tokens = OpenAIAccountTokens(access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600)
+        tokens = OpenAIAccountTokens(
+            access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600
+        )
         OpenAIAccountAuthManager(auth_path=store).save_tokens(tokens)
         monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(store))
         config = _account_config().model_copy(update={"openai_account_auth_manager": None})
@@ -603,7 +606,9 @@ class TestOpenAIAccountClientPooling:
     @pytest.mark.asyncio
     async def test_clients_without_a_manager_share_the_client_their_config_names(self, monkeypatch, tmp_path):
         store = tmp_path / "auth.json"
-        tokens = OpenAIAccountTokens(access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600)
+        tokens = OpenAIAccountTokens(
+            access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600
+        )
         OpenAIAccountAuthManager(auth_path=store).save_tokens(tokens)
         monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(store))
         config = _account_config().model_copy(update={"openai_account_auth_manager": None})
@@ -624,7 +629,9 @@ class TestOpenAIAccountClientPooling:
         self, monkeypatch, tmp_path
     ):
         first = tmp_path / "first.json"
-        tokens = OpenAIAccountTokens(access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600)
+        tokens = OpenAIAccountTokens(
+            access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600
+        )
         OpenAIAccountAuthManager(auth_path=first).save_tokens(tokens)
         monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(first))
         config = _account_config().model_copy(update={"openai_account_auth_manager": None})
@@ -666,7 +673,7 @@ class TestOpenAIAccountClientPooling:
 
 class TestFakeServerReset:
     @pytest.mark.asyncio
-    async def test_reset_model_client_caches_closes_both_responses_caches(self, fake_model_server):
+    async def test_reset_model_client_caches_closes_both_responses_caches(self, fake_model_server):  # noqa: F811
         # Each client is built with the fake server's transport, so a client left
         # cached would send a later test's requests to this test's server.
         await _make_model().invoke(messages=[UserMessage(content="hi")])
