@@ -15,7 +15,7 @@ modules:
 legacy_module_refs:
 - openjiuwen/harness/persistent_agent
 scope: 包含输入组装、会话状态白名单、检查点、轮转归档及关键词历史检索；不提供精确业务崩溃恢复或 Core 知识端口接入。
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1641-persistent-agent-execution-and-context
 files: []
 related:
 - D-20261106-1713-persistent-agent-construction-and-isolation
@@ -168,7 +168,7 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 ### 6.2 文档与交付同步
 
-进度、负责人和原验收编号由 [既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
+进度、负责人和原验收编号由 [既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1641-persistent-agent-execution-and-context) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
 
 ## 7. 兼容与迁移
 
@@ -213,7 +213,7 @@ SessionStateRecord、RecordCheckpoint、RecordRollover 和归档索引分别描�
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-06、PA-10～PA-12 及 [F_06_window-assembly](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md)、[F_11_window-management](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md)、[F_12_session-history-search](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md)、[F_17_session-state-record](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md)，仅校准已有专题的管理阶段。窗口组装、会话状态、归档轮转及历史检索均已有实现与组件证据；PA-06 容量验收、PA-10～PA-12 的真实后端、重启和隔离联调仍未关闭。知识导航属于范围外能力，不用其未开放状态替代上述范围内的待验收依据。
+依据用户本次授权，核对[既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1641-persistent-agent-execution-and-context)中的 PA-06、PA-10～PA-12 及 [F_06_window-assembly](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_06_window-assembly.md)、[F_11_window-management](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md)、[F_12_session-history-search](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_12_session-history-search.md)、[F_17_session-state-record](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_17_session-state-record.md)，仅校准已有专题的管理阶段。窗口组装、会话状态、归档轮转及历史检索均已有实现与组件证据；PA-06 容量验收、PA-10～PA-12 的真实后端、重启和隔离联调仍未关闭。知识导航属于范围外能力，不用其未开放状态替代上述范围内的待验收依据。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 

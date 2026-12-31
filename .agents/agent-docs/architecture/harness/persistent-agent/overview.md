@@ -22,7 +22,7 @@ files: []
 | 责任人 | henry hu |
 | 关联模块 | `openjiuwen.harness.persistent_agent` |
 | 详细设计 | [Persistent Agent 详细架构设计](architecture.md) |
-| 开发计划 | [统一开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) |
+| 开发计划 | [统一开发计划](../../../development-plans/P_20261025_persistent-agent.md) |
 | 文档归属 | [Persistent Agent 文档约定](../../../../../openjiuwen/harness/persistent_agent/docs/AGENTS.md) |
 
 本文概括当前详细架构的目标、职责边界和关键规则；模块、端口、状态、执行时序、故障处理及验证要求以详细架构为准，实现状态以代码、当前规约及验证记录为依据，见第 5.1 节。正文中的设计流程不代表所有依赖已接入或完整闭环已开放。支持范围、负责人、进度和证据由统一开发计划维护；确定后的契约进入 `specs/`，实现决策与验证记录进入 `features/`。
@@ -231,7 +231,7 @@ PersonalContext 的授权与版本在 Execution 开始时解析一次，执行�
 
 ### 5.2 能力开放条件
 
-能力开放以接入和验证为前提；具体特性顺序、负责人、测试和证据由[统一开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)维护。本概览按能力列出当前架构门槛：
+能力开放以接入和验证为前提；具体特性顺序、负责人、测试和证据由[统一开发计划](../../../development-plans/P_20261025_persistent-agent.md)维护。本概览按能力列出当前架构门槛：
 
 | 能力 | 开放条件与限制 |
 | --- | --- |

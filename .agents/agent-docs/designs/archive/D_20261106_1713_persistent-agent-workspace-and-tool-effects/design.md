@@ -20,7 +20,7 @@ related:
 - jiuwenswarm/D-20261106-1713-jiuwenmate-workspace-resources-and-knowledge
 - jiuwenswarm/D-20261106-1713-jiuwenmate-employee-permissions-and-approvals
 - D-20261106-1641-persistent-agent-execution-and-context
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-workspace-and-tool-effects
 files: []
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
@@ -139,7 +139,7 @@ WorkspaceReadScope/WorkspaceWriteScope 由宿主按 Execution 提供。路径策
 
 ### 6.2 文档与交付同步
 
-进度、负责人和原验收编号由 [既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
+进度、负责人和原验收编号由 [既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-workspace-and-tool-effects) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
 
 ## 7. 兼容与迁移
 
@@ -173,7 +173,7 @@ WorkspaceReadScope/WorkspaceWriteScope 由宿主按 Execution 提供。路径策
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-14～PA-16 及 [F_14_workspace-file-read](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md)、[F_15_tool-intent-before-side-effect](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md)、[F_16_workspace-file-write](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md)，仅校准已有专题的管理阶段。读写 Scope、路径策略和写前意图已有实现与组件证据；原 F 仍保留真实写工具的意图屏障、重启后读回及宿主联合验收缺口，未找到本专题整体交付确认。OS 沙箱和独立来源失效扩展不作为本专题必须补齐的范围。
+依据用户本次授权，核对[既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-workspace-and-tool-effects)中的 PA-14～PA-16 及 [F_14_workspace-file-read](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_14_workspace-file-read.md)、[F_15_tool-intent-before-side-effect](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_15_tool-intent-before-side-effect.md)、[F_16_workspace-file-write](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_16_workspace-file-write.md)，仅校准已有专题的管理阶段。读写 Scope、路径策略和写前意图已有实现与组件证据；原 F 仍保留真实写工具的意图屏障、重启后读回及宿主联合验收缺口，未找到本专题整体交付确认。OS 沙箱和独立来源失效扩展不作为本专题必须补齐的范围。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 

@@ -20,7 +20,7 @@ related:
 - D-20261106-1713-persistent-agent-workspace-and-tool-effects
 - jiuwenswarm/D-20261106-1713-jiuwenmate-im-ingress-and-result-delivery
 - D-20261106-1641-persistent-agent-execution-and-context
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-output-and-file-handoff
 files: []
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
@@ -141,7 +141,7 @@ Registration、output_id、target_ref、share_mode、文件摘要与原 event_id
 
 ### 6.2 文档与交付同步
 
-进度、负责人和原验收编号由 [既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
+进度、负责人和原验收编号由 [既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-output-and-file-handoff) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
 
 ## 7. 兼容与迁移
 
@@ -175,7 +175,7 @@ Registration、output_id、target_ref、share_mode、文件摘要与原 event_id
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-08 及 [F_18_output-handoff](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_18_output-handoff.md)，仅校准已有专题的管理阶段。F_18 的候选形成与重交已有组件证据，但开发计划及 F 明确保持进行中；宿主候选可靠保存保证 PA-08-V-15 和约定联调仍待关闭。代码提交与组件通过不能替代这项交付确认。
+依据用户本次授权，核对[既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-output-and-file-handoff)中的 PA-08 及 [F_18_output-handoff](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_18_output-handoff.md)，仅校准已有专题的管理阶段。F_18 的候选形成与重交已有组件证据，但开发计划及 F 明确保持进行中；宿主候选可靠保存保证 PA-08-V-15 和约定联调仍待关闭。代码提交与组件通过不能替代这项交付确认。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 

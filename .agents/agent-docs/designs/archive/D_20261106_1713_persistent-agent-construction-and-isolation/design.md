@@ -19,7 +19,7 @@ related:
 - D-20261106-1713-persistent-agent-execution-and-confirmation
 - jiuwenswarm/D-20261106-1713-jiuwenmate-request-dispatch-and-control
 - D-20261106-1641-persistent-agent-execution-and-context
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-construction-and-isolation
 files: []
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
@@ -149,7 +149,7 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 ### 6.2 文档与交付同步
 
-进度、负责人和原验收编号由 [既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
+进度、负责人和原验收编号由 [既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-construction-and-isolation) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
 
 ## 7. 兼容与迁移
 
@@ -183,7 +183,7 @@ Spec 指纹、ExecutionContext、InvocationRef 和构造绑定承担不同职责
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-01～PA-04 及 [F_01_spec-and-deep-agent-construction](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md)、[F_02_execution-protocol](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md)、[F_03_invocation-binding-and-isolation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md)、[F_04_contract-convergence](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md)，仅校准已有专题的管理阶段。开发计划已将 PA-01～PA-04 记为已完成；F_01～F_04 的独立验收覆盖构造、协议、绑定隔离与原生单轮流收尾。本专题不承担 M1 宿主集成或扩展执行模式，相关未验收项不扩大为本专题的交付条件。
+依据用户本次授权，核对[既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-construction-and-isolation)中的 PA-01～PA-04 及 [F_01_spec-and-deep-agent-construction](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md)、[F_02_execution-protocol](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_02_execution-protocol.md)、[F_03_invocation-binding-and-isolation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_03_invocation-binding-and-isolation.md)、[F_04_contract-convergence](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_04_contract-convergence.md)，仅校准已有专题的管理阶段。开发计划已将 PA-01～PA-04 记为已完成；F_01～F_04 的独立验收覆盖构造、协议、绑定隔离与原生单轮流收尾。本专题不承担 M1 宿主集成或扩展执行模式，相关未验收项不扩大为本专题的交付条件。
 
 按上述独立交付边界迁入 archive，status 为 shipped；archived-date 仅记录本次设计资产归档管理日期，不充当原始交付或验收日期。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 

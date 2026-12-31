@@ -19,7 +19,7 @@ related:
 - D-20261106-1641-persistent-agent-execution-and-context
 - D-20261106-1713-persistent-agent-execution-and-confirmation
 - jiuwenswarm/D-20261106-1713-jiuwenmate-request-dispatch-and-control
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-execution-log-and-continuation
 files: []
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
@@ -142,7 +142,7 @@ recovery_ref 指向同一 Request 内待接续的 Execution；ExecutionLink 是�
 
 ### 6.2 文档与交付同步
 
-进度、负责人和原验收编号由 [既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
+进度、负责人和原验收编号由 [既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-execution-log-and-continuation) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
 
 ## 7. 兼容与迁移
 
@@ -176,7 +176,7 @@ recovery_ref 指向同一 Request 内待接续的 Execution；ExecutionLink 是�
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-17、PA-18 及 [F_19_execution-log-record](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_19_execution-log-record.md)、[F_20_continuation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_20_continuation.md)，仅校准已有专题的管理阶段。日志快照、分页与续做背景已有组件证据；F_19 仍明确整体容量验收未关闭，F_20 保留续做与窗口协作及宿主验证缺口，未找到本专题整体交付确认。正式续做放行已明确不在本次范围，不单凭 continuation_support 拒绝就判定本 D 未完成。
+依据用户本次授权，核对[既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-execution-log-and-continuation)中的 PA-17、PA-18 及 [F_19_execution-log-record](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_19_execution-log-record.md)、[F_20_continuation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_20_continuation.md)，仅校准已有专题的管理阶段。日志快照、分页与续做背景已有组件证据；F_19 仍明确整体容量验收未关闭，F_20 保留续做与窗口协作及宿主验证缺口，未找到本专题整体交付确认。正式续做放行已明确不在本次范围，不单凭 continuation_support 拒绝就判定本 D 未完成。
 
 实际实施已发生，迁入 active，status 为 in-development；等待验收或交付确认不自动等于 on-hold，本次没有新的暂停决定。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 

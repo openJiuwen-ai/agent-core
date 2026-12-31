@@ -20,12 +20,12 @@ files: []
 | 关联模块 | `openjiuwen.harness.persistent_agent` |
 | 设计概览 | [Persistent Agent 设计概览](overview.md) |
 | 文档定位 | 描述 Persistent Agent 的架构方案，作为后续开发的设计依据 |
-| 开发计划 | [persistent-agent-development-plan.md](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) |
+| 开发计划 | [统一开发计划](../../../development-plans/P_20261025_persistent-agent.md) |
 | 责任人 | henry hu |
 
 本文说明 Persistent Agent 的定位、核心概念、模块设计、协作流程、状态、数据与故障处理。Agent 侧说明怎样执行；AgentServer 侧说明必须提供的保证，具体实现由服务端所属模块设计。
 
-**实现状态：** 构造、实例隔离、执行入口编排、群参与判断、写前意图、PA-06 新 Request 窗口组装、PA-10 V1 会话状态记录及 PA-08 候选交接（最终回答分段、`share_file` 文件交接、结束事件补交重试）已有组件实现；PA-11 的逐轮 checkpoint、最终 V1 记录结构、主动换窗、容量兜底、归档和精确恢复已在 agent-core 接入 Persistent Agent 执行链并通过组件测试；真实 BaseKVStore、provider 容量边界和 JiuwenSwarm 联调仍待完成。工具执行中途结束时原生保留真实事实的 core 改动已有组件实现、待 core 维护者评审；PA-17 执行日志快照与 PA-18 续做（执行链追溯、日志预览与按事件分页的 `read_execution_record`）已有组件实现，PA-18 的最终请求容量检查已于 2026-10-19 按开发者决定移除，续做在正式入口的开放条件满足前仍拒绝，最终请求检查的 core 接缝（现用于换窗处理与预算准入）待 core 维护者评审；PA-06 容量验收、交互适配及真实宿主联调仍待完成。当前支持范围、负责人和证据以[统一开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)为准。
+**实现状态：** 构造、实例隔离、执行入口编排、群参与判断、写前意图、PA-06 新 Request 窗口组装、PA-10 V1 会话状态记录及 PA-08 候选交接（最终回答分段、`share_file` 文件交接、结束事件补交重试）已有组件实现；PA-11 的逐轮 checkpoint、最终 V1 记录结构、主动换窗、容量兜底、归档和精确恢复已在 agent-core 接入 Persistent Agent 执行链并通过组件测试；真实 BaseKVStore、provider 容量边界和 JiuwenSwarm 联调仍待完成。工具执行中途结束时原生保留真实事实的 core 改动已有组件实现、待 core 维护者评审；PA-17 执行日志快照与 PA-18 续做（执行链追溯、日志预览与按事件分页的 `read_execution_record`）已有组件实现，PA-18 的最终请求容量检查已于 2026-10-19 按开发者决定移除，续做在正式入口的开放条件满足前仍拒绝，最终请求检查的 core 接缝（现用于换窗处理与预算准入）待 core 维护者评审；PA-06 容量验收、交互适配及真实宿主联调仍待完成。当前支持范围、负责人和证据以[统一开发计划](../../../development-plans/P_20261025_persistent-agent.md)为准。
 
 PA-11 的 agent-core 组件实现与测试证据见 [F_11](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_11_window-management.md)、[S_03](../../../../../openjiuwen/harness/persistent_agent/docs/specs/S_03_context-and-windows.md) 和统一开发计划；生产持久化及跨仓闭环仍待验证。
 
@@ -1146,7 +1146,7 @@ sequenceDiagram
 
 ### 11.2 需要检查哪些要求，由哪里验证
 
-本节给出架构检查入口。实现验证点见第 12.2.1 节；完整测试、负责人、进度与证据由[统一开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)及对应方案维护。
+本节给出架构检查入口。实现验证点见第 12.2.1 节；完整测试、负责人、进度与证据由[统一开发计划](../../../development-plans/P_20261025_persistent-agent.md)及对应方案维护。
 
 | 检查主题 | 应证明什么 | 对应章节 | 验证入口 |
 | --- | --- | --- | --- |
@@ -1224,7 +1224,7 @@ sequenceDiagram
 | 文档 | 阅读用途 |
 | --- | --- |
 | [Persistent Agent 设计概览](overview.md) | 定位、目标与原则 |
-| [统一开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) | 特性负责人、验收、进度与证据 |
+| [统一开发计划](../../../development-plans/P_20261025_persistent-agent.md) | 特性负责人、验收、进度与证据 |
 
 源码链接用于定位实现；具体规约、方案和验证记录从开发计划查阅。源码引用不替代能力验收证据。
 

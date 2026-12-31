@@ -20,7 +20,7 @@ related:
 - jiuwenswarm/D-20261106-1713-jiuwenmate-group-records-search-and-sharing
 - jiuwenswarm/D-20261106-1713-jiuwenmate-im-ingress-and-result-delivery
 - D-20261106-1641-persistent-agent-execution-and-context
-plan: ../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md
+plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-group-participation
 files: []
 archived-date: null
 legacy_plan: ../../../implementation-records/persistent-agent-development-plan.md
@@ -127,7 +127,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 ### 6.2 文档与交付同步
 
-进度、负责人和原验收编号由 [既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
+进度、负责人和原验收编号由 [既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-group-participation) 维护。本次仅调整 D/F/附件归属和导航；后续实现若改变目标或关键契约须重新确认，实际执行与偏差归 F，契约变化再同步相应 S。
 
 ## 7. 兼容与迁移
 
@@ -161,7 +161,7 @@ source_plan: ../../../development-plans/P_20261025_persistent-agent.md#plan-D-20
 
 ### 2026-11-07 生命周期校准
 
-依据用户本次授权，核对[既有开发计划](../../../../../openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-development-plan.md)中的 PA-07 及 [F_07_group-participation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md)，仅校准已有专题的管理阶段。开发计划将 PA-07 记为已完成，F_07 保留参与判断组件的验收和后续展示修订证据。本专题以参与判断、忽略及事件交接为独立交付范围；真实 IM 接入、成员服务和后续业务投递属于宿主专题，不作为该组件已完成结论的反证。
+依据用户本次授权，核对[既有开发计划](../../../development-plans/P_20261025_persistent-agent.md#plan-D-20261106-1713-persistent-agent-group-participation)中的 PA-07 及 [F_07_group-participation](../../../../../openjiuwen/harness/persistent_agent/docs/features/F_07_group-participation.md)，仅校准已有专题的管理阶段。开发计划将 PA-07 记为已完成，F_07 保留参与判断组件的验收和后续展示修订证据。本专题以参与判断、忽略及事件交接为独立交付范围；真实 IM 接入、成员服务和后续业务投递属于宿主专题，不作为该组件已完成结论的反证。
 
 按上述独立交付边界迁入 archive，status 为 shipped；archived-date 仅记录本次设计资产归档管理日期，不充当原始交付或验收日期。原作者、created、历史确认和验证事实保留；不补 approved-date、验收日期或评审人。本次未重跑业务测试，也未重新执行平台验收；2026-11-06 的 draft 记录保留为当日事实，当前阶段以 frontmatter 为准。
 
