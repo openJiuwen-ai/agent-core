@@ -42,6 +42,9 @@ class Signal:
         kind: Which lifecycle point produced this signal.
         member_name: The member the signal belongs to.
         tool_name: Tool identifier (tool-call kinds).
+        tool_call_id: The raw tool-call id (tool-call kinds); used to pair a
+            completion with its own in-flight call when parallel same-name
+            calls finish out of order.
         tool_args: Tool arguments (BEFORE_TOOL_CALL); used for repeat detection.
         error: Error message (TOOL_EXCEPTION / MODEL_EXCEPTION).
         text_len: Response text length in characters (AFTER_MODEL_CALL).
@@ -58,6 +61,7 @@ class Signal:
     kind: SignalKind
     member_name: str
     tool_name: str | None = None
+    tool_call_id: str | None = None
     tool_args: dict[str, Any] | None = None
     error: str | None = None
     text_len: int | None = None
