@@ -67,6 +67,41 @@ def test_simple_command_merge_persists_exact_override(command: str) -> None:
     assert override.get("id")
 
 
+def test_repeated_shell_command_merge_reports_not_applied():
+    perms: dict = {"enabled": True}
+    first, applied_first = merge_permission_allow_rule_into_permissions(perms, "bash", {"command": "ls -la"})
+    second, applied_second = merge_permission_allow_rule_into_permissions(
+        first, "bash", {"command": "ls -la"}
+    )
+
+    assert applied_first is True
+    assert applied_second is False
+    assert second == first
+    assert len(second["approval_overrides"]) == 1
+
+
+def test_preexisting_identical_shell_override_reports_not_applied():
+    existing = {
+        "enabled": True,
+        "approval_overrides": [
+            {
+                "id": "user_allow_bash_command_ls_la",
+                "tools": ["bash"],
+                "match_type": "command",
+                "pattern": "ls -la",
+                "action": "allow",
+            }
+        ],
+    }
+
+    merged, applied = merge_permission_allow_rule_into_permissions(
+        existing, "bash", {"command": "ls -la"}
+    )
+
+    assert applied is False
+    assert merged == existing
+
+
 def test_shell_approval_tools_match_shield_builtin_rules() -> None:
     """「记住」的 shell 名单与 security 真源（builtin_rules.SHELL_TOOLS）一致。"""
     from agent_shield.tool_permission.toolguard.builtin_rules import SHELL_TOOLS
