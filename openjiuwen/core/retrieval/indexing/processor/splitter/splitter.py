@@ -132,8 +132,7 @@ class SentenceSplitter(Splitter):
             if cur_token_count + sent_len <= self.chunk_size:
                 cur_sents.append((sent_text, sent_start, sent_end, sent_len))
             else:
-                chunks, cur_sents = self._flush(chunks, cur_sents)
-                # Overlap fix: keep current sentence for next chunk instead of discarding
+                chunks, cur_sents = self._flush(chunks, cur_sents, next_len=sent_len)
                 cur_sents.append((sent_text, sent_start, sent_end, sent_len))
 
         # Flush trailing buffer (overlap tail for next chunk is computed inside _flush).
@@ -204,6 +203,7 @@ class SentenceSplitter(Splitter):
         self,
         chunks: List[Tuple[str, int, int]],
         cur_sents: List[Tuple[str, int, int, int]],
+        next_len: int = 0,
     ) -> Tuple[List[Tuple[str, int, int]], List[Tuple[str, int, int, int]]]:
         if not cur_sents:
             return chunks, []
@@ -214,13 +214,14 @@ class SentenceSplitter(Splitter):
         end_char = cur_sents[-1][2]
         chunks.append((chunk_text, start_char, end_char))
 
-        # Prefix of flushed sentences whose token sum ≤ chunk_overlap becomes start of next buffer.
+        # Keep the longest suffix that still leaves room for the incoming sentence.
+        overlap_limit = min(self.chunk_overlap, self.chunk_size - next_len)
         next_cur_sents = []
-        if self.chunk_overlap > 0 and len(cur_sents) > 1:
+        if overlap_limit > 0 and len(cur_sents) > 1:
             overlap_tokens = 0
             overlap_sents = []
             for sent_text, s_start, s_end, sent_toks in reversed(cur_sents):
-                if overlap_tokens + sent_toks <= self.chunk_overlap:
+                if overlap_tokens + sent_toks <= overlap_limit:
                     overlap_sents.append((sent_text, s_start, s_end, sent_toks))
                     overlap_tokens += sent_toks
                 else:
