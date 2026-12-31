@@ -130,6 +130,18 @@ class DashscopeEmbedding(APIEmbedding):
                 session.close()
             except Exception as e:  # pragma: no cover - defensive cleanup
                 logger.warning(f"Error closing dashscope request session: {e}")
+        super().close()
+
+    def close(self) -> None:
+        """Close the sync request session and thread pool executor."""
+        session = self.req_session
+        self.req_session = None
+        if session is not None:
+            try:
+                session.close()
+            except Exception as e:  # pragma: no cover - defensive cleanup
+                logger.warning(f"Error closing dashscope request session: {e}")
+        super().close()
 
     def __del__(self):
         """Custom destructor: best-effort synchronous cleanup at delete.
@@ -172,10 +184,7 @@ class DashscopeEmbedding(APIEmbedding):
         non_empty = self.validate_embed_docs(texts, kwargs)
         non_empty = [doc.dashscope_input if isinstance(doc, MultimodalDocument) else doc for doc in non_empty]
 
-        # Respect caller batch_size but never exceed configured max_batch_size
-        bsz = batch_size or self.max_batch_size or 1
-        if self.max_batch_size:
-            bsz = min(bsz, self.max_batch_size)
+        bsz = self._resolve_batch_size(batch_size)
 
         indices = list(range(0, len(non_empty), bsz))
         callback_obj = kwargs.get("callback_cls", BaseCallback)(seq=indices)
@@ -195,9 +204,8 @@ class DashscopeEmbedding(APIEmbedding):
                     callback_obj(start_idx=i, end_idx=j, batch=batch)
                     return embeddings
 
-            # Create and run tasks for all batches concurrently
-            tasks = [process_batch(i) for i in indices]
-            results = await asyncio.gather(*tasks)
+            # Create and run tasks for all batches concurrently; cancel siblings on failure.
+            results = await self._gather_with_cancel([process_batch(i) for i in indices])
 
         return list(chain.from_iterable(results))
 
@@ -211,10 +219,7 @@ class DashscopeEmbedding(APIEmbedding):
         non_empty = self.validate_embed_docs(texts, kwargs)
         non_empty = [doc.dashscope_input if isinstance(doc, MultimodalDocument) else doc for doc in non_empty]
 
-        # Respect caller batch_size but never exceed configured max_batch_size
-        bsz = batch_size or self.max_batch_size or 1
-        if self.max_batch_size:
-            bsz = min(bsz, self.max_batch_size)
+        bsz = self._resolve_batch_size(batch_size)
 
         indices = list(range(0, len(non_empty), bsz))
         callback_obj = kwargs.get("callback_cls", BaseCallback)(seq=indices)
@@ -223,14 +228,20 @@ class DashscopeEmbedding(APIEmbedding):
         results = [None] * len(non_empty)
 
         for i in indices:
-            j = i + bsz
-            tasks[self.executor.submit(self._get_embeddings_sync, non_empty[i:j], **kwargs)] = i
+            tasks[self.executor.submit(self._get_embeddings_sync, non_empty[i:i + bsz], **kwargs)] = i
 
-        for task in as_completed(tasks):
-            i = tasks.get(task)
-            j = i + bsz
-            results[i:j] = batch = task.result()
-            callback_obj(start_idx=i, end_idx=j, batch=batch)
+        try:
+            for task in as_completed(tasks):
+                i = tasks.get(task)
+                if i is None:
+                    continue
+                batch = task.result()
+                results[i:i + bsz] = batch
+                callback_obj(start_idx=i, end_idx=i + bsz, batch=batch)
+        except BaseException:
+            for future in tasks:
+                future.cancel()
+            raise
 
         return results
 
@@ -257,7 +268,8 @@ class DashscopeEmbedding(APIEmbedding):
         return embeddings[0]
 
     def _handle_dashscope_api_resp(self, resp: DashScopeAPIResponse, attempt: int) -> Optional[list[list[float]]]:
-        if resp.status_code != 200 and attempt >= self.max_retries - 1:
+        attempts = self._max_attempts()
+        if resp.status_code != 200 and attempt >= attempts - 1:
             error_msg = (
                 f"DashscopeEmbedding request failed. "
                 f"HTTP status: {resp.status_code}, "
@@ -267,13 +279,13 @@ class DashscopeEmbedding(APIEmbedding):
             logger.warning(
                 "Embedding request failed (attempt %s/%s): %s",
                 attempt + 1,
-                self.max_retries,
+                attempts,
                 error_msg,
             )
-            if attempt >= self.max_retries - 1:
+            if attempt >= attempts - 1:
                 raise build_error(
                     StatusCode.RETRIEVAL_EMBEDDING_REQUEST_CALL_FAILED,
-                    error_msg=f"Failed to get embedding after {self.max_retries} attempts: {resp.message}",
+                    error_msg=f"Failed to get embedding after {attempts} attempts: {resp.message}",
                 )
             return None
         result: dict = resp.output
@@ -305,7 +317,8 @@ class DashscopeEmbedding(APIEmbedding):
         payload_input = text if isinstance(text, list) else [text]
         payload = self._request_params | dict(input=payload_input) | kwargs
 
-        for attempt in range(self.max_retries):
+        attempts = self._max_attempts()
+        for attempt in range(attempts):
             resp = await dashscope.AioMultiModalEmbedding.call(**payload)
             embeddings = self._handle_dashscope_api_resp(resp, attempt)
             if embeddings is not None:
@@ -320,7 +333,8 @@ class DashscopeEmbedding(APIEmbedding):
         payload_input = text if isinstance(text, list) else [text]
         payload = self._request_params | dict(session=self.req_session, input=payload_input) | kwargs
 
-        for attempt in range(self.max_retries):
+        attempts = self._max_attempts()
+        for attempt in range(attempts):
             resp = dashscope.MultiModalEmbedding.call(**payload)
             embeddings = self._handle_dashscope_api_resp(resp, attempt)
             if embeddings is not None:

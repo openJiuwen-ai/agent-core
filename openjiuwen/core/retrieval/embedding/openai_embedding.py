@@ -6,7 +6,9 @@ OpenAI Embedding Model Implementation
 Embedding client implementation for services following OpenAI standard.
 """
 
+import asyncio
 import ssl
+import time
 from typing import List, Optional
 
 import httpx
@@ -70,7 +72,8 @@ class OpenAIEmbedding(APIEmbedding):
             self.matryoshka_dimension = True
         self.api_url = self.api_url.removesuffix("/").removesuffix("/embeddings")
 
-        # Create OpenAI clients
+        # Create OpenAI clients with SDK-level retries disabled so OpenAIEmbedding's
+        # own retry loop is the single source of truth (avoids N * (N + 1) retry storms).
         if verify is True and isinstance(self._verify_ssl, str):
             verify = self._verify_ssl
         client_kwargs = dict(verify=verify, timeout=self.timeout, base_url=self.api_url) | kwargs
@@ -78,7 +81,7 @@ class OpenAIEmbedding(APIEmbedding):
             api_key=self.api_key,
             base_url=self.api_url,
             timeout=self.timeout,
-            max_retries=self.max_retries,
+            max_retries=0,
             default_headers=self._headers,
             http_client=httpx.AsyncClient(**client_kwargs),
         )
@@ -86,10 +89,33 @@ class OpenAIEmbedding(APIEmbedding):
             api_key=self.api_key,
             base_url=self.api_url,
             timeout=self.timeout,
-            max_retries=self.max_retries,
+            max_retries=0,
             default_headers=self._headers,
             http_client=httpx.Client(**client_kwargs),
         )
+
+    def close(self) -> None:
+        """Close the sync OpenAI HTTP client and thread pool executor."""
+        client = getattr(self, "client", None)
+        if client is not None and hasattr(client, "close"):
+            client.close()
+        super().close()
+
+    async def aclose(self) -> None:
+        """Close both async and sync OpenAI HTTP clients and thread pool executor."""
+        try:
+            async_client = getattr(self, "async_client", None)
+            if async_client is not None and hasattr(async_client, "close"):
+                await async_client.close()
+        finally:
+            self.close()
+
+    @staticmethod
+    def _is_retryable_openai_error(exc: openai.APIError) -> bool:
+        """Fail fast on permanent 4xx OpenAI errors while retrying transient failures."""
+        if isinstance(exc, openai.APIStatusError):
+            return exc.status_code in (408, 409, 429) or exc.status_code >= 500
+        return True
 
     @staticmethod
     def parse_openai_response(resp: CreateEmbeddingResponse) -> List[List[float]]:
@@ -135,7 +161,8 @@ class OpenAIEmbedding(APIEmbedding):
         if self.matryoshka_dimension and dimensions is None:
             kwargs["dimensions"] = self._dimension
 
-        for attempt in range(self.max_retries):
+        attempts = self._max_attempts()
+        for attempt in range(attempts):
             try:
                 resp = await self.async_client.embeddings.create(
                     input=text,
@@ -153,18 +180,19 @@ class OpenAIEmbedding(APIEmbedding):
 
                 return embeddings
             except openai.APIError as e:
-                if attempt == self.max_retries - 1:
+                if attempt == attempts - 1 or not self._is_retryable_openai_error(e):
                     raise build_error(
                         StatusCode.RETRIEVAL_EMBEDDING_REQUEST_CALL_FAILED,
-                        error_msg=f"{str(e)} (max_retries={self.max_retries})",
+                        error_msg=f"{str(e)} (attempts={attempt + 1}/{attempts}, max_retries={self.max_retries})",
                         cause=e,
                     ) from e
                 logger.warning(
                     "Embedding request failed (attempt %s/%s): %s",
                     attempt + 1,
-                    self.max_retries,
+                    attempts,
                     e,
                 )
+                await asyncio.sleep(self._retry_delay(attempt, getattr(e, "response", None)))
         raise build_error(
             StatusCode.RETRIEVAL_EMBEDDING_UNREACHABLE_CALL_FAILED, error_msg="Unreachable code in _get_embeddings"
         )
@@ -177,7 +205,8 @@ class OpenAIEmbedding(APIEmbedding):
         if self.matryoshka_dimension and dimensions is None:
             kwargs["dimensions"] = self._dimension
 
-        for attempt in range(self.max_retries):
+        attempts = self._max_attempts()
+        for attempt in range(attempts):
             try:
                 resp = self.client.embeddings.create(input=text, model=self.model_name, timeout=self.timeout, **kwargs)
 
@@ -190,18 +219,19 @@ class OpenAIEmbedding(APIEmbedding):
 
                 return embeddings
             except openai.APIError as e:
-                if attempt == self.max_retries - 1:
+                if attempt == attempts - 1 or not self._is_retryable_openai_error(e):
                     raise build_error(
                         StatusCode.RETRIEVAL_EMBEDDING_REQUEST_CALL_FAILED,
-                        error_msg=f"{str(e)} (max_retries={self.max_retries})",
+                        error_msg=f"{str(e)} (attempts={attempt + 1}/{attempts}, max_retries={self.max_retries})",
                         cause=e,
                     ) from e
                 logger.warning(
                     "Embedding request failed (attempt %s/%s): %s",
                     attempt + 1,
-                    self.max_retries,
+                    attempts,
                     e,
                 )
+                time.sleep(self._retry_delay(attempt, getattr(e, "response", None)))
         raise build_error(
-            StatusCode.RETRIEVAL_EMBEDDING_UNREACHABLE_CALL_FAILED, error_msg="Unreachable code in _get_embeddings"
+            StatusCode.RETRIEVAL_EMBEDDING_UNREACHABLE_CALL_FAILED, error_msg="Unreachable code in _get_embeddings_sync"
         )

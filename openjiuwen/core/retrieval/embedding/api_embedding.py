@@ -7,8 +7,11 @@ Universal HTTP embedding client implementation.
 """
 
 import asyncio
+import math
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from email.utils import parsedate_to_datetime
 from itertools import chain
 from typing import Any, List, Optional
 
@@ -37,6 +40,8 @@ class APIEmbedding(Embedding):
 
     _EMBEDDING_SSL_VERIFY = "EMBEDDING_SSL_VERIFY"
     _EMBEDDING_SSL_CERT = "EMBEDDING_SSL_CERT"
+    _BACKOFF_INITIAL_SECONDS = 0.5
+    _BACKOFF_MAX_SECONDS = 8.0
 
     def __init__(
         self,
@@ -94,11 +99,89 @@ class APIEmbedding(Embedding):
 
     def __del__(self):
         """Custom destructor to shutdown thread pool executor at delete"""
-        if getattr(self, "_executor", None) is not None:
+        self.close()
+
+    def close(self) -> None:
+        """Shutdown the sync thread pool executor if it was created."""
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            self._executor = None
             try:
-                self._executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                self._executor = None
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                logger.debug("Failed to shutdown embedding executor: %s", exc)
+
+    async def aclose(self) -> None:
+        """Async lifecycle cleanup hook for embedding clients."""
+        self.close()
+
+    def _max_attempts(self) -> int:
+        """Return total request attempts; ``max_retries <= 0`` still runs once."""
+        return max(1, int(self.max_retries))
+
+    @staticmethod
+    def _is_retryable_request_error(exc: requests.exceptions.RequestException) -> bool:
+        """Fail fast on permanent 4xx HTTP errors while retrying transient failures."""
+        if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+            status = exc.response.status_code
+            return status in (408, 409, 429) or status >= 500
+        return True
+
+    @classmethod
+    def _parse_retry_after(cls, response: Any) -> Optional[float]:
+        """Parse ``retry-after-ms`` or ``Retry-After`` response headers into seconds."""
+        headers = getattr(response, "headers", None)
+        if not headers:
+            return None
+        lowered = {str(k).lower(): v for k, v in headers.items()} if hasattr(headers, "items") else {}
+        for key, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+            raw = lowered.get(key)
+            if not raw:
+                continue
+            try:
+                seconds = float(raw) * scale
+            except (TypeError, ValueError):
+                if key != "retry-after":
+                    continue
+                try:
+                    seconds = parsedate_to_datetime(str(raw)).timestamp() - time.time()
+                except (TypeError, ValueError, OverflowError, OSError):
+                    continue
+            if math.isfinite(seconds) and seconds >= 0:
+                return seconds
+        return None
+
+    def _retry_delay(self, attempt: int, response: Any = None) -> float:
+        """Compute bounded retry delay, honoring ``Retry-After`` when present."""
+        cap = float(self.timeout) if self.timeout and self.timeout > 0 else self._BACKOFF_MAX_SECONDS
+        header_delay = self._parse_retry_after(response)
+        if header_delay is not None:
+            return min(header_delay, max(cap, self._BACKOFF_MAX_SECONDS))
+        return min(self._BACKOFF_INITIAL_SECONDS * (2**attempt), self._BACKOFF_MAX_SECONDS)
+
+    @staticmethod
+    def _is_valid_positive_int(value: Any) -> bool:
+        """Return True if *value* is a positive non-bool integer."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False
+        return value > 0
+
+    def _resolve_batch_size(self, batch_size: Optional[int]) -> int:
+        """Validate and cap the effective batch size."""
+        if batch_size is not None and not self._is_valid_positive_int(batch_size):
+            raise build_error(
+                StatusCode.RETRIEVAL_EMBEDDING_INPUT_INVALID,
+                error_msg=f"batch_size must be a positive integer, got {batch_size}",
+            )
+        if self.max_batch_size is not None and not self._is_valid_positive_int(self.max_batch_size):
+            raise build_error(
+                StatusCode.RETRIEVAL_EMBEDDING_INPUT_INVALID,
+                error_msg=f"max_batch_size must be a positive integer, got {self.max_batch_size}",
+            )
+        bsz = batch_size or self.max_batch_size or 1
+        if self.max_batch_size:
+            bsz = min(bsz, self.max_batch_size)
+        return bsz
 
     @property
     def dimension(self) -> int:
@@ -166,6 +249,19 @@ class APIEmbedding(Embedding):
         embeddings = self._get_embeddings_sync(text, **kwargs)
         return embeddings[0]
 
+    @staticmethod
+    async def _gather_with_cancel(coros: List[Any]) -> List[Any]:
+        """Run batch coroutines concurrently and cancel unfinished siblings on failure."""
+        tasks = [asyncio.create_task(coro) for coro in coros]
+        try:
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
     async def embed_documents(
         self,
         texts: List[str],
@@ -174,10 +270,7 @@ class APIEmbedding(Embedding):
     ) -> List[List[float]]:
         non_empty = self.validate_embed_docs(texts, kwargs)
 
-        # Respect caller batch_size but never exceed configured max_batch_size
-        bsz = batch_size or self.max_batch_size or 1
-        if self.max_batch_size:
-            bsz = min(bsz, self.max_batch_size)
+        bsz = self._resolve_batch_size(batch_size)
 
         indices = list(range(0, len(non_empty), bsz))
         callback_obj = kwargs.get("callback_cls", BaseCallback)(seq=indices)
@@ -191,9 +284,8 @@ class APIEmbedding(Embedding):
                 callback_obj(start_idx=i, end_idx=j, batch=batch)
                 return embeddings
 
-        # Create and run tasks for all batches concurrently
-        tasks = [process_batch(i) for i in indices]
-        results = await asyncio.gather(*tasks)
+        # Create and run tasks for all batches concurrently; cancel siblings on failure.
+        results = await self._gather_with_cancel([process_batch(i) for i in indices])
         all_embeddings = list(chain.from_iterable(results))
 
         return all_embeddings
@@ -207,10 +299,7 @@ class APIEmbedding(Embedding):
         """Embed document texts"""
         non_empty = self.validate_embed_docs(texts, kwargs)
 
-        # Respect caller batch_size but never exceed configured max_batch_size
-        bsz = batch_size or self.max_batch_size or 1
-        if self.max_batch_size:
-            bsz = min(bsz, self.max_batch_size)
+        bsz = self._resolve_batch_size(batch_size)
 
         indices = list(range(0, len(non_empty), bsz))
         callback_obj = kwargs.get("callback_cls", BaseCallback)(seq=indices)
@@ -219,14 +308,20 @@ class APIEmbedding(Embedding):
         results = [None] * len(non_empty)
 
         for i in indices:
-            j = i + bsz
-            tasks[self.executor.submit(self._get_embeddings_sync, non_empty[i:j], **kwargs)] = i
+            tasks[self.executor.submit(self._get_embeddings_sync, non_empty[i:i + bsz], **kwargs)] = i
 
-        for task in as_completed(tasks):
-            i = tasks.get(task)
-            j = i + bsz
-            results[i:j] = batch = task.result()
-            callback_obj(start_idx=i, end_idx=j, batch=batch)
+        try:
+            for task in as_completed(tasks):
+                i = tasks.get(task)
+                if i is None:
+                    continue
+                batch = task.result()
+                results[i:i + bsz] = batch
+                callback_obj(start_idx=i, end_idx=i + bsz, batch=batch)
+        except BaseException:
+            for future in tasks:
+                future.cancel()
+            raise
 
         return results
 
@@ -305,8 +400,9 @@ class APIEmbedding(Embedding):
 
         payload = {"model": self.model_name, "input": text, **kwargs}
 
+        attempts = self._max_attempts()
         try:
-            for attempt in range(self.max_retries):
+            for attempt in range(attempts):
                 try:
                     resp = await asyncio.to_thread(
                         requests.post,
@@ -351,18 +447,19 @@ class APIEmbedding(Embedding):
                         await self._trace_embedding_end(trace_tracer, trace_span, result, embeddings)
                     return embeddings
                 except requests.exceptions.RequestException as e:
-                    if attempt == self.max_retries - 1:
+                    if attempt == attempts - 1 or not self._is_retryable_request_error(e):
                         raise build_error(
                             StatusCode.RETRIEVAL_EMBEDDING_REQUEST_CALL_FAILED,
-                            error_msg=f"Failed to get embedding after {self.max_retries} attempts",
+                            error_msg=f"Failed to get embedding after {attempt + 1} attempts",
                             cause=e,
                         ) from e
                     logger.warning(
                         "Embedding request failed (attempt %s/%s): %s",
                         attempt + 1,
-                        self.max_retries,
+                        attempts,
                         e,
                     )
+                    await asyncio.sleep(self._retry_delay(attempt, getattr(e, "response", None)))
             raise build_error(
                 StatusCode.RETRIEVAL_EMBEDDING_UNREACHABLE_CALL_FAILED, error_msg="Unreachable code in _get_embeddings"
             )
@@ -376,8 +473,9 @@ class APIEmbedding(Embedding):
         kwargs.pop("callback_cls", None)
 
         payload = {"model": self.model_name, "input": text, **kwargs}
+        attempts = self._max_attempts()
 
-        for attempt in range(self.max_retries):
+        for attempt in range(attempts):
             try:
                 resp = requests.post(
                     self.api_url,
@@ -419,18 +517,19 @@ class APIEmbedding(Embedding):
 
                 return embeddings
             except requests.exceptions.RequestException as e:
-                if attempt == self.max_retries - 1:
+                if attempt == attempts - 1 or not self._is_retryable_request_error(e):
                     raise build_error(
                         StatusCode.RETRIEVAL_EMBEDDING_REQUEST_CALL_FAILED,
-                        error_msg=f"Failed to get embedding after {self.max_retries} attempts",
+                        error_msg=f"Failed to get embedding after {attempt + 1} attempts",
                         cause=e,
                     ) from e
                 logger.warning(
                     "Embedding request failed (attempt %s/%s): %s",
                     attempt + 1,
-                    self.max_retries,
+                    attempts,
                     e,
                 )
+                time.sleep(self._retry_delay(attempt, getattr(e, "response", None)))
         raise build_error(
             StatusCode.RETRIEVAL_EMBEDDING_UNREACHABLE_CALL_FAILED, error_msg="Unreachable code in _get_embeddings_sync"
         )
