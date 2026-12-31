@@ -48,6 +48,11 @@ from openjiuwen.core.foundation.llm.utils.responses_items import (
     sealed_copy_key,
 )
 from openjiuwen.core.foundation.llm.utils.responses_tool_images import agent_image_part, tool_image_content
+from openjiuwen.core.foundation.llm.utils.responses_tool_layout import (
+    ToolLayout,
+    announcement_item,
+    plan_tool_layout,
+)
 from openjiuwen.core.foundation.tool import ToolInfo
 
 if TYPE_CHECKING:
@@ -156,11 +161,27 @@ def build_request_body(
 
     ``plan`` is the request plan, worked out once per request (see ``responses_plan``); it
     goes on to :func:`convert_messages`. Without one, the body is built as before.
+
+    Where the plan announces tools (``plan.announces_tools``), a tool added since the earlier
+    requests is announced with an ``additional_tools`` item at the end of the input, and the
+    top-level list stays as it was (see ``responses_tool_layout``).
     """
     if not model:
         raise OpenAIAccountResponsesError("OpenAI account Responses request requires a model.")
 
-    instructions, input_items = convert_messages(messages, plan=plan)
+    response_tools = convert_tools(tools)
+    layout = (
+        plan_tool_layout(messages, response_tools, origin=plan.origin)
+        if plan is not None and plan.announces_tools and response_tools
+        else None
+    )
+    instructions, input_items = convert_messages(
+        messages, plan=plan, tool_announcements=layout.earlier if layout is not None else None
+    )
+    if layout is not None:
+        _log_tool_layout(layout)
+        if layout.added:
+            input_items.append(announcement_item(layout.added))
     body: dict[str, Any] = {
         "model": model,
         "instructions": instructions,
@@ -179,9 +200,8 @@ def build_request_body(
         if value is not None:
             body[key] = value
 
-    response_tools = convert_tools(tools)
     if response_tools:
-        body["tools"] = response_tools
+        body["tools"] = layout.tools if layout is not None else response_tools
         body["parallel_tool_calls"] = parallel_tool_calls
         if tool_choice is not None:
             body["tool_choice"] = tool_choice
@@ -211,6 +231,14 @@ def _with_followup_record(item: Any, cleaned_item: Any) -> Any:
         for clip in item.clips
     ]
     return ToolMediaFollowup(cleaned_item, clips)
+
+
+def _log_tool_layout(layout: ToolLayout) -> None:
+    if layout.reset_reason:
+        logger.info("Responses request sends the whole tool list at the top again: %s.", layout.reset_reason)
+    if layout.added:
+        names = ", ".join(str(tool.get("name") or tool.get("type")) for tool in layout.added)
+        logger.info("Responses request announces tools added mid-task: %s", names)
 
 
 def expand_nested_extra_body(extra_body: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -299,6 +327,7 @@ def convert_messages(
     messages: Union[str, list[BaseMessage], list[dict]],
     *,
     plan: Optional[ResponsesRequestPlan] = None,
+    tool_announcements: Optional[Mapping[int, dict[str, Any]]] = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Map OpenJiuwen messages to Responses ``instructions`` and ``input``.
 
@@ -306,13 +335,20 @@ def convert_messages(
     With one, each assistant reply's saved reasoning goes back in the shape the plan's rules row
     names (see :class:`_ReasoningReplay`), and the files and videos sent natively keep to the row's
     limits for one request (see ``within_request_limits``).
+    ``tool_announcements`` maps the position of a message in ``messages`` to an ``additional_tools``
+    item, which goes just before that message's first item.
     """
-    return within_request_limits(functools.partial(_convert_message_list, messages), plan)
+    return within_request_limits(
+        functools.partial(_convert_message_list, messages, tool_announcements=tool_announcements),
+        plan,
+    )
 
 
 def _convert_message_list(
     messages: Union[str, list[BaseMessage], list[dict]],
     plan: Optional[ResponsesRequestPlan],
+    *,
+    tool_announcements: Optional[Mapping[int, dict[str, Any]]] = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     instructions: list[str] = []
     inputs: list[dict[str, Any]] = []
@@ -326,7 +362,9 @@ def _convert_message_list(
     # Empty text in Chat-style messages is cleaned (see request_sanitizer). A ready-made item is
     # left out of the cleaning (None is skipped), so it goes as it is, with no content added.
     cleaned = normalize_model_messages([None if item else message for message, item in zip(message_dicts, ready_made)])
-    for original, message, item in zip(message_dicts, cleaned, ready_made):
+    for position, (original, message, item) in enumerate(zip(message_dicts, cleaned, ready_made)):
+        if tool_announcements and position in tool_announcements:
+            inputs.append(tool_announcements[position])
         if item is not None:
             # Already a Responses item (reasoning, function_call, a Responses message, ...): send it as is.
             inputs.append(item)

@@ -208,7 +208,9 @@ def sanitize_message_content(params: dict[str, Any], *, anthropic: bool = False)
                 if item.get("type") == "function_call_output":
                     item["output"] = _normalize_content(item.get("output"), EMPTY_TOOL_RESULT_TEXT, "input_text",
                                                         location=f"input[{index}].output", tool_id=item.get("call_id"))
-                elif item.get("role") in {"user", "assistant", "system", "developer"}:
+                elif item.get("type", "message") == "message" and item.get("role") in {
+                    "user", "assistant", "system", "developer",
+                }:
                     assistant = item["role"] == "assistant"
                     item["content"] = _normalize_content(
                         item.get("content"), EMPTY_MODEL_RESULT_TEXT if assistant else EMPTY_MESSAGE_TEXT,

@@ -147,6 +147,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
             readable_reasoning=self._with_readable_reasoning,
             retry_tool_images_separately=True,
             retry_tool_media_as_notes=True,
+            retry_without_tool_announcements=True,
         )
         # The transports ResponsesModelClient builds read the fallback under this name.
         self._responses_request_fallback = self._request_fallback

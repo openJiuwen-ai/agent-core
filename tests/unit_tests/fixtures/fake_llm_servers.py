@@ -192,6 +192,7 @@ class _Reply:
     status: int = 200
     error_message: str = ""
     error_fields: tuple[tuple[str, str], ...] = ()
+    error_body: Optional[dict[str, Any]] = None
     text: str = ""
     reasoning: str = ""
     sealed_reasoning: str = ""
@@ -243,11 +244,20 @@ class FakeModelServer:
         )
 
     def add_error(
-        self, status: int, message: str = "fake provider error", *, param: str = "", code: str = ""
+        self,
+        status: int,
+        message: str = "fake provider error",
+        *,
+        param: str = "",
+        code: str = "",
+        body: Optional[dict[str, Any]] = None,
     ) -> None:
-        """Queue an HTTP error answer; ``param`` and ``code`` go in the error object when given."""
+        """Queue an HTTP error answer; ``param`` and ``code`` go in the error object when given.
+
+        ``body`` is sent instead, as it is: an error body in a provider's own shape.
+        """
         fields = tuple((name, value) for name, value in (("param", param), ("code", code)) if value)
-        self._replies.append(_Reply(status=status, error_message=message, error_fields=fields))
+        self._replies.append(_Reply(status=status, error_message=message, error_fields=fields, error_body=body))
 
     def transport(self) -> httpx.MockTransport:
         """An httpx transport that sends requests to this server, for explicit transport hooks."""
@@ -281,6 +291,8 @@ class FakeModelServer:
                 return httpx.Response(400, json={"error": error})
 
         reply = self._replies.pop(0) if self._replies else _Reply(text="ok")
+        if reply.status != 200 and reply.error_body is not None:
+            return httpx.Response(reply.status, json=reply.error_body)
         if reply.status != 200:
             error = {"message": reply.error_message, "type": "invalid_request_error", **dict(reply.error_fields)}
             return httpx.Response(reply.status, json={"error": error})

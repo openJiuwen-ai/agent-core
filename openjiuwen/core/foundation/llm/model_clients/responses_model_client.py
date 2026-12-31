@@ -54,6 +54,7 @@ from openjiuwen.core.foundation.llm.utils.responses_settings import (
     turns_thinking_off,
     turns_thinking_on_without_effort,
 )
+from openjiuwen.core.foundation.llm.utils.responses_tool_layout import add_tool_layout_note, tool_layout_note
 from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
     SharedResponsesClients,
@@ -149,6 +150,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             readable_reasoning=self._with_readable_reasoning,
             retry_tool_images_separately=True,
             retry_tool_media_as_notes=True,
+            retry_without_tool_announcements=True,
         )
         # Set once this client has warned that KV-cache affinity is off.
         self._affinity_warning_logged = False
@@ -526,6 +528,15 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         """Where the reply to ``body`` comes from, saved with its items (see ``request_origin``)."""
         return request_origin(self.model_client_config, model=str(body.get("model") or ""))
 
+    def _reply_tool_layout(self, body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+        """The note on how ``body`` sent its tools, saved with the reply's items where tools are announced.
+
+        None where the rules row or the ``announce_tools`` option keeps the whole list at the top,
+        and for a request without tools (see ``responses_tool_layout``).
+        """
+        plan = resolve_request_plan(self.model_client_config, model=str(body.get("model") or ""))
+        return tool_layout_note(body) if plan.announces_tools else None
+
     @staticmethod
     def _logger():
         """The logger for this client's call logs: ``llm_logger``, looked up in the client's own module."""
@@ -681,6 +692,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         except Exception as exc:
             await self._emit_responses_error(body, messages, tools, exc, is_stream=False)
             raise self._wrap_model_error(exc, "invoke") from exc
+        add_tool_layout_note(response, self._reply_tool_layout(body))
 
         self._logger().info(
             self._response_received_log,
@@ -770,6 +782,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
 
         final_message = None
         accumulated_for_parser = ""
+        tool_layout = self._reply_tool_layout(body)
         try:
             # Inside the try: unusable custom_headers fail the call like any other request error.
             request_headers = self._build_request_headers(self._base_headers, request_custom_headers)
@@ -783,6 +796,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 **self._stream_event_kwargs(stream_events),
             )) as chunks:
                 async for chunk in chunks:
+                    add_tool_layout_note(chunk, tool_layout)
                     if chunk.carries_only_stream_events():
                         # Updates alone are no reply data: nothing was received, parsed or merged.
                         yield chunk
