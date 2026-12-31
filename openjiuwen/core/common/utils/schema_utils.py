@@ -349,6 +349,10 @@ class SchemaUtils:
             else:
                 return union_type
 
+        # Pydantic v2 expects item types in the model annotation, not Field extras.
+        if schema_type == "array" and isinstance(schema.get("items"), dict):
+            return List[SchemaUtils._convert_schema_to_type(schema["items"])]
+
         # Single type
         return SchemaUtils._single_type_to_python(schema_type)
 
@@ -446,13 +450,6 @@ class SchemaUtils:
                 field_kwargs["max_length"] = schema["maxItems"]
             if "uniqueItems" in schema:
                 field_kwargs["unique_items"] = schema["uniqueItems"]
-
-            # Handle array item type
-            if "items" in schema:
-                items_schema = schema["items"]
-                if isinstance(items_schema, dict):
-                    items_type = SchemaUtils._convert_schema_to_type(items_schema)
-                    field_kwargs["annotation"] = List[items_type]
 
         # Enum support
         if "enum" in schema:
