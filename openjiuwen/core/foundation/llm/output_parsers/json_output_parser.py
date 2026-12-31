@@ -135,7 +135,7 @@ class JsonOutputParser(BaseOutputParser):
                         metadata={"content": buffer}
                     )
                 return parsed, ""
-            buffer = buffer[match.end():].strip()
+            buffer = buffer[match.end():]
         return parsed, buffer
 
     async def stream_parse(self, streaming_inputs: AsyncIterator[Union[str, AssistantMessageChunk]]) -> AsyncIterator[
