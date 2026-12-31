@@ -474,6 +474,34 @@ class TestSkillCapability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sk.description, "SINGLE desc")
 
     @pytest.mark.asyncio
+    async def test_skill_manager_preserves_inline_dashes(self):
+        mgr = SkillManager(self.sys_operation_id)
+        path = Path(self.single_skill_md)
+        self.mock_fs.content[self.mock_fs.normalize(self.single_skill_md)] = (
+            '---\r\ndescription: "before --- after"\r\n---\r\nBody\r\n---\r\nMore'
+        )
+        await mgr.register(path)
+        self.assertEqual(mgr.get(self.single_skill_name).description, "before --- after")
+        _, body = await mgr._load_yaml(path, None)
+        self.assertEqual(body, "Body\r\n---\r\nMore")
+
+    @pytest.mark.asyncio
+    async def test_skill_manager_preserves_block_scalar_dashes(self):
+        mgr = SkillManager(self.sys_operation_id)
+        self.mock_fs.content[self.mock_fs.normalize(self.single_skill_md)] = (
+            "---\ndescription: |-\n  before\n  ---\n  after\n---\nBody"
+        )
+        await mgr.register(Path(self.single_skill_md))
+        self.assertEqual(mgr.get(self.single_skill_name).description, "before\n---\nafter")
+
+    @pytest.mark.asyncio
+    async def test_skill_manager_rejects_unclosed_header_with_inline_dashes(self):
+        mgr = SkillManager(self.sys_operation_id)
+        self.mock_fs.content[self.mock_fs.normalize(self.single_skill_md)] = "---\ndescription: before --- after"
+        with self.assertRaises(ValueError):
+            await mgr.register(Path(self.single_skill_md))
+
+    @pytest.mark.asyncio
     async def test_skill_manager_register_skill_dir_ok(self):
         """Verify SkillManager: register by passing the skill directory (containing skill.md) directly"""
         mgr = SkillManager(self.sys_operation_id)
