@@ -308,6 +308,47 @@ def test_chat_validation_rejects_non_chat_dispatch(provider, api_mode, auth_mode
     assert error.value.status is StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider,mode", [
+    ("Anthropic", None), ("OpenAI", "anthropic_messages"), ("DeepSeek", "anthropic_messages"),
+])
+async def test_anthropic_text_scoring_is_explicit_and_uses_only_answer_text(provider, mode):
+    response = AssistantMessage(
+        content="<c1>S</c1>", reasoning_content="<c1>A</c1>",
+        logprobs={"content": [{"token": "<c1>"}, {"token": "A", "logprob": 0.0}]},
+    )
+    invoke = AsyncMock(side_effect=[
+        response, AssistantMessage(content="T"), AssistantMessage(content="invalid"),
+        AssistantMessage(content=""), AssistantMessage(content="0.5"), AssistantMessage(content="<c1>X</c1>"),
+        *[AssistantMessage(content="<c1>A</c1>") for _ in range(3)],
+    ])
+    candidate = model(invoke, provider=provider, api_mode=mode)
+    with pytest.raises(BaseError, match="Chat"):
+        LlmVerifierProgressScorer(model=candidate)
+    config = MoAConfig(
+        mode="verifier_routed", reference_models=(object(),),
+        scorer=LlmVerifierProgressScorer.for_anthropic_text(model=candidate),
+    )
+    state = MoAState(problem="task", steps=["first"])
+    assert await score_progress(config, state) == pytest.approx((18 / 19 + 1) / 2)
+    state.steps.append("second")
+    assert await score_progress(config, state) is None
+    state.steps.append("third")
+    assert await score_progress(config, state) == 0.0
+    assert invoke.await_count == 9
+    for call in invoke.await_args_list:
+        assert "logprobs" not in call.kwargs and "top_logprobs" not in call.kwargs
+        assert call.kwargs["tools"] is None
+        assert "<c1>LETTER</c1>" in call.kwargs["messages"][0].content
+
+
+@pytest.mark.parametrize("provider,mode", [("OpenAI", "chat_completions"), ("OpenAI", "responses"), ("OpenAIAccount", None)])
+def test_anthropic_text_scorer_rejects_other_protocols(provider, mode):
+    with pytest.raises(BaseError) as error:
+        LlmVerifierProgressScorer.for_anthropic_text(model=model(provider=provider, api_mode=mode))
+    assert error.value.status is StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR
+
+
 def test_chat_validation_accepts_a_transparent_model_wrapper():
     class Wrapper:
         def __init__(self, wrapped):
