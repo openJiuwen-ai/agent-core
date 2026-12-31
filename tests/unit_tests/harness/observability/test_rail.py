@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from collections import UserDict
+from types import MappingProxyType, SimpleNamespace
 import asyncio
 
 import pytest
@@ -947,8 +948,12 @@ async def test_a_raised_tool_call_still_records_the_result_the_model_saw(tracing
 
 
 @pytest.mark.asyncio
-async def test_a_result_reporting_failure_closes_the_span_as_an_error(tracing):
-    """``ToolOutput(success=False)`` never raises; the status has to come from the result."""
+@pytest.mark.parametrize("result", [
+    ToolOutput(success=False, error="exit code 1"),
+    MappingProxyType({"success": False, "error": "exit code 1"}),
+])
+async def test_a_result_reporting_failure_closes_the_span_as_an_error(tracing, result):
+    """A returned failure sets the span status even when the tool does not raise."""
     card = ToolCard(id="resource-search", name="search")
     agent = _agent()
     agent.ability_manager = SimpleNamespace(get=lambda name: card)
@@ -958,7 +963,7 @@ async def test_a_result_reporting_failure_closes_the_span_as_an_error(tracing):
     ctx = _tool_ctx(agent, call_id="call-failed")
 
     await rail.before_tool_call(ctx)
-    ctx.inputs.tool_result = ToolOutput(success=False, error="exit code 1")
+    ctx.inputs.tool_result = result
     await rail.after_tool_call(ctx)
     await rail.after_task_iteration(iteration_ctx)
 
@@ -1033,7 +1038,11 @@ async def test_a_succeeding_result_still_closes_the_span_as_ok(tracing):
 
 
 @pytest.mark.asyncio
-async def test_the_global_tool_callbacks_also_read_failure_from_the_result(tracing):
+@pytest.mark.parametrize("result", [
+    ToolOutput(success=False, error="exit code 1"),
+    UserDict({"success": False, "error": "exit code 1"}),
+])
+async def test_the_global_tool_callbacks_also_read_failure_from_the_result(tracing, result):
     """A tool run outside any ability hook owns its span in the callback handler.
 
     That span needs the same failure reading as the authoritative one.
@@ -1054,7 +1063,7 @@ async def test_the_global_tool_callbacks_also_read_failure_from_the_result(traci
     )
     await handler.on_tool_call_finished(
         tool_name="search",
-        result=ToolOutput(success=False, error="exit code 1"),
+        result=result,
     )
     await rail.after_task_iteration(iteration_ctx)
 
