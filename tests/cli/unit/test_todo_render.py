@@ -203,6 +203,13 @@ class TestParseTodoResult:
         # Modify results don't contain structured items
         assert items is None
 
+    def test_parse_preserves_literal_closing_brace(self):
+        items = parse_todo_result("[ ] task_id: a , content: Use {}")
+        assert items == [{"content": "Use {}", "status": "pending"}]
+
+        items = parse_todo_result(str({"message": "[ ] task_id: a , content: Use {}"}))
+        assert items == [{"content": "Use {}", "status": "pending"}]
+
 
 class TestApplyTodoModifyArgs:
     """Tests for replaying todo_modify args in the CLI."""

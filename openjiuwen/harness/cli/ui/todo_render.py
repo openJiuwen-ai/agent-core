@@ -235,11 +235,12 @@ def parse_todo_result(
                 return [data]
 
     # Strategy 2: Parse SDK text format
-    # Clean trailing dict repr artifacts (e.g. "'}") before parsing
+    # Clean one trailing dict repr artifact (e.g. "'}") before parsing
     cleaned = tool_result.rstrip()
-    for suffix in ("'}", '"}', "}", "'", '"'):
+    for suffix in ("'}", '"}'):
         if cleaned.endswith(suffix):
             cleaned = cleaned[: -len(suffix)]
+            break
     return _parse_todo_text(cleaned)
 
 
