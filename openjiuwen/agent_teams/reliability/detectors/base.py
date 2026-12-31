@@ -78,6 +78,13 @@ class ErrorBurstDetector:
     def observe(self, signal: Signal) -> Anomaly | None:
         """Count errors, reset on success, emit on severity rise."""
         if signal.kind == self._reset_kind:
+            # A reset signal is not necessarily a success: the model rail must
+            # fire AFTER_MODEL_CALL on every attempt (cancellation rails rely
+            # on it), including failed ones. Only a successful call clears the
+            # streak, otherwise a persistent failure could never reach the
+            # consecutive threshold.
+            if signal.success is False:
+                return None
             self._consecutive = 0
             self._fired_severity = None
             return None
