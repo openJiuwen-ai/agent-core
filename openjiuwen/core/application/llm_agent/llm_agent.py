@@ -5,7 +5,9 @@ import asyncio
 import datetime
 from datetime import timezone
 from typing import Dict, List, Any, AsyncIterator, Optional, Callable
+from uuid import uuid4
 
+from openjiuwen.core.common.constants import constant as const
 from openjiuwen.core.common.constants.enums import ControllerType
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import with_session
@@ -69,6 +71,36 @@ def _memory_log_task_exception(task: asyncio.Task) -> None:
         logger.exception("add memory task: [%s] failed: %s", task_name, e)
 
 
+def ensure_conversation_id(inputs: Dict) -> Dict:
+    """Give every invocation its own conversation id unless the caller passed one.
+
+    A fixed default id made unrelated invocations share one session, so one
+    caller's context and history showed up in the next caller's answer.
+    """
+    if inputs.get("conversation_id"):
+        return inputs
+    return dict(inputs, conversation_id=f"session_{uuid4().hex}")
+
+
+def _expose_conversation_id(result: Any, conversation_id: str) -> bool:
+    """Tell the caller which temporary conversation an interruption is waiting on.
+
+    An interaction output means the controller saved resumable state for this
+    conversation. The generated id is attached to each interaction payload as
+    ``conversation_id`` so the caller can pass it back to resume. Returns
+    whether ``result`` is such an interruption.
+    """
+    items = result if isinstance(result, (list, tuple)) else [result]
+    interrupted = False
+    for item in items:
+        if not (isinstance(item, OutputSchema) and item.type == const.INTERACTION):
+            continue
+        interrupted = True
+        if isinstance(item.payload, dict):
+            item.payload.setdefault("conversation_id", conversation_id)
+    return interrupted
+
+
 def _extract_answer_output(result) -> str:
     """Extract answer type output from result, return empty string if not matching"""
     if not (hasattr(result, 'payload') and isinstance(result.payload, dict)):
@@ -128,6 +160,38 @@ class LLMAgent(ControllerAgent):
             context_engine=self.context_engine,
         )
 
+    async def _release_ephemeral_conversation(self, conversation_id: str) -> None:
+        """Drop everything a generated conversation id created for one call.
+
+        Called from ``finally``: one failing step must neither skip the rest
+        nor replace the error that ended the call. The steps run in their own
+        shielded task, so a cancellation raised while they are awaiting does
+        not cut the remaining steps off.
+        """
+        await asyncio.shield(self._release_ephemeral_steps(conversation_id))
+
+    async def _release_ephemeral_steps(self, conversation_id: str) -> None:
+        # Each step is passed as a thunk so that a failure raised while
+        # resolving or calling it is caught as well.
+        await self._release_step(
+            "controller subscription", lambda: self.controller.cleanup_conversation(conversation_id)
+        )
+        await self._release_step("context pool", lambda: self.context_engine.clear_context(session_id=conversation_id))
+        await self._release_step("checkpoint", lambda: Runner.release(conversation_id))
+        # ``_inner_stream`` subscribes ``<session id>write_stream`` when memory is
+        # on; the event name carries the generated id, so it has to go too.
+        await self._release_step(
+            "write_stream callbacks",
+            lambda: Runner.callback_framework.unregister_event(f"{conversation_id}write_stream"),
+        )
+
+    @staticmethod
+    async def _release_step(label: str, release) -> None:
+        try:
+            await release()
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to release %s for a temporary conversation", label, exc_info=True)
+
     async def invoke(self, inputs: Dict, session: Session = None) -> Dict:
         """Synchronous call - fully delegate to controller
 
@@ -135,13 +199,36 @@ class LLMAgent(ControllerAgent):
             inputs: Input data, contains query and conversation_id
             session: Session instance (optional)
 
+        Note:
+            Without a conversation_id the call runs in its own temporary
+            conversation and leaves no state behind; pass one to continue a
+            conversation across calls. If the call stops for user input, the
+            interaction output's payload carries the generated conversation id
+            as ``conversation_id``; pass it back in ``inputs`` to resume.
+
         Returns:
             Execution result
         """
-        # Fully delegate to ControllerAgent implementation
-        result = await super().invoke(inputs, session)
+        created_session_id = None
+        if session is None:
+            provided_conversation_id = inputs.get("conversation_id")
+            inputs = ensure_conversation_id(inputs)
+            if not provided_conversation_id:
+                created_session_id = inputs["conversation_id"]
 
-        if self._enable_memory:
+        # Fully delegate to ControllerAgent implementation
+        interrupted = False
+        try:
+            result = await super().invoke(inputs, session)
+            if created_session_id is not None:
+                interrupted = _expose_conversation_id(result, created_session_id)
+        finally:
+            if created_session_id is not None and not interrupted:
+                await self._release_ephemeral_conversation(created_session_id)
+
+        # A temporary conversation disappears at the end of the call, so memory
+        # written under its id could never be read back.
+        if self._enable_memory and created_session_id is None:
             # Async write AI result message memory
             agent_memory_task = asyncio.create_task(self._write_messages_to_memory(inputs, result, session))
             agent_memory_task.set_name("invoke_add_memory_task")
@@ -155,6 +242,13 @@ class LLMAgent(ControllerAgent):
             inputs: Input data
             session: Session instance (if None, auto create)
 
+        Note:
+            Without a conversation_id the call runs in its own temporary
+            conversation and leaves no state behind; pass one to continue a
+            conversation across calls. If the call stops for user input, the
+            interaction chunk's payload carries the generated conversation id
+            as ``conversation_id``; pass it back in ``inputs`` to resume.
+
         Yields:
             Streaming output
         """
@@ -165,8 +259,13 @@ class LLMAgent(ControllerAgent):
             )
 
         # If session not provided, create one
-        session_id = inputs.get("conversation_id", "default_session")
+        created_session_id = None
         if session is None:
+            provided_conversation_id = inputs.get("conversation_id")
+            inputs = ensure_conversation_id(inputs)
+            session_id = inputs["conversation_id"]
+            if not provided_conversation_id:
+                created_session_id = session_id
             agent_session = create_agent_session(session_id=session_id,
                                                  card=AgentCard(id=self.agent_config.id, name=self.agent_config.id,
                                                                 description=self.agent_config.description))
@@ -185,20 +284,37 @@ class LLMAgent(ControllerAgent):
                 Runner.resource_mgr.add_tool(tool=tools_to_add, tag=self.agent_config.id)
             # Sync agent's workflows to external session
             # When external session is provided, agent's workflows need to be registered
-        async for chunk in self._inner_stream(inputs=inputs, session=agent_session,
-                                              need_cleanup=need_cleanup, own_stream=own_stream):
-            yield chunk
+        inner = self._inner_stream(inputs=inputs, session=agent_session, need_cleanup=need_cleanup,
+                                   own_stream=own_stream, ephemeral=created_session_id is not None)
+        interrupted = False
+        try:
+            async for chunk in inner:
+                if created_session_id is not None and _expose_conversation_id(chunk, created_session_id):
+                    interrupted = True
+                yield chunk
+        finally:
+            # The inner generator owns the background task; closing it waits for
+            # that task before the temporary session is torn down.
+            try:
+                await inner.aclose()
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to close the stream of a temporary conversation", exc_info=True)
+            if created_session_id is not None and not interrupted:
+                await self._release_ephemeral_conversation(created_session_id)
 
 
     @with_session()
-    async def _inner_stream(self, inputs, session, need_cleanup, own_stream):
+    async def _inner_stream(self, inputs, session, need_cleanup, own_stream, ephemeral=False):
         # Store final result for send_to_agent
         event_name = session.get_session_id() + "write_stream"
         final_result_holder = {"result": None}
 
         await self.context_engine.create_context(session=session)
         result_for_memory_list = []
-        if self._enable_memory:
+        # A temporary conversation is released at the end of the call, so any
+        # memory written under its id could never be read back.
+        keep_memory = self._enable_memory and not ephemeral
+        if keep_memory:
             # Register callback for write_stream event if callback provided
             @Runner.callback_framework.on(event_name)
             async def collect_stream(data):
@@ -209,7 +325,7 @@ class LLMAgent(ControllerAgent):
             try:
                 result = await self.controller.invoke(inputs, session)
                 final_result_holder["result"] = result
-                if self._enable_memory:
+                if keep_memory:
                     await self._write_memory(inputs, result_for_memory_list, session)
             finally:
                 if need_cleanup:
