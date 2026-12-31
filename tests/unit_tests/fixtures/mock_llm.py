@@ -89,6 +89,7 @@ class MockLLMModel(BaseModelClient):
         self.call_count = 0
         self.responses: List[AssistantMessage] = []
         self.call_history: List[List[Dict]] = []
+        self.tools_history: List[Optional[List[dict]]] = []
 
     def set_responses(self, responses: List[AssistantMessage]) -> None:
         """Set predefined responses for the mock model.
@@ -99,6 +100,7 @@ class MockLLMModel(BaseModelClient):
         self.responses = responses
         self.call_count = 0
         self.call_history = []
+        self.tools_history = []
 
     def _get_next_response(self) -> AssistantMessage:
         """Get the next response from the predefined list.
@@ -146,6 +148,7 @@ class MockLLMModel(BaseModelClient):
             The next predefined AssistantMessage response.
         """
         self.call_history.append(messages if isinstance(messages, list) else [messages])
+        self.tools_history.append(tools)
         return self._get_next_response()
 
     async def stream(
@@ -180,6 +183,7 @@ class MockLLMModel(BaseModelClient):
             AssistantMessageChunk: Streaming response chunk.
         """
         self.call_history.append(messages if isinstance(messages, list) else [messages])
+        self.tools_history.append(tools)
         result = self._get_next_response()
         # Convert AssistantMessage to AssistantMessageChunk for streaming
         chunk = AssistantMessageChunk(
