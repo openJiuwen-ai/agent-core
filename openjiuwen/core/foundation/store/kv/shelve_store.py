@@ -56,6 +56,18 @@ class ShelveStore(BaseKVStore):
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, lambda: func(*args, **kwargs))
 
+    @staticmethod
+    def _unwrap_if_valid(val, now: float) -> tuple[bool, str | bytes | None]:
+        """Unwrap exclusive_set metadata and filter out expired entries."""
+        if val is None:
+            return False, None
+        if isinstance(val, dict) and EXCLUSIVE_VALUE_KEY in val:
+            expire_at = val.get(EXCLUSIVE_EXPIRY_KEY)
+            if expire_at is not None and now >= expire_at:
+                return False, None
+            return True, val.get(EXCLUSIVE_VALUE_KEY)
+        return True, val
+
     async def set(self, key: str, value: str | bytes):
         """Store or overwrite a key-value pair."""
 
@@ -82,7 +94,7 @@ class ShelveStore(BaseKVStore):
                             return False
                     else:
                         return False
-                expire_at = now + expiry if expiry else None
+                expire_at = now + expiry if expiry is not None else None
                 db[key] = {EXCLUSIVE_VALUE_KEY: value, EXCLUSIVE_EXPIRY_KEY: expire_at}
                 db.sync()
                 return True
@@ -93,13 +105,10 @@ class ShelveStore(BaseKVStore):
         """Retrieve the value associated with the given key."""
 
         def _get():
+            now = time.time()
             with self._get_db() as db:
-                val = db.get(key)
-                if val is None:
-                    return None
-                if isinstance(val, dict) and EXCLUSIVE_VALUE_KEY in val:
-                    return val.get(EXCLUSIVE_VALUE_KEY, "")
-                return val
+                valid, val = self._unwrap_if_valid(db.get(key), now)
+                return val if valid else None
 
         return await self._run_in_thread(_get)
 
@@ -107,8 +116,10 @@ class ShelveStore(BaseKVStore):
         """Check whether a key exists in the store."""
 
         def _exists():
+            now = time.time()
             with self._get_db() as db:
-                return key in db
+                valid, _ = self._unwrap_if_valid(db.get(key), now)
+                return valid
 
         return await self._run_in_thread(_exists)
 
@@ -127,11 +138,14 @@ class ShelveStore(BaseKVStore):
         """Retrieve all key-value pairs whose keys start with the given prefix."""
 
         def _get_by_prefix():
+            now = time.time()
             with self._get_db() as db:
                 result = {}
                 for key in db.keys():
                     if key.startswith(prefix):
-                        result[key] = db[key]
+                        valid, val = self._unwrap_if_valid(db[key], now)
+                        if valid:
+                            result[key] = val
                 return result
 
         return await self._run_in_thread(_get_by_prefix)
@@ -171,8 +185,13 @@ class ShelveStore(BaseKVStore):
         """Bulk-retrieve values for multiple keys in a single operation."""
 
         def _mget():
+            now = time.time()
             with self._get_db() as db:
-                return [db.get(key) for key in keys]
+                results = []
+                for key in keys:
+                    valid, val = self._unwrap_if_valid(db.get(key), now)
+                    results.append(val if valid else None)
+                return results
 
         return await self._run_in_thread(_mget)
 
@@ -218,15 +237,19 @@ class ShelveStore(BaseKVStore):
         # that collects operations and executes them in batch
         async def execute(operations):
             def _execute():
+                now = time.time()
                 results = []
                 with self._get_db() as db:
                     for op in operations:
                         if op[0] == 'set':
                             db[op[1]] = op[2]
+                            results.append(None)
                         elif op[0] == 'get':
-                            results.append(db.get(op[1]))
+                            valid, val = self._unwrap_if_valid(db.get(op[1]), now)
+                            results.append(val if valid else None)
                         elif op[0] == 'exists':
-                            results.append(op[1] in db)
+                            valid, _ = self._unwrap_if_valid(db.get(op[1]), now)
+                            results.append(valid)
                     db.sync()
                 return results
 
