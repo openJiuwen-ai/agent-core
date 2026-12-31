@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from datetime import datetime, timezone
 
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage
 from openjiuwen.core.foundation.store.base_message_store import (
     BaseMessageStore, MessageMetadata,
@@ -40,9 +40,26 @@ class SqlMessageStore(BaseMessageStore):
         self.table_name = table_name
         self._codec = AesStorageCodec(crypto_key)
 
-    def _generate_message_id(self, message: BaseMessage, timestamp: datetime) -> str:
-        content_str = json.dumps(message.content, ensure_ascii=False)
-        message_hash = hashlib.sha256(f"{content_str}{timestamp}".encode()).hexdigest()
+    def _generate_message_id(
+        self,
+        message: BaseMessage,
+        timestamp: datetime,
+        user_id: str = "",
+        scope_id: str = "",
+        session_id: str = "",
+    ) -> str:
+        identity = json.dumps(
+            {
+                "user_id": user_id or "",
+                "scope_id": scope_id or "",
+                "session_id": session_id or "",
+                "role": getattr(message, "role", "") or "",
+                "content": message.content,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        message_hash = hashlib.sha256(f"{identity}{timestamp}".encode()).hexdigest()
         return f"msg_{message_hash[:16]}_{int(timestamp.timestamp()*1000)}"
     
     async def add_message(self, message_add: Dict[str, Any]) -> str:
@@ -54,6 +71,10 @@ class SqlMessageStore(BaseMessageStore):
 
         Returns:
             str: The generated message ID
+
+        Raises:
+            BaseError: ``MEMORY_ADD_MEMORY_EXECUTION_ERROR`` when the underlying
+                store reports that the message was not persisted.
         """
         message: BaseMessage = message_add['message']
         user_id: str = message_add.get('user_id', '')
@@ -61,7 +82,7 @@ class SqlMessageStore(BaseMessageStore):
         session_id: str = message_add.get('session_id', '')
         timestamp: datetime = message_add.get('timestamp') or datetime.now(timezone.utc).astimezone()
 
-        message_id = self._generate_message_id(message, timestamp)
+        message_id = self._generate_message_id(message, timestamp, user_id, scope_id, session_id)
         
         content = self._codec.encode(message.content)
         
@@ -75,8 +96,13 @@ class SqlMessageStore(BaseMessageStore):
             'timestamp': timestamp
         }
 
-        await self.sql_db_store.write(self.table_name, data)
-        
+        written = await self.sql_db_store.write(self.table_name, data)
+        if not written:
+            raise build_error(
+                StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+                memory_type="message",
+                error_msg=f"failed to persist message: {message_id}")
+
         return message_id
     
     async def add_messages(self, message_adds: List[Dict[str, Any]]) -> List[str]:
@@ -88,10 +114,27 @@ class SqlMessageStore(BaseMessageStore):
 
         Returns:
             List[str]: List of generated message IDs
+
+        Raises:
+            BaseError: ``MEMORY_ADD_MEMORY_EXECUTION_ERROR`` when any message
+                fails to persist. ``details`` carries ``failed_index`` and
+                ``written_message_ids`` (the IDs already stored) so callers can
+                compensate or retry only the remaining messages, and ``cause``
+                keeps the original error.
         """
         message_ids = []
-        for message_add in message_adds:
-            message_id = await self.add_message(message_add)
+        for index, message_add in enumerate(message_adds):
+            try:
+                message_id = await self.add_message(message_add)
+            except BaseError as exc:
+                raise build_error(
+                    StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+                    memory_type="message",
+                    error_msg=(f"batch add failed at index {index} after "
+                               f"{len(message_ids)} successful write(s)"),
+                    details={"failed_index": index, "written_message_ids": list(message_ids)},
+                    cause=exc,
+                ) from exc
             message_ids.append(message_id)
 
         return message_ids
@@ -234,6 +277,11 @@ class SqlMessageStore(BaseMessageStore):
 
         Returns:
             int: Number of messages deleted
+
+        Raises:
+            BaseError: ``MEMORY_DELETE_MEMORY_EXECUTION_ERROR`` when the
+                underlying store reports that the deletion did not run; the
+                returned count is only meaningful when no error is raised.
         """
         conditions = {}
         if message_filter.get('user_id'):
@@ -245,7 +293,12 @@ class SqlMessageStore(BaseMessageStore):
 
         count = await self.count_messages(message_filter)
 
-        await self.sql_db_store.delete(self.table_name, conditions)
+        deleted = await self.sql_db_store.delete(self.table_name, conditions)
+        if not deleted:
+            raise build_error(
+                StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR,
+                memory_type="message",
+                error_msg="failed to delete messages")
 
         return count
 
