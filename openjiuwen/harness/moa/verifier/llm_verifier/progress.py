@@ -159,8 +159,8 @@ def extract_progress_scores(
     return scores
 
 
-def validate_chat_model(model: Model) -> None:
-    """Accept a Model or transparent wrapper using OpenAI-compatible Chat."""
+def validate_chat_model(model: Model, *, anthropic_text: bool = False) -> None:
+    """Check the selected verifier protocol before the first model call."""
     client_config = getattr(model, "model_client_config", None)
     request_config = getattr(model, "model_config", None)
     if (
@@ -173,6 +173,16 @@ def validate_chat_model(model: Model) -> None:
             error_msg="MoA progress scoring requires a preconstructed jiuwen Model",
         )
     normalized = normalize_model_client_config(client_config)
+    if anthropic_text:
+        if normalized.auth_mode != LLMAuthMode.OpenAIAccountOAuth and (
+            normalized.api_mode == LLMApiMode.AnthropicMessages
+            or (normalized.api_mode is None and normalized.client_provider == ProviderType.Anthropic)
+        ):
+            return
+        raise build_error(
+            StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+            error_msg="Anthropic text scoring requires a Messages model",
+        )
     if (
         normalized.client_provider != ProviderType.OpenAI
         or normalized.api_mode not in (None, LLMApiMode.ChatCompletions)
@@ -263,9 +273,11 @@ def _rejects_logprobs(exc: BaseException) -> bool:
 class ProgressTracker:
     """Append a checkpoint before asynchronously scoring its trajectory."""
 
-    def __init__(self, problem: str, *, model: Model, n_evaluations: int = 1) -> None:
+    def __init__(
+        self, problem: str, *, model: Model, n_evaluations: int = 1, anthropic_text: bool = False,
+    ) -> None:
         validate_positive_int("n_evaluations", n_evaluations)
-        validate_chat_model(model)
+        validate_chat_model(model, anthropic_text=anthropic_text)
         state = active_moa.get()
         self._invoke_id = state.invoke_id if state is not None else uuid4().hex
         self.problem = problem
@@ -275,17 +287,16 @@ class ProgressTracker:
         self.scores: list[float] = []
         self._step_texts: list[str] = []
         self._per_step_reps: list[list[float | None]] = []
-        self._logprobs_enabled = True
+        self._anthropic_text = anthropic_text
+        self._logprobs_enabled = not anthropic_text
         self._checkpoint_id = 0
 
     async def _evaluate(self, prompt: str) -> float | None:
         config = self.model.model_config
         messages: list[BaseMessage] = [UserMessage(content=prompt)]
-        kwargs: dict[str, Any] = {
-            "messages": messages,
-            "tools": None,
-            "temperature": config.temperature if config.temperature is not None else 1.0,
-        }
+        kwargs: dict[str, Any] = {"messages": messages, "tools": None}
+        if not self._anthropic_text:
+            kwargs["temperature"] = config.temperature if config.temperature is not None else 1.0
         if self._logprobs_enabled:
             kwargs.update(logprobs=True, top_logprobs=20)
         try:
@@ -297,7 +308,10 @@ class ProgressTracker:
             kwargs.pop("logprobs")
             kwargs.pop("top_logprobs")
             response = await self.model.invoke(**kwargs)
-        score = decode_progress_score(response)
+        if self._anthropic_text:
+            score = extract_progress_scores(_text_content(response), None, None, 1)[0]
+        else:
+            score = decode_progress_score(response)
         if score is None:
             reason = "empty_content" if not _text_content(response) else "unparseable_score"
             if response.finish_reason == "length":
