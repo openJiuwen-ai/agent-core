@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 
 from openjiuwen.core.common.constants.constant import CONFIG_KEY
@@ -9,6 +11,7 @@ from openjiuwen.core.workflow import BranchRouter
 from openjiuwen.core.workflow import End
 from openjiuwen.core.workflow import Start
 from openjiuwen.core.context_engine import ModelContext
+from openjiuwen.core.session import BaseSession, CommitState
 from openjiuwen.core.workflow.components import Session
 from openjiuwen.core.workflow import create_workflow_session
 from openjiuwen.core.workflow import Workflow
@@ -63,6 +66,56 @@ class MockSubWorkflowComponent(WorkflowComponent):
 
 
 class TestBranchComponent:
+    async def test_registered_targets_are_independent_of_caller_list(self, monkeypatch):
+        monkeypatch.setenv("WORKFLOW_DRAWABLE", "true")
+        targets = ["accepted"]
+        branch = BranchComponent()
+        branch.add_branch(lambda: True, targets, branch_id="matched")
+        targets[:] = ["manual"]
+        branch.add_branch(lambda: True, targets, branch_id="fallback")
+
+        router = branch.router()
+        assert router.get_drawable_branch_router().targets == ["accepted", "manual"]
+        assert router.all_targets == {"accepted", "manual"}
+
+        workflow = Workflow()
+        workflow.set_start_comp("start", Start(), inputs_schema={"value": "${value}"})
+        workflow.add_workflow_comp("gate", branch)
+        for name in ["accepted", "manual"]:
+            workflow.add_workflow_comp(name, Start(), inputs_schema={"value": "${start.value}"})
+        workflow.set_end_comp("end", End(), inputs_schema={
+            "accepted": "${accepted.value}", "manual": "${manual.value}",
+        })
+        workflow.add_connection("start", "gate")
+        workflow.add_connection("accepted", "end")
+        workflow.add_connection("manual", "end")
+        result = await workflow.invoke({"value": "sample"}, create_workflow_session())
+        assert result.result["output"]["accepted"] == "sample"
+        assert result.result["output"].get("manual") is None
+
+    async def test_multiple_targets_keep_registration_order(self):
+        session = MagicMock(spec=BaseSession)
+        session.state.return_value = MagicMock(spec=CommitState)
+        route = BranchRouter()
+        route.set_session(session)
+        original = ["first", "second"]
+        route.add_branch(lambda: True, original)
+        original.reverse()
+        assert await route() == ["first", "second"]
+
+    @pytest.mark.parametrize("target", ["one", ["one", "two"]])
+    async def test_result_changes_do_not_affect_subsequent_routes(self, target):
+        session = MagicMock(spec=BaseSession)
+        session.state.return_value = MagicMock(spec=CommitState)
+        router = BranchRouter()
+        router.set_session(session)
+        expected = [target] if isinstance(target, str) else list(target)
+        router.add_branch(lambda: True, target)
+        first = await router()
+        first.append("another")
+        assert await router() == expected
+        assert router.all_targets == set(expected)
+
     async def test_sub_workflow_with_branch(self):
         workflow = Workflow()
         workflow.set_start_comp("s", Start(), inputs_schema={"input": "${data}"})
