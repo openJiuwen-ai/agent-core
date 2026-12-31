@@ -1685,6 +1685,108 @@ async def test_skill_rail_reads_long_front_matter_with_and_without_sys_operation
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_full_read", [False, True])
+async def test_reload_retries_unreadable_skill_without_rereading_healthy_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_on_full_read: bool
+):
+    """A transient error must not pin a placeholder to the unchanged file mtime."""
+    _write_skill(tmp_path, "healthy", "Summarize reports")
+    write = _write_long_front_matter_skill if fail_on_full_read else _write_skill
+    invoice = write(tmp_path, "invoice", "Parse invoices")
+    backend = _LocalLibraryBackend(
+        tmp_path, pause_on="never-pause-this-read", started=asyncio.Event(), gate=asyncio.Event()
+    )
+    original = backend.read_file
+    failures = 0
+
+    async def read_file(path, **kwargs):
+        nonlocal failures
+        result = await original(path, **kwargs)
+        if Path(path).parent == invoice and (kwargs.get("head") is None) == fail_on_full_read and failures < 2:
+            failures += 1
+            return ReadFileResult(code=1, message="temporary failure")
+        return result
+
+    monkeypatch.setattr(backend, "read_file", read_file)
+    rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
+    rail.set_sys_operation(backend)
+    for _ in range(2):
+        await rail.reload_skills()
+        assert {s.name: s.description for s in rail.skills}["invoice"] == f"Skill located in {invoice}"
+    await rail.reload_skills()
+    assert {s.name: s.description for s in rail.skills} == {
+        "invoice": "Parse invoices", "healthy": "Summarize reports"
+    }
+    await rail.reload_skills()
+    names = [Path(path).parent.name for path in backend.reads]
+    assert names.count("healthy") == 1
+    assert names.count("invoice") == (6 if fail_on_full_read else 3)
+
+
+@pytest.mark.asyncio
+async def test_retry_skill_read_respects_refresh_ttl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SKILL_REFRESH_TTL_SECONDS", "30")
+    invoice = _write_skill(tmp_path, "invoice", "Parse invoices")
+    rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
+    ctx = AgentCallbackContext(agent=None, inputs=None, session=None)
+    original = rail._read_local_skill_text
+
+    async def unavailable(*args, **kwargs):
+        raise PermissionError("temporarily unavailable")
+
+    monkeypatch.setattr(rail, "_read_local_skill_text", unavailable)
+    await rail.before_invoke(ctx)
+    monkeypatch.setattr(rail, "_read_local_skill_text", original)
+    await rail.before_invoke(ctx)
+    assert rail.skills[0].description == f"Skill located in {invoice}"
+    rail._last_full_refresh_ts = time.monotonic() - 31
+    await rail.before_invoke(ctx)
+    assert rail.skills[0].description == "Parse invoices"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ttl", "start_at_invoke"), [(0, False), (30, False), (0, True)])
+async def test_model_call_retries_unreadable_skill_with_unchanged_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ttl: int, start_at_invoke: bool
+):
+    """Task loops can reach the model boundary without another before_invoke."""
+    monkeypatch.setenv("SKILL_REFRESH_TTL_SECONDS", str(ttl))
+    invoice = _write_skill(tmp_path, "invoice", "Parse invoices")
+    rail = SkillUseRail(skills_dir=str(tmp_path), skill_mode="all", include_tools=False)
+    rail.system_prompt_builder = SystemPromptBuilder(language="en")
+    ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None)
+
+    attempts = 0
+
+    async def unavailable(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("temporarily unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rail, "_read_local_skill_text", unavailable)
+        if start_at_invoke:
+            await rail.before_invoke(ctx)
+        else:
+            await rail.before_model_call(ctx)
+    assert attempts == 1
+    assert rail.skills[0].description == f"Skill located in {invoice}"
+    if ttl:
+        await rail.before_model_call(ctx)
+        assert rail.skills[0].description == f"Skill located in {invoice}"
+        rail._last_full_refresh_ts = time.monotonic() - ttl - 1
+
+    await rail.before_model_call(ctx)
+    assert rail.skills[0].description == "Parse invoices"
+    assert "Parse invoices" in rail.system_prompt_builder.build()
+    # The successful read restores the unchanged-signature fast path.
+    revision = rail._scan_seq
+    rail._last_full_refresh_ts = None
+    await rail.before_model_call(ctx)
+    assert rail._scan_seq == revision
+
+
+@pytest.mark.asyncio
 async def test_unmounted_reload_skills_reads_description_and_set_sys_operation_invalidates_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
