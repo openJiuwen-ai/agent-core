@@ -443,8 +443,17 @@ class _RunnerImpl(_TeamRunnerMixin):
                 res = await agent_instance.invoke(inputs, session=None)
             else:
                 await agent_session.pre_run(inputs=inputs)
-                res = await agent_instance.invoke(inputs, agent_session)
-                await agent_session.post_run()
+                try:
+                    res = await agent_instance.invoke(inputs, agent_session)
+                except BaseException:
+                    # 收尾与执行成败无关，但收尾失败不能顶替执行本身的异常
+                    try:
+                        await agent_session.post_run()
+                    except Exception:
+                        logger.exception("cleanup after invoke failed")
+                    raise
+                else:
+                    await agent_session.post_run()
             return res
 
     async def run_agent_streaming(self,
@@ -484,9 +493,21 @@ class _RunnerImpl(_TeamRunnerMixin):
                         inspect.signature(agent_instance.stream).bind_partial(stream_modes=stream_modes)
                         stream_options["stream_modes"] = stream_modes
                 await agent_session.pre_run(inputs=inputs)
-                async for chunk in agent_instance.stream(inputs, session=agent_session, **stream_options):
-                    yield chunk
-                await agent_session.post_run()
+                stream_done = False
+                try:
+                    async for chunk in agent_instance.stream(inputs, session=agent_session, **stream_options):
+                        yield chunk
+                    stream_done = True
+                finally:
+                    if stream_done:
+                        # 正常结束：收尾异常照常上抛，不能把未落盘当成成功
+                        await agent_session.post_run()
+                    else:
+                        # 抛错或被消费方提前关闭：收尾失败只记日志，不顶替流侧异常
+                        try:
+                            await agent_session.post_run()
+                        except Exception:
+                            logger.exception("cleanup after stream failed")
         finally:
             self._exit_root_task_group_context(token)
 
@@ -894,15 +915,20 @@ class Runner(_TeamRunnerClassMixin):
             stream_modes: Types of streaming data to output
             envs: Environment variables or configuration override
         """
-        async for chunk in GLOBAL_RUNNER.run_agent_streaming(
+        inner = GLOBAL_RUNNER.run_agent_streaming(
             agent=agent,
             inputs=inputs,
             session=session,
             context=context,
             stream_modes=stream_modes,
             envs=envs
-        ):
-            yield chunk
+        )
+        try:
+            async for chunk in inner:
+                yield chunk
+        finally:
+            # 消费方 aclose() 时要立即收尾，不依赖内层生成器被 GC 的时机
+            await inner.aclose()
 
     @classmethod
     async def spawn_agent(
