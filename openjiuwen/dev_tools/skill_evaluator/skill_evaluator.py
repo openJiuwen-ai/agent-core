@@ -34,7 +34,7 @@ class SkillEvaluator:
         skills_dir = Path(os.getenv("SKILLS_DIR", "openjiuwen/dev_tools/skill_evaluator/skills")).expanduser().resolve()
         files_base_dir = os.getenv("FILES_BASE_DIR", str(Path(__file__).resolve().parent))
         max_iterations = int(os.getenv("MAX_ITERATIONS", 25))
-        _output_dir = os.getenv("OUTPUT_DIR", "")
+        self._output_dir = os.getenv("OUTPUT_DIR", "")
 
         api_base = os.getenv("API_BASE", "")
         api_key = os.getenv("API_KEY", "")
@@ -49,7 +49,7 @@ class SkillEvaluator:
         system_prompt = (
             "You are an intelligent assistant.\n"
             f"All user-provided files are located at '{files_base_dir}'\n"
-            f"Put all generated files into {_output_dir}\n"
+            f"Put all generated files into {self._output_dir}\n"
             "You may use tools when necessary.\n"
         )
 
