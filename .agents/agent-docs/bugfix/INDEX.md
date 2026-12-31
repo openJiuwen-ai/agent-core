@@ -67,6 +67,7 @@ generated: true
 | [harness/tools/worktree](#module-harness-tools-worktree) |
 | [harness_providers](#module-harness_providers) |
 | [observability](#module-observability) |
+| [resource-management](#module-resource-management) |
 | [session](#module-session) |
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
@@ -610,6 +611,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1248_optional-otlp-exporter](observability/B_20261212_1248_optional-otlp-exporter.md) | B | 基础安装释放工作流会话时导入可选OTLP导出器 | yangchunwanwusheng | 无独立 D：修复可选依赖的加载时机，沿用现有编码格式和接口。 |
+
+<a id="module-resource-management"></a>
+
+## resource-management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261231_1453_remove-by-tag-swallows-errors](resource-management/B_20261231_1453_remove-by-tag-swallows-errors.md) | B | 按标签删除资源失败时吞掉异常并返回成功 | litu | 无独立 D：恢复资源删除结果如实反映失败的既有契约，不改变公开接口；无独立设计。 |
 
 <a id="module-session"></a>
 

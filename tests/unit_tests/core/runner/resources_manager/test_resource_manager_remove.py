@@ -1,4 +1,7 @@
-"""按标签删除资源失败时，结果必须如实报错（C-RN-02 回归用例）。"""
+"""按标签删除资源失败时，结果必须如实报错。
+
+回归用例对应 .agents/agent-docs/bugfix/resource-management/B_20261231_1453_remove-by-tag-swallows-errors.md。
+"""
 
 from unittest.mock import patch
 
