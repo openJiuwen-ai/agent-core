@@ -1,6 +1,9 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import asyncio
+import codecs
+import sys
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from typing import Any, List, Optional
 
@@ -24,6 +27,24 @@ class StdioClient(McpClient):
         self._params = config.params if config.params else {}
         self._exit_stack = AsyncExitStack()
         self._is_disconnected: bool = False
+
+    @staticmethod
+    def _windows_stdio_env(env: Optional[Mapping], encoding: str = "utf-8") -> dict:
+        """Make Python stdio MCP children emit text in the configured encoding.
+
+        Python child processes default their piped stdout to the ANSI code page
+        (e.g. GBK/CP936) while the MCP client decodes stdout as UTF-8, which
+        surfaces as ``UnicodeDecodeError`` and "mcp server add failed". Align
+        the child with the effective client encoding: enable UTF-8 mode for
+        UTF-8, or set ``PYTHONIOENCODING`` for an explicit legacy code page.
+        Variables explicitly provided by the caller are preserved.
+        """
+        merged = dict(env) if isinstance(env, Mapping) else {}
+        normalized = encoding.replace("-", "").replace("_", "").lower()
+        merged.setdefault("PYTHONIOENCODING", encoding)
+        if normalized in {"utf8", "utf8sig"}:
+            merged.setdefault("PYTHONUTF8", "1")
+        return merged
 
     def _resolve_timeout(self, timeout: float) -> float:
         """Resolve an operation bound: explicit > config timeout_s > 60s.
@@ -63,13 +84,41 @@ class StdioClient(McpClient):
         try:
             # server_path should be StdioServerParameters for stdio client
             valid_handlers = {"strict", "ignore", "replace"}
-            handler = self._params.get('encoding_error_handler', 'strict')
-            if handler not in valid_handlers:
-                handler = 'strict'
+            default_handler = "replace" if sys.platform == "win32" else "strict"
+            raw_handler = self._params.get('encoding_error_handler', default_handler)
+            if not isinstance(raw_handler, str) or raw_handler not in valid_handlers:
+                logger.warning(
+                    f"Invalid stdio encoding_error_handler {raw_handler!r}; "
+                    f"falling back to {default_handler!r}"
+                )
+                handler = default_handler
+            else:
+                handler = raw_handler
+            raw_encoding = self._params.get('encoding')
+            if raw_encoding is None or raw_encoding == '':
+                encoding = 'utf-8'
+            elif not isinstance(raw_encoding, str):
+                logger.warning(
+                    f"Invalid stdio encoding {raw_encoding!r}; falling back to 'utf-8'"
+                )
+                encoding = 'utf-8'
+            else:
+                encoding = raw_encoding
+                try:
+                    codecs.lookup(encoding)
+                except LookupError:
+                    logger.warning(
+                        f"Unknown stdio encoding {encoding!r}; falling back to 'utf-8'"
+                    )
+                    encoding = 'utf-8'
+            env = self._params.get('env')
+            if sys.platform == "win32":
+                env = self._windows_stdio_env(env, encoding)
             params = StdioServerParameters(command=self._params.get('command'),
                                            args=self._params.get('args'),
-                                           env=self._params.get('env'),
+                                           env=env,
                                            cwd=self._params.get('cwd'),
+                                           encoding=encoding,
                                            encoding_error_handler=handler
                                            )
 
