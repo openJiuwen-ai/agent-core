@@ -113,6 +113,7 @@ class TestAppendAndRecover:
         await first.open()
         await second.open()
         await first.append("agent", "a1", "step", {"i": 0, "writer": "first"})
+        second._recovered = True  # second's open() saw an empty remote: no auto re-recovery
         # second still believes the tail seq is 0: the conditional append must fail
         # and the cursor must not advance (a same-offset write with different
         # content cannot be absorbed by idempotent confirmation)
@@ -166,6 +167,50 @@ class TestAppendAndRecover:
         await engine.close()
 
 
+class TestCloseAndReuse:
+    """After close(), the next use re-opens and recovers (cursor + projection baseline)."""
+
+    async def test_append_after_close_recovers_cursor(self, mock_server):
+        engine = await make_engine(mock_server)
+        await engine.open()
+        await engine.append("agent", "a1", "step", {"i": 0})
+        await engine.close()
+
+        appended = await engine.append("agent", "a1", "step", {"i": 1})
+        assert appended.seq == 1
+        rows = mock_server.server_rows(remote_session_id("s1"))
+        assert [r["seq"] for r in rows] == [1, 2]
+        await engine.close()
+
+    async def test_open_and_append_after_close(self, mock_server):
+        engine = await make_engine(mock_server)
+        await engine.open()
+        await engine.append("agent", "a1", "step", {"i": 0})
+        await engine.close()
+
+        await engine.open()
+        appended = await engine.append("agent", "a1", "step", {"i": 1})
+        assert appended.seq == 1
+        assert engine.next_seq == 2
+        rows = mock_server.server_rows(remote_session_id("s1"))
+        assert len(rows) == 2
+        await engine.close()
+
+    async def test_close_then_append_same_payload_writes_new_frame(self, mock_server):
+        engine = await make_engine(mock_server)
+        await engine.open()
+        await engine.append("agent", "a1", "step", {"i": 0})
+        await engine.close()
+
+        # Recovery moves next_seq past the committed row, so the same payload is
+        # a new frame at seq=1 — not an idempotent confirmation of the old row.
+        appended = await engine.append("agent", "a1", "step", {"i": 0})
+        assert appended.seq == 1
+        rows = mock_server.server_rows(remote_session_id("s1"))
+        assert len(rows) == 2
+        await engine.close()
+
+
 class TestRotation:
     async def test_snapshot_rotation_resets_counters_and_replays(self, mock_server):
         engine = await make_engine(mock_server, max_segment_events=2)
@@ -214,6 +259,8 @@ class TestIdempotency:
         await engine._client.add_messages(
             rid, [row], prev_seq=0, key=idempotency_key(rid, 0), timestamp_ms=1787588000000
         )
+        engine._next_seq = 0
+        engine._recovered = True  # external commit happened after recovery; replay at the same offset
         # The engine appends at the same offset: the server returns the idempotent
         # receipt instead of 409 -> receipt validation passes
         appended = await engine.append("agent", "a1", "step", {"i": 0})
@@ -256,6 +303,28 @@ async def test_react_propagates_remote_save_failure():
     session.save_agent_step.side_effect = AgentArtsEngineError("remote unavailable")
     with pytest.raises(AgentArtsEngineError, match="remote unavailable"):
         await ReActAgent._save_agent_step(None, session, 0, "q")
+
+
+async def test_react_propagates_remote_end_failure():
+    from unittest.mock import AsyncMock
+
+    from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
+
+    session = AsyncMock()
+    session.end_agent_steps.side_effect = AgentArtsEngineError("remote unavailable")
+    with pytest.raises(AgentArtsEngineError, match="remote unavailable"):
+        await ReActAgent._end_agent_steps(None, session, interrupted=False)
+
+
+async def test_react_end_non_fatal_failure_only_warns():
+    from unittest.mock import AsyncMock
+
+    from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
+
+    session = AsyncMock()
+    session.end_agent_steps.side_effect = RuntimeError("non-fatal backend hiccup")
+    # Non-fatal failures keep the old behavior: swallowed into a warning, no raise.
+    await ReActAgent._end_agent_steps(None, session, interrupted=False)
 
 
 class TestExtractionWiring:

@@ -120,6 +120,7 @@ class AgentArtsSessionEngine:
         self._projection_state: dict[tuple[str, str], dict] = {}
         self._async_lock = asyncio.Lock()
         self._opened = False
+        self._recovered = False
         self._next_seq = 0
         self._bytes_since_snapshot = 0
         self._events_since_snapshot = 0
@@ -173,10 +174,20 @@ class AgentArtsSessionEngine:
             ) from exc
         self._opened = True
 
+    async def _ensure_ready_locked(self) -> None:
+        """Open the remote session and, after a close/reopen, reload the cursor
+        and projection baseline from the remote (mirrors ``_ensure_ready_locked``
+        of :class:`SingleSessionJsonlEngine`).
+        """
+        await self._open_locked()
+        if not self._recovered:
+            await self._recover_locked()
+
     async def close(self) -> None:
-        """Discard in-memory cursors (the remote has no handles); the next use re-opens and recovers."""
+        """Discard in-memory cursors and the recovery mark; the next use re-opens and recovers."""
         async with self._async_lock:
             self._opened = False
+            self._recovered = False
             self._next_seq = 0
             self._bytes_since_snapshot = 0
             self._events_since_snapshot = 0
@@ -191,7 +202,7 @@ class AgentArtsSessionEngine:
         receipt mismatch).
         """
         async with self._async_lock:
-            await self._open_locked()
+            await self._ensure_ready_locked()
             envelope = build_envelope(self._next_seq, self._clock(), ns, entity_id, op, payload)
             await self._append_envelope_locked(envelope)
             return envelope
@@ -204,7 +215,7 @@ class AgentArtsSessionEngine:
     async def rotate_with_snapshot(self, snapshot_builder: Callable[[], dict]):
         """Append one ``snapshot`` frame as the new baseline; returns ``None`` (no archive files on the remote)."""
         async with self._async_lock:
-            await self._open_locked()
+            await self._ensure_ready_locked()
             payload = snapshot_builder()
             envelope = build_envelope(
                 self._next_seq, self._clock(), SNAPSHOT_NS, SNAPSHOT_ENTITY_ID, SNAPSHOT_OP, payload
@@ -381,4 +392,5 @@ class AgentArtsSessionEngine:
             len(records),
             self._next_seq,
         )
+        self._recovered = True
         return RecoverResult(records=records, truncated=False, from_archive=False, source_path=None)
