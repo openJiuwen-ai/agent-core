@@ -299,6 +299,19 @@ class TestSentenceSplitter:
             assert len(chunks) == 1
             assert chunks[0][0] == long_sentence
 
+    @staticmethod
+    @pytest.mark.parametrize(
+        "overlap, remaining",
+        [
+            (0, ["five six."]),
+            (2, ["three four five six."]),
+            (3, ["two three four five", "three four five six."]),
+        ],
+    )
+    def test_long_windows_stop_at_last_token(overlap, remaining):
+        splitter = SentenceSplitter(_mock_encode, 4, overlap, lan="en", tokenizer_dec=_mock_decode)
+        assert splitter.split_text("One two three four five six.") == ["One two three four", *remaining]
+
     @classmethod
     def test_split_long_segment_respects_overlap_step(cls, mock_tokenizer):
         """Sub-windows use step chunk_size - chunk_overlap."""
