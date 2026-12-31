@@ -9,22 +9,22 @@ import pytest
 
 from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.context_engine.context.session_memory_manager import SessionMemoryConfig, SessionMemoryManager
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.retriever import (
+from openjiuwen.core.context_engine.processor.compressor.recall.retriever import (
     recall_compressed_context,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_agent import (
+from openjiuwen.core.context_engine.processor.compressor.session_memory_agent import (
     SessionMemoryAbilityManager,
     SessionMemoryAgent,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.session_memory_compressor import (
     SessionMemoryCompressor,
     SessionMemoryCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+from openjiuwen.core.context_engine.processor.compressor.support.compression_executor import (
     CompressionExecutor,
     CompressionRequest,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.support.forked_agent import ForkedAgent
+from openjiuwen.core.context_engine.processor.compressor.support.forked_agent import ForkedAgent
 from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,

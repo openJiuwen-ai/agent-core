@@ -8,7 +8,7 @@ import pytest
 
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.context_engine.processor import forked
-from openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.round_level_compressor import (
     RoundLevelCompressor,
     RoundLevelCompressorConfig,
 )
@@ -41,11 +41,11 @@ def test_round_compressor_never_splits_tool_group_at_compression_boundary(tool_c
 
 @pytest.mark.asyncio
 async def test_native_add_processing_preserves_partial_multi_tool_group_and_repair() -> None:
-    from openjiuwen.core.context_engine.processor.forked.compressor.current_round_compressor import (
+    from openjiuwen.core.context_engine.processor.compressor.current_round_compressor import (
         CurrentRoundCompressorConfig,
     )
-    from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import DialogueCompressorConfig
-    from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
+    from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import DialogueCompressorConfig
+    from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import (
         MessageSummaryOffloaderConfig,
     )
     forked.activate()

@@ -14,10 +14,10 @@ from openjiuwen.core.context_engine.context.session_memory_manager import Sessio
 from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.session_memory_compressor import (
     SessionMemoryCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressorConfig as ForkedDialogueCompressorConfig,
 )
 from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
@@ -220,7 +220,7 @@ async def test_init_preset_defaults(tmp_path: Path):
     # MessageSummaryOffloader tests (forked, ratio-based, no model field)
     off = procs.get("MessageSummaryOffloader")
     assert off is not None
-    assert type(off).__module__ == ("openjiuwen.core.context_engine.processor.forked.offloader.message_offloader")
+    assert type(off).__module__ == ("openjiuwen.core.context_engine.processor.offloader.message_summary_offloader")
     assert "large_message_threshold" not in type(off).model_fields
     assert "tokens_threshold" not in type(off).model_fields
     assert "model" not in type(off).model_fields
@@ -238,7 +238,7 @@ async def test_init_preset_defaults(tmp_path: Path):
     # DialogueCompressor tests (forked)
     comp = procs.get("DialogueCompressor")
     assert comp is not None
-    assert type(comp).__module__ == ("openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor")
+    assert type(comp).__module__ == ("openjiuwen.core.context_engine.processor.compressor.dialogue_compressor")
     assert "tokens_threshold" not in type(comp).model_fields
     assert "messages_to_keep" not in type(comp).model_fields
     assert comp.trigger_context_ratio == 0.8
@@ -250,7 +250,7 @@ async def test_init_preset_defaults(tmp_path: Path):
     curr = procs.get("CurrentRoundCompressor")
     assert curr is not None
     assert type(curr).__module__ == (
-        "openjiuwen.core.context_engine.processor.forked.compressor.current_round_compressor"
+        "openjiuwen.core.context_engine.processor.compressor.current_round_compressor"
     )
     assert curr.trigger_context_ratio == 0.8
     assert curr.min_target_context_ratio == 0.1
@@ -261,7 +261,7 @@ async def test_init_preset_defaults(tmp_path: Path):
     round_lvl = procs.get("RoundLevelCompressor")
     assert round_lvl is not None
     assert type(round_lvl).__module__ == (
-        "openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor"
+        "openjiuwen.core.context_engine.processor.compressor.round_level_compressor"
     )
     assert round_lvl.trigger_context_ratio == 0.8
     assert round_lvl.keep_recent_messages == 4
@@ -329,7 +329,7 @@ async def test_init_logs_processor_config_module_paths(tmp_path: Path):
     message = next(message for message in messages if message.startswith("context processors initialized:"))
     assert (
         "MessageSummaryOffloader="
-        "openjiuwen.core.context_engine.processor.forked.offloader.message_offloader."
+        "openjiuwen.core.context_engine.processor.offloader.message_summary_offloader."
         "MessageSummaryOffloaderConfig"
     ) in message
     assert (
@@ -574,30 +574,30 @@ async def test_fix_incomplete_tool_context_with_broken_arguments(tmp_path: Path)
 def test_merge_config_with_overrides():
     """_merge_config_with_overrides should merge dict overrides into base config."""
     base = DialogueCompressorConfig(
-        messages_threshold=10,
-        tokens_threshold=50000,
-        messages_to_keep=5,
+        trigger_context_ratio=0.8,
+        min_target_context_ratio=0.1,
+        use_streaming=False,
     )
     # Override some fields
-    overrides = {"messages_threshold": 20, "compression_target_tokens": 2000}
+    overrides = {"trigger_context_ratio": 0.7, "enable_compression_dump": True}
     result = ContextProcessorRail._merge_config_with_overrides(base, overrides)
 
-    assert result.messages_threshold == 20
-    assert result.tokens_threshold == 50000  # unchanged
-    assert result.messages_to_keep == 5  # unchanged
-    assert result.compression_target_tokens == 2000
+    assert result.trigger_context_ratio == 0.7
+    assert result.min_target_context_ratio == 0.1  # unchanged
+    assert result.use_streaming is False  # unchanged
+    assert result.enable_compression_dump is True
 
     # Empty overrides should return base config
     result2 = ContextProcessorRail._merge_config_with_overrides(base, {})
-    assert result2.messages_threshold == 10
-    assert result2.messages_to_keep == 5
+    assert result2.trigger_context_ratio == 0.8
+    assert result2.min_target_context_ratio == 0.1
 
 
 def test_merge_config_with_overrides_none():
     """_merge_config_with_overrides should return base when overrides is None."""
-    base = DialogueCompressorConfig(messages_threshold=10)
+    base = DialogueCompressorConfig(trigger_context_ratio=0.75)
     result = ContextProcessorRail._merge_config_with_overrides(base, None)
-    assert result.messages_threshold == 10
+    assert result.trigger_context_ratio == 0.75
 
 
 def test_merge_keeps_openai_account_model_client_unset_auth_mode():
@@ -653,11 +653,11 @@ def test_merge_nested_dict_keeps_nested_model_type():
 def test_merge_processors_replace_existing():
     """_merge_processors should replace existing processor configs."""
     base = [
-        ("DialogueCompressor", DialogueCompressorConfig(messages_threshold=10)),
-        ("CurrentRoundCompressor", DialogueCompressorConfig(tokens_threshold=50000)),
+        ("DialogueCompressor", DialogueCompressorConfig(trigger_context_ratio=0.8)),
+        ("CurrentRoundCompressor", DialogueCompressorConfig(min_target_context_ratio=0.2)),
     ]
     overrides = [
-        ("DialogueCompressor", DialogueCompressorConfig(messages_threshold=99)),
+        ("DialogueCompressor", DialogueCompressorConfig(trigger_context_ratio=0.65)),
     ]
     result = ContextProcessorRail._merge_processors(base, overrides)
 
@@ -665,16 +665,16 @@ def test_merge_processors_replace_existing():
     assert "DialogueCompressor" in keys
     assert "CurrentRoundCompressor" in keys
     dialogue_cfg = dict(result)["DialogueCompressor"]
-    assert dialogue_cfg.messages_threshold == 99
+    assert dialogue_cfg.trigger_context_ratio == 0.65
 
 
 def test_merge_processors_add_new():
     """_merge_processors should add new processors from overrides."""
     base = [
-        ("DialogueCompressor", DialogueCompressorConfig(messages_threshold=10)),
+        ("DialogueCompressor", DialogueCompressorConfig(trigger_context_ratio=0.8)),
     ]
     overrides = [
-        ("CustomProcessor", DialogueCompressorConfig(messages_threshold=50)),
+        ("CustomProcessor", DialogueCompressorConfig(trigger_context_ratio=0.7)),
     ]
     result = ContextProcessorRail._merge_processors(base, overrides)
 
@@ -686,16 +686,16 @@ def test_merge_processors_add_new():
 def test_merge_processors_with_dict_override():
     """_merge_processors should support dict overrides for existing processors."""
     base = [
-        ("DialogueCompressor", DialogueCompressorConfig(messages_threshold=10, tokens_threshold=50000)),
+        ("DialogueCompressor", DialogueCompressorConfig(trigger_context_ratio=0.8, min_target_context_ratio=0.2)),
     ]
     overrides = [
-        ("DialogueCompressor", {"messages_threshold": 25}),
+        ("DialogueCompressor", {"trigger_context_ratio": 0.6}),
     ]
     result = ContextProcessorRail._merge_processors(base, overrides)
 
     cfg = dict(result)["DialogueCompressor"]
-    assert cfg.messages_threshold == 25
-    assert cfg.tokens_threshold == 50000  # unchanged
+    assert cfg.trigger_context_ratio == 0.6
+    assert cfg.min_target_context_ratio == 0.2  # unchanged
 
 
 def test_merge_processors_dict_override_new_processor_error():

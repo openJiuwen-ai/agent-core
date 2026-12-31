@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressor,
     DialogueCompressorConfig,
 )

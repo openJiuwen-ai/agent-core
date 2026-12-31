@@ -15,11 +15,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressor,
     DialogueCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+from openjiuwen.core.context_engine.processor.compressor.support.compression_executor import (
     CompressionExecutor,
     CompressionRequest,
 )

@@ -1,11 +1,3 @@
-from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
-    CompressionExecutor,
-    CompressionResult,
-)
-from openjiuwen.core.context_engine.processor.forked.compressor.support.forked_agent import ForkedAgent
-
-__all__ = [
-    "CompressionExecutor",
-    "CompressionResult",
-    "ForkedAgent",
-]
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Backward-compatibility package for legacy ``processor.forked.compressor.support.*`` imports."""

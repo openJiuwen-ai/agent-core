@@ -3,17 +3,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.context_engine.base import ModelContext
+from openjiuwen.core.context_engine.content_sanitize import sanitize_content_for_text
+from openjiuwen.core.context_engine.context.context_utils import ContextUtils
 from openjiuwen.core.context_engine.context.session_memory_manager import (
     group_completed_api_rounds as group_completed_api_round_ranges,
 )
+from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig
+from openjiuwen.core.context_engine.usage.context_tokens import (
+    count_messages_tokens as _shared_count_messages_tokens,
+)
+from openjiuwen.core.context_engine.usage.context_tokens import (
+    count_usage_tokens_with_tail as _shared_count_usage_tokens_with_tail,
+)
+from openjiuwen.core.context_engine.usage.context_tokens import (
+    estimate_content_tokens as _shared_estimate_content_tokens,
+)
 from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage, ToolMessage, UserMessage
-
 
 STATE_REINJECTION_MARKER = "[STATE_REINJECTION]"
 TEAM_STATE_LABEL = "TEAM_STATE"
@@ -22,13 +35,27 @@ TEAM_POLICY_LABEL = "TEAM_POLICY"
 TEAM_TOOL_CALL_NAMES = {"send_message", "view_task", "claim_task", "member_complete_task"}
 TEAM_MESSAGE_TOOL_CALL_NAMES = {"send_message"}
 TEAM_POLICY_TOOL_CALL_NAME = "build_team"
-# Opening tag of the in-history policy block a framework-built team's leader
-# receives instead of a ``build_team`` result (agent_teams F_122). The block
-# rides the first input, so it is found inside a user message rather than at
-# its very start.
 TEAM_POLICY_BLOCK_TAG = "<team-policy>"
-# Lead lines of a successful result; see BuildTeamTool.render_for_llm.
 TEAM_POLICY_RESULT_PREFIXES = ("Team created", "Existing team taken over")
+
+# Prefixes marking user-role messages that carry internal state rather than
+# real user input; such messages must not be treated as genuine user turns.
+INTERNAL_USER_PREFIXES = (
+    "<system-reminder>",
+    "<memory_block_current>",
+    "<memory_block_dialogue>",
+    "<memory_block_round>",
+    "<memory_block_session>",
+    "<recovered_context>",
+    "[STATE_REINJECTION]",
+)
+
+_TOOL_RESULT_HINT_FIELDS: dict[str, tuple[str, str]] = {
+    "glob": ("count", "matches"),
+    "grep": ("count", "hits"),
+    "edit_file": ("replacements", "replacements"),
+    "write_file": ("bytes_written", "bytes_written"),
+}
 
 
 @dataclass(frozen=True)
@@ -60,24 +87,11 @@ class FullCompactStateReinjector:
         return tuple(self._builders)
 
 
-def build_plan_reinjected_content(
-    processor: Any,
-    *,
-    context: Any,
-    messages: List[BaseMessage],
-    messages_to_keep: List[BaseMessage],
-) -> str:
-    _ = processor, context, messages, messages_to_keep
-    return ""
-
-
 def build_team_collaboration_reinjected_messages(messages: List[BaseMessage]) -> List[UserMessage]:
     state_lines = ["Task-board observations and updates recovered from compressed dialogue:"]
     message_lines = ["Member messages recovered from compressed dialogue:"]
     for message in messages:
-        if _is_state_reinjection_message(message):
-            continue
-        if not isinstance(message, AssistantMessage):
+        if _is_state_reinjection_message(message) or not isinstance(message, AssistantMessage):
             continue
         for tool_call in getattr(message, "tool_calls", None) or []:
             tool_name = getattr(tool_call, "name", "") or ""
@@ -99,23 +113,11 @@ def build_team_collaboration_reinjected_messages(messages: List[BaseMessage]) ->
         sections.append(f"[{TEAM_MESSAGES_LABEL}]\n" + "\n".join(message_lines))
     if not sections:
         return []
-    return [
-        UserMessage(
-            content=(
-                f"{STATE_REINJECTION_MARKER}\n"
-                + "\n\n".join(sections)
-            )
-        )
-    ]
+    return [UserMessage(content=f"{STATE_REINJECTION_MARKER}\n" + "\n\n".join(sections))]
 
 
 def holds_team_policy(messages: List[BaseMessage]) -> bool:
-    """Whether a transcript carries the leader's collaboration policy.
-
-    True for a successful ``build_team`` result, or for the block
-    :func:`build_team_policy_reinjected_messages` leaves behind once compaction
-    has removed that result. A refused or failed call does not count.
-    """
+    """Whether a transcript carries the leader's collaboration policy."""
     for message in messages:
         if isinstance(message, UserMessage):
             if f"[{TEAM_POLICY_LABEL}]" in str(message.content):
@@ -139,44 +141,7 @@ def build_team_policy_reinjected_messages(
     messages: List[BaseMessage],
     messages_to_keep: List[BaseMessage],
 ) -> List[UserMessage]:
-    """Re-inject the team leader's collaboration policy verbatim after a compact.
-
-    A team leader receives its collaboration policy — role, workflow, dispatch
-    conventions, lifecycle, HITT contract, inbound-tag notice — as the result of
-    its ``build_team`` call rather than in the system prompt, so that it reads
-    only the variant its own team runs. That makes the policy an ordinary
-    history message, and an ordinary history message is exactly what full
-    compaction summarizes away. Summarized, a behavioural contract stops being
-    a contract: "the leader was told how to hand off work" is not something the
-    leader can follow.
-
-    So it is restored verbatim rather than summarized, and **not truncated** —
-    returning messages instead of a string is what keeps it clear of
-    ``state_snapshot_max_chars``, on the same grounds the skill-round builder
-    does it: a half policy is a policy with the second half silently deleted.
-
-    A leader of a framework-built team never calls ``build_team``: its policy
-    arrived as a ``<team-policy>`` block folded into its first input (F_122).
-    That block is located the same way — the newest user message carrying the
-    tag — and restored whole. The two forms never coexist in one
-    conversation, so the tool-call form is tried first and the block form only
-    when no ``build_team`` call exists.
-
-    Nothing is re-injected when the policy is already surviving in
-    ``messages_to_keep``, or when this conversation never built a team (every
-    non-leader agent, which is most of them).
-
-    Args:
-        processor: The owning ``FullCompactProcessor`` (unused; the policy is
-            reproduced whole, so none of its truncation helpers apply).
-        context: The model context (unused; the policy is read off the
-            transcript, not off session state).
-        messages: The full message list being compacted.
-        messages_to_keep: The recent messages preserved verbatim.
-
-    Returns:
-        A single-element list carrying the policy, or ``[]``.
-    """
+    """Re-inject the team leader's collaboration policy verbatim after a compact."""
     _ = processor, context
     keep_signatures = {message_signature(message) for message in messages_to_keep}
     for message in reversed(messages):
@@ -192,15 +157,12 @@ def build_team_policy_reinjected_messages(
                 return []
             return [_team_policy_reinjection(result_text)]
     block_text = _find_team_policy_block(messages)
-    if not block_text:
-        return []
-    if _policy_already_kept(block_text, keep_signatures):
+    if not block_text or _policy_already_kept(block_text, keep_signatures):
         return []
     return [_team_policy_reinjection(block_text)]
 
 
 def _team_policy_reinjection(policy_text: str) -> UserMessage:
-    """Wrap a recovered policy text as the re-injected user message."""
     return UserMessage(
         content=(
             f"{STATE_REINJECTION_MARKER}\n[{TEAM_POLICY_LABEL}]\n"
@@ -211,15 +173,6 @@ def _team_policy_reinjection(policy_text: str) -> UserMessage:
 
 
 def _find_team_policy_block(messages: List[BaseMessage]) -> str:
-    """Return the ``<team-policy>`` block of the newest user message carrying one.
-
-    The block rides a first input alongside other team blocks and the user's
-    own text, so the whole message is not the policy: only the element itself
-    is returned, from its opening tag to its closing tag. A message carrying
-    the opening tag without the closing one is skipped. An already re-injected
-    copy is skipped as well (it starts with the reinjection marker), so a
-    second compaction does not recover a recovery.
-    """
     closing_tag = "</team-policy>"
     for message in reversed(messages):
         if not isinstance(message, UserMessage):
@@ -233,12 +186,11 @@ def _find_team_policy_block(messages: List[BaseMessage]) -> str:
         end = text.find(closing_tag, start)
         if end < 0:
             continue
-        return text[start:end + len(closing_tag)]
+        return text[start : end + len(closing_tag)]
     return ""
 
 
 def _policy_already_kept(result_text: str, keep_signatures: set[str]) -> bool:
-    """Whether the preserved recent messages already carry the policy text."""
     return any(result_text in signature for signature in keep_signatures)
 
 
@@ -248,12 +200,8 @@ def _is_state_reinjection_message(message: BaseMessage) -> bool:
 
 def _render_team_tool_call_line(tool_call: Any, result_text: str) -> str:
     tool_name = getattr(tool_call, "name", "") or ""
-    arguments_text = getattr(tool_call, "arguments", "") or ""
-    args = parse_tool_arguments(arguments_text)
-
-    action_desc = _describe_team_tool_action(tool_name, args)
-    line = f"- {action_desc} [{tool_name}]".rstrip()
-
+    args = parse_tool_arguments(getattr(tool_call, "arguments", "") or "")
+    line = f"- {_describe_team_tool_action(tool_name, args)} [{tool_name}]".rstrip()
     result_text = (result_text or "").strip()
     if result_text:
         compacted = " ".join(part.strip() for part in result_text.splitlines() if part.strip())
@@ -304,9 +252,7 @@ def _describe_team_tool_action(tool_name: str, args: Dict[str, Any]) -> str:
         task_id = args.get("task_id") or "?"
         note = str(args.get("note") or "").strip()
         note_short = (note[:80] + "...") if len(note) > 80 else note
-        if note_short:
-            return f"完成自己负责的任务 #{task_id}，备注：{note_short}"
-        return f"完成自己负责的任务 #{task_id}"
+        return f"完成自己负责的任务 #{task_id}，备注：{note_short}" if note_short else f"完成自己负责的任务 #{task_id}"
 
     return f"调用 {tool_name}"
 
@@ -337,30 +283,17 @@ def build_skill_reinjected_content(
             break
 
     selected_rounds.reverse()
-    reinjected_messages: List[UserMessage] = []
-    for round_messages in selected_rounds:
-        serialized_round = "\n".join(
-            f"role={message.role}, content={message_to_text(message)}" for message in round_messages
-        )
-        reinjected_messages.append(
-            UserMessage(
-                content=(
-                    f"{processor.state_marker}\n[SKILLS]\n{processor.truncate_state_text(serialized_round)}"
+    return [
+        UserMessage(
+            content=(
+                f"{processor.state_marker}\n[SKILLS]\n"
+                + processor.truncate_state_text(
+                    "\n".join(f"role={msg.role}, content={message_to_text(msg)}" for msg in round_messages)
                 )
             )
         )
-    return reinjected_messages
-
-
-def build_file_reinjected_content(
-    processor: Any,
-    *,
-    context: Any,
-    messages: List[BaseMessage],
-    messages_to_keep: List[BaseMessage],
-) -> str:
-    _ = processor, context, messages, messages_to_keep
-    return ""
+        for round_messages in selected_rounds
+    ]
 
 
 def build_task_status_reinjected_content(
@@ -372,20 +305,19 @@ def build_task_status_reinjected_content(
 ) -> str:
     _ = messages, messages_to_keep
     session_state = context.get_session_ref().get_state()
+    task_state = session_state.get("task_state")
+    if not isinstance(task_state, dict):
+        task_state = {}
     try:
-        iteration = int(session_state.get("task_state", {}).get("iteration") or 0)
+        iteration = int(task_state.get("iteration") or 0)
     except Exception:
         iteration = 0
     try:
-        pending_follow_ups = list(session_state.get("task_state", {}).get("pending_follow_ups") or [])
+        pending_follow_ups = list(task_state.get("pending_follow_ups") or [])
     except Exception:
         pending_follow_ups = []
 
-    stop_condition_state = (
-        session_state.get("task_state", {}).get("stop_condition_state", {})
-        if isinstance(session_state.get("task_state", {}), dict)
-        else None
-    )
+    stop_condition_state = task_state.get("stop_condition_state")
     stop_reason = stop_condition_state.get("stop_reason") if isinstance(stop_condition_state, dict) else None
 
     if not iteration and not pending_follow_ups and not stop_reason:
@@ -410,7 +342,6 @@ def build_plan_mode_reinjected_content(
 ) -> str:
     _ = messages, messages_to_keep
     session_state = context.get_session_ref().get_state()
-
     try:
         plan_mode = session_state.get("plan_mode", {})
     except Exception:
@@ -418,17 +349,13 @@ def build_plan_mode_reinjected_content(
     if not isinstance(plan_mode, dict):
         return ""
 
-    mode = plan_mode.get("mode", "auto")
-    pre_plan_mode = plan_mode.get("pre_plan_mode", "")
-    plan_slug = plan_mode.get("plan_slug", "")
-
     lines = [
         "Current plan-mode status for this session:",
-        f"- Active mode: {mode}.",
+        f"- Active mode: {plan_mode.get('mode', 'auto')}.",
     ]
-    if pre_plan_mode:
+    if pre_plan_mode := plan_mode.get("pre_plan_mode", ""):
         lines.append(f"- Previous mode before entering plan mode: {pre_plan_mode}.")
-    if plan_slug:
+    if plan_slug := plan_mode.get("plan_slug", ""):
         lines.append(f"- Active plan identifier: {plan_slug}.")
     return processor.truncate_state_text("\n".join(lines))
 
@@ -436,18 +363,7 @@ def build_plan_mode_reinjected_content(
 def is_skill_file_path(file_path: str) -> bool:
     if not file_path:
         return False
-    normalized = file_path.replace("\\", "/").lower()
-    return normalized.endswith("/skill.md") or normalized.endswith("skill.md")
-
-
-def extract_skill_name_from_path(file_path: str) -> str:
-    if not file_path:
-        return ""
-    normalized = file_path.replace("\\", "/").rstrip("/")
-    parts = normalized.split("/")
-    if len(parts) >= 2 and parts[-1].lower() == "skill.md":
-        return parts[-2]
-    return ""
+    return file_path.replace("\\", "/").lower().endswith(("/skill.md", "skill.md"))
 
 
 def round_contains_skill_read(messages: List[BaseMessage]) -> bool:
@@ -455,12 +371,10 @@ def round_contains_skill_read(messages: List[BaseMessage]) -> bool:
         if not isinstance(message, AssistantMessage):
             continue
         for tool_call in getattr(message, "tool_calls", None) or []:
-            tool_name = getattr(tool_call, "name", "") or ""
-            if tool_name != "read_file":
+            if (getattr(tool_call, "name", "") or "") != "read_file":
                 continue
             arguments_text = getattr(tool_call, "arguments", "") or ""
-            parsed_arguments = parse_tool_arguments(arguments_text)
-            file_path = extract_argument_value(parsed_arguments, arguments_text, ("file_path",))
+            file_path = extract_argument_value(parse_tool_arguments(arguments_text), arguments_text, ("file_path",))
             if is_skill_file_path(file_path):
                 return True
     return False
@@ -471,60 +385,12 @@ def group_completed_api_rounds(messages: List[BaseMessage]) -> List[List[BaseMes
 
 
 def message_signature(message: BaseMessage) -> str:
-    tool_call_ids = []
-    if isinstance(message, AssistantMessage):
-        tool_call_ids = [
-            getattr(tool_call, "id", "") or "" for tool_call in (getattr(message, "tool_calls", None) or [])
-        ]
-    raw = f"{message.role}|{message_to_text(message)}|{'|'.join(tool_call_ids)}"
-    return raw
-
-
-def extract_skill_file_content(processor: Any, result_text: str) -> str:
-    if not result_text:
-        return ""
-
-    content_match = re.search(
-        r'"content"\s*:\s*"(?P<content>(?:[^"\\]|\\.)*)"',
-        result_text,
-        re.DOTALL,
+    tool_call_ids = (
+        [getattr(tool_call, "id", "") or "" for tool_call in (getattr(message, "tool_calls", None) or [])]
+        if isinstance(message, AssistantMessage)
+        else []
     )
-    content = ""
-    if content_match:
-        raw_content = content_match.group("content")
-        try:
-            content = json.loads(f'"{raw_content}"')
-        except Exception:
-            content = raw_content.replace('\\"', '"').replace("\\n", "\n")
-    else:
-        content = result_text
-
-    content = content.strip()
-    if not content:
-        return ""
-    return processor.truncate_state_text(content)
-
-
-def describe_tool_call(tool_name: str, arguments_text: str) -> str:
-    parsed_arguments = parse_tool_arguments(arguments_text)
-    if tool_name == "read_file":
-        file_path = extract_argument_value(parsed_arguments, arguments_text, ("file_path",))
-        return f"read_file path={file_path or '[unknown]'}"
-    if tool_name == "write_file":
-        file_path = extract_argument_value(parsed_arguments, arguments_text, ("file_path",))
-        return f"write_file path={file_path or '[unknown]'}"
-    if tool_name == "edit_file":
-        file_path = extract_argument_value(parsed_arguments, arguments_text, ("file_path",))
-        return f"edit_file path={file_path or '[unknown]'}"
-    if tool_name == "glob":
-        pattern = extract_argument_value(parsed_arguments, arguments_text, ("pattern",))
-        path = extract_argument_value(parsed_arguments, arguments_text, ("path",))
-        return f"glob pattern={pattern or '[unknown]'} path={path or '.'}"
-    if tool_name == "grep":
-        pattern = extract_argument_value(parsed_arguments, arguments_text, ("pattern",))
-        path = extract_argument_value(parsed_arguments, arguments_text, ("path", "file_path"))
-        return f"grep pattern={pattern or '[unknown]'} path={path or '[unknown]'}"
-    return f"{tool_name} args={arguments_text}"
+    return f"{message.role}|{message_to_text(message)}|{'|'.join(tool_call_ids)}"
 
 
 def parse_tool_arguments(arguments_text: str) -> Dict[str, Any]:
@@ -570,9 +436,7 @@ def extract_tool_result_hint(
     result_text: str,
     allowed_tool_names: List[str],
 ) -> str:
-    if not result_text:
-        return ""
-    if tool_name not in set(allowed_tool_names):
+    if not result_text or tool_name not in set(allowed_tool_names):
         return ""
     if tool_name == "read_file":
         file_path_match = re.search(r'"file_path"\s*:\s*"([^"]+)"', result_text)
@@ -583,33 +447,17 @@ def extract_tool_result_hint(
         if line_count_match:
             parts.append(f"lines={line_count_match.group(1)}")
         return " ".join(parts)
-    if tool_name == "glob":
-        count_match = re.search(r'"count"\s*:\s*(\d+)', result_text)
-        if count_match:
-            return f"matches={count_match.group(1)}"
-    if tool_name == "grep":
-        count_match = re.search(r'"count"\s*:\s*(\d+)', result_text)
-        if count_match:
-            return f"hits={count_match.group(1)}"
-    if tool_name == "edit_file":
-        replacements_match = re.search(r'"replacements"\s*:\s*(\d+)', result_text)
-        if replacements_match:
-            return f"replacements={replacements_match.group(1)}"
-    if tool_name == "write_file":
-        bytes_match = re.search(r'"bytes_written"\s*:\s*(\d+)', result_text)
-        if bytes_match:
-            return f"bytes_written={bytes_match.group(1)}"
+    field_spec = _TOOL_RESULT_HINT_FIELDS.get(tool_name)
+    if field_spec is not None:
+        json_key, label = field_spec
+        match = re.search(rf'"{json_key}"\s*:\s*(\d+)', result_text)
+        if match:
+            return f"{label}={match.group(1)}"
     return ""
 
 
 def message_to_text(message: BaseMessage) -> str:
-    content = getattr(message, "content", "")
-    if isinstance(content, str):
-        return content
-    try:
-        return json.dumps(content, ensure_ascii=False)
-    except TypeError:
-        return str(content)
+    return sanitize_content_for_text(getattr(message, "content", ""))
 
 
 def is_summary_message(message: BaseMessage, summary_marker: str) -> bool:
@@ -628,36 +476,178 @@ def collect_summary_indices(messages: List[BaseMessage], summary_marker: str) ->
 
 def estimate_content_tokens(content: Any) -> int:
     """Approximate token count when no token counter is available."""
-    if isinstance(content, str):
-        return len(content) // 3
-    try:
-        return len(json.dumps(content, ensure_ascii=False)) // 3
-    except TypeError:
-        return len(str(content)) // 3
+    return _shared_estimate_content_tokens(content)
 
 
-def count_messages_tokens(messages: List[BaseMessage], token_counter, processor_type: str = "") -> int:
+def count_messages_tokens(
+    messages: List[BaseMessage],
+    token_counter: Any,
+    processor_type: str = "",
+    *,
+    usage_aware: bool = False,
+) -> int:
     """Count tokens with tokenizer-first strategy and character fallback."""
-    if not messages:
-        return 0
-    if token_counter is not None:
-        try:
-            return token_counter.count_messages(messages)
-        except Exception as exc:  # pragma: no cover - defensive fallback
-            prefix = f"[{processor_type}] " if processor_type else ""
-            logger.warning(f"{prefix}token_counter failed, fallback to char-based estimate: {exc}")
-    return sum(estimate_content_tokens(getattr(message, "content", "")) for message in messages)
+    return _shared_count_messages_tokens(
+        messages,
+        token_counter,
+        processor_type,
+        usage_aware=usage_aware,
+    )
+
+
+def count_usage_tokens_with_tail(messages: List[BaseMessage]) -> Optional[int]:
+    """Return a valid model-reported usage baseline plus its appended tail."""
+    return _shared_count_usage_tokens_with_tail(messages)
+
+
+def resolve_context_max(context: ModelContext, model_name: str | None = None) -> int:
+    """Resolve the token capacity used by context processor ratio thresholds."""
+    return ContextUtils.resolve_context_max(
+        model_name=model_name or getattr(context, "_model_name", None),
+        fallback_context_window_tokens=getattr(context, "_context_window_tokens", None),
+        model_context_window_tokens=getattr(context, "_model_context_window_tokens", None),
+    )
+
+
+def resolve_ratio_token_threshold(context_max: int, ratio: float) -> int:
+    """Convert a context-capacity ratio to a positive token threshold."""
+    return max(int(context_max * ratio), 1)
+
+
+def build_head_tail_truncated_text(
+    text: str,
+    kept_chars: int,
+    *,
+    head_ratio: float = 0.2,
+    marker: str = "...[TRUNCATED]...",
+) -> str:
+    if kept_chars <= 0:
+        return marker
+    head_chars = max(int(kept_chars * head_ratio), 0)
+    tail_chars = max(kept_chars - head_chars, 0)
+    head = text[:head_chars]
+    tail = text[-tail_chars:] if tail_chars > 0 else ""
+    if head and tail:
+        return f"{head}\n{marker}\n{tail}"
+    return head or tail or marker
+
+
+def truncate_state_text(text: str, max_chars: int) -> str:
+    """Truncate long state text head/tail-wise with a truncation marker."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head = text[: max_chars // 2]
+    tail_start = -max(max_chars - len(head), 0)
+    tail = text[tail_start:]
+    return f"{head}\n...[STATE_REINJECTION_TRUNCATED]...\n{tail}"
+
+
+def get_session_state_for_reinjection(context: Any) -> dict[str, Any]:
+    """Best-effort read of the session state dict for state reinjection."""
+    if context is None or not hasattr(context, "get_session_ref"):
+        return {}
+    try:
+        session = context.get_session_ref()
+    except Exception:
+        return {}
+    if session is None or not hasattr(session, "get_state"):
+        return {}
+    try:
+        state = session.get_state()
+    except Exception:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def get_workspace_root_for_reinjection(context: Any) -> str | None:
+    """Best-effort resolve of the workspace root for state reinjection."""
+    if context is None or not hasattr(context, "workspace_dir"):
+        return None
+    try:
+        workspace_root = context.workspace_dir()
+    except Exception:
+        return None
+    return workspace_root or None
+
+
+def build_compressor_reinjected_state_message(
+    *,
+    source_messages: List[BaseMessage],
+    messages_to_keep: List[BaseMessage],
+    context: Any,
+    config: Any,
+    builder_names: List[str] | None,
+    session_state: dict[str, Any] | None = None,
+) -> UserMessage | None:
+    """Assemble a single reinjected-state user message for a compressor."""
+    from openjiuwen.core.context_engine.processor.compressor.reinjection import (
+        ReinjectContext,
+        build_single_reinjected_state_message,
+    )
+
+    ctx = ReinjectContext(
+        session_state=session_state if session_state is not None else get_session_state_for_reinjection(context),
+        source_messages=source_messages,
+        messages_to_keep=messages_to_keep,
+        workspace_root=get_workspace_root_for_reinjection(context),
+        config=config,
+        state_marker=STATE_REINJECTION_MARKER,
+        truncate=lambda text: truncate_state_text(
+            text,
+            int(getattr(config, "reinject_max_chars_per_section", 12000) or 12000),
+        ),
+        context=context,
+    )
+    return build_single_reinjected_state_message(ctx, builder_names=builder_names)
+
+
+async def archive_compressed_messages_best_effort(
+    *,
+    context: ModelContext,
+    processor_type: str,
+    original_messages: list[BaseMessage],
+    messages_to_compress: list[BaseMessage],
+    preceding_messages: list[BaseMessage],
+) -> Any | None:
+    """Best-effort archive of messages replaced by compression for later recall."""
+    get_recall_config = getattr(context, "compression_recall_config", None)
+    recall_config = get_recall_config() if callable(get_recall_config) else None
+    if not isinstance(recall_config, CompressionRecallConfig) or not recall_config.enabled:
+        return None
+    if not messages_to_compress:
+        return None
+    from openjiuwen.core.context_engine.processor.compressor.recall import archive_compression_messages
+
+    try:
+        return await asyncio.to_thread(
+            archive_compression_messages,
+            context=context,
+            processor_type=processor_type,
+            original_messages=original_messages,
+            messages_to_compress=messages_to_compress,
+            preceding_messages=preceding_messages,
+            chunk_size_tokens=recall_config.chunk_size_tokens,
+            chunk_overlap_tokens=recall_config.chunk_overlap_tokens,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[%s] compression recall archive failed; continuing without a recall marker: %s",
+            processor_type,
+            exc,
+            exc_info=True,
+        )
+        return None
 
 
 def find_last_completed_api_round_end_idx(
-        messages: List[BaseMessage],
-        start_idx: int,
-        end_idx: int,
+    messages: List[BaseMessage],
+    start_idx: int,
+    end_idx: int,
 ) -> int:
     """Return absolute end index for the last complete API round in the selected range."""
     if end_idx < start_idx:
         return end_idx
-    candidate_messages = messages[start_idx:end_idx + 1]
+    candidate_messages = messages[start_idx : end_idx + 1]
     completed_rounds = group_completed_api_round_ranges(candidate_messages)
     if not completed_rounds:
         return start_idx - 1
@@ -666,9 +656,9 @@ def find_last_completed_api_round_end_idx(
 
 
 def iter_summary_merge_ranges(
-        messages: List[BaseMessage],
-        summary_marker: str,
-        min_blocks: int,
+    messages: List[BaseMessage],
+    summary_marker: str,
+    min_blocks: int,
 ) -> List[Tuple[int, int]]:
     """Return contiguous summary-message ranges eligible for second-stage merge."""
     ranges: List[Tuple[int, int]] = []
@@ -687,8 +677,7 @@ def iter_summary_merge_ranges(
             start_idx = None
             previous_idx = None
 
-    if start_idx is not None and previous_idx is not None:
-        if previous_idx - start_idx + 1 >= min_blocks:
-            ranges.append((start_idx, previous_idx))
+    if start_idx is not None and previous_idx is not None and previous_idx - start_idx + 1 >= min_blocks:
+        ranges.append((start_idx, previous_idx))
 
     return ranges

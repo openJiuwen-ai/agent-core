@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import os
-import uuid
 from typing import Any, Dict, List, Literal, Tuple
 
 from pydantic import BaseModel, Field
@@ -161,12 +159,11 @@ class ToolResultBudgetProcessor(MessageOffloader):
         end_idx: int,
         context: ModelContext,
     ) -> int:
-        size = 0
-        for idx in range(start_idx, end_idx + 1):
-            msg = messages[idx]
-            if isinstance(msg, ToolMessage):
-                size += self._message_size(msg, context)
-        return size
+        return sum(
+            self._message_size(messages[idx], context)
+            for idx in range(start_idx, end_idx + 1)
+            if isinstance(messages[idx], ToolMessage)
+        )
 
     def _message_size(self, message: ToolMessage, context: ModelContext) -> int:
         token_counter = context.token_counter()
@@ -174,14 +171,12 @@ class ToolResultBudgetProcessor(MessageOffloader):
             try:
                 return token_counter.count_messages([message])
             except Exception:
-                return self._estimate_size(getattr(message, "content", ""))
-        return self._estimate_size(getattr(message, "content", ""))
+                return ContextUtils.estimate_tokens(getattr(message, "content", ""))
+        return ContextUtils.estimate_tokens(getattr(message, "content", ""))
 
     @staticmethod
     def _estimate_size(content: Any) -> int:
-        from openjiuwen.core.context_engine.context.context_utils import ContextUtils as _ContextUtils
-
-        return _ContextUtils.estimate_tokens(content)
+        return ContextUtils.estimate_tokens(content)
 
     async def _shrink_round_to_budget(
         self,
@@ -191,7 +186,6 @@ class ToolResultBudgetProcessor(MessageOffloader):
     ) -> Tuple[bool, List[int]]:
         start_idx, end_idx = round_range
         modified_indices: List[int] = []
-        changed = False
 
         while self._round_tool_result_size(messages, start_idx, end_idx, context) > self.config.tokens_threshold:
             candidates = self._collect_round_candidates(messages, start_idx, end_idx, context)
@@ -199,12 +193,10 @@ class ToolResultBudgetProcessor(MessageOffloader):
                 break
             candidates.sort(key=lambda item: item[1], reverse=True)
             target_idx, _ = candidates[0]
-            offloaded = await self._offload_tool_message(messages[target_idx], context)
-            messages[target_idx] = offloaded
+            messages[target_idx] = await self._offload_tool_message(messages[target_idx], context)
             modified_indices.append(target_idx)
-            changed = True
 
-        return changed, modified_indices
+        return bool(modified_indices), modified_indices
 
     def _collect_round_candidates(
         self,
@@ -251,16 +243,16 @@ class ToolResultBudgetProcessor(MessageOffloader):
     def _is_already_offloaded(message: ToolMessage) -> bool:
         return isinstance(message, OffloadToolMessage)
 
-    def _new_offload_handle_and_path(self, context: ModelContext) -> tuple[str, str | None]:
-        offload_handle = uuid.uuid4().hex
-        session_id = context.session_id()
-        workspace_dir = context.workspace_dir()
-        file_prefix = self.config.offload_file_prefix or self.processor_type()
-        file_name = f"{file_prefix}_{offload_handle}.json"
-        if workspace_dir:
-            offload_path = os.path.join(workspace_dir, "context", f"{session_id}_context", "offload", file_name)
-            return offload_handle, offload_path
-        return offload_handle, None
+    def _new_offload_handle_and_path(
+        self,
+        context: ModelContext,
+        *,
+        file_prefix: str | None = None,
+    ) -> tuple[str, str | None]:
+        return super()._new_offload_handle_and_path(
+            context,
+            file_prefix=file_prefix or self.config.offload_file_prefix or self.processor_type(),
+        )
 
     async def _offload_tool_message(
         self,

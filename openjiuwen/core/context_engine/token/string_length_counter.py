@@ -5,12 +5,11 @@
 
 from __future__ import annotations
 
-import json
 from typing import List
 
 from openjiuwen.core.context_engine.content_sanitize import sanitize_content_for_text
 from openjiuwen.core.context_engine.token.base import TokenCounter
-from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage
+from openjiuwen.core.foundation.llm import BaseMessage
 from openjiuwen.core.foundation.tool import ToolInfo
 
 
@@ -29,29 +28,10 @@ class StringLengthCounter(TokenCounter):
         return len(str(text)) // 3
 
     def count_messages(self, messages: List[BaseMessage], *, model: str = "", **kwargs) -> int:
-        if not messages:
-            return 0
-        total = 0
-        for message in messages:
-            content = self._content_text(message.content)
-            total += self.count(f"<|start|>{message.role}\n{content}<|end|>")
-            if isinstance(message, AssistantMessage) and message.tool_calls:
-                total += self.count(json.dumps([call.model_dump() for call in message.tool_calls], ensure_ascii=False))
-        return total + 3
+        return self._count_messages_default(messages, content_formatter=self._content_text, model=model, **kwargs)
 
     def count_tools(self, tools: List[ToolInfo], *, model: str = "", **kwargs) -> int:
-        if not tools:
-            return 0
-        total = 0
-        for index, tool in enumerate(tools):
-            function_obj = {
-                "name": tool.name,
-                "description": tool.description or "",
-                "parameters": tool.parameters,
-            }
-            json_str = json.dumps(function_obj, ensure_ascii=False, separators=(",", ":"))
-            total += self.count(f"<|start|>functions.{tool.name}:{index}\n{json_str}<|end|>")
-        return total + 3
+        return self._count_tools_default(tools, model=model, **kwargs)
 
     @staticmethod
     def _content_text(content: object) -> str:

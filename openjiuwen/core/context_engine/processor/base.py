@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
+import asyncio
 import json
 import os
 import uuid
@@ -21,6 +22,12 @@ _OFFLOAD_MESSAGE_HANDLE: str = "[[OFFLOAD: handle={handle}, type={type}]]"
 _OFFLOAD_MESSAGE_HANDLE_WITH_PATH: str = "[[OFFLOAD: handle={handle}, type={type}, path={path}]]"
 
 
+def _write_text_file_sync(file_path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    with open(file_path, "w", encoding="utf-8") as file:
+        file.write(content)
+
+
 class MetaContextProcessor(type):
     def __new__(msc, name, bases, attrs, **kwargs):
         attrs[_PROCESSOR_TYPE_ATTR] = name
@@ -35,6 +42,10 @@ class ContextEvent(BaseModel):
 
 
 class ContextProcessor(metaclass=MetaContextProcessor):
+    _OFFLOAD_HANDLE_TEMPLATE: str = _OFFLOAD_MESSAGE_HANDLE
+    _OFFLOAD_HANDLE_WITH_PATH_TEMPLATE: str = _OFFLOAD_MESSAGE_HANDLE_WITH_PATH
+    _FALLBACK_TO_MEMORY_ON_WRITE_FAILURE: bool = True
+    _ABSOLUTE_FALLBACK_OFFLOAD_PATH: bool = False
     """
     Abstract base class for all context-processing plug-ins.
 
@@ -349,52 +360,53 @@ class ContextProcessor(metaclass=MetaContextProcessor):
             offload_path: str = None,
             **kwargs
     ) -> Optional[BaseMessage]:
-        if not messages:
+        if not messages or context is None:
             return None
 
         if not offload_handle:
             offload_handle = uuid.uuid4().hex
 
-        if context is not None:
-            if offload_type == "in_memory":
+        if offload_type == "in_memory":
+            return self._offload_messages_to_memory(
+                role, content, messages, context, offload_handle, **kwargs
+            )
+        if offload_type == "filesystem":
+            session_id = context.session_id()
+            workspace_dir = context.workspace_dir()
+            if not offload_path:
+                offload_path = self._generate_offload_path(workspace_dir, session_id, offload_handle)
+            sys_operation = kwargs.get("sys_operation")
+            write_success = await self._write_offload_to_file(
+                session_id=session_id,
+                offload_handle=offload_handle,
+                offload_path=offload_path,
+                messages=messages,
+                sys_operation=sys_operation,
+            )
+            if not write_success:
+                if not self._FALLBACK_TO_MEMORY_ON_WRITE_FAILURE:
+                    return None
                 return self._offload_messages_to_memory(
                     role, content, messages, context, offload_handle, **kwargs
                 )
-            elif offload_type == "filesystem":
-                session_id = context.session_id()
-                workspace_dir = context.workspace_dir()
-                # 生成 offload_path
-                if not offload_path:
-                    offload_path = self._generate_offload_path(workspace_dir, session_id, offload_handle)
-                # 写入原始内容到文件，失败时 fallback 到 in_memory
-                sys_operation = kwargs.get("sys_operation")
-                write_success = await self._write_offload_to_file(
-                    session_id=session_id,
-                    offload_handle=offload_handle,
-                    offload_path=offload_path,
-                    messages=messages,
-                    sys_operation=sys_operation,
-                )
-                if not write_success:
-                    return self._offload_messages_to_memory(
-                        role, content, messages, context, offload_handle, **kwargs
-                    )
-                return await self._offload_messages_to_filesystem(
-                    role, content, offload_handle, offload_path, session_id=session_id, **kwargs
-                )
+            return await self._offload_messages_to_filesystem(
+                role, content, offload_handle, offload_path, session_id=session_id, **kwargs
+            )
         return None
 
-    @staticmethod
-    def _generate_offload_path(workspace_dir: str, session_id: str, offload_handle: str) -> str:
+    @classmethod
+    def _generate_offload_path(cls, workspace_dir: str, session_id: str, offload_handle: str) -> str:
         """生成 offload 文件路径"""
         if workspace_dir:
             return os.path.join(
                 workspace_dir, "context", session_id + "_context", "offload", offload_handle + ".json"
             )
-        return os.path.join("memory", "offloads", session_id, offload_handle + ".json")
+        fallback = os.path.join("memory", "offloads", session_id, offload_handle + ".json")
+        return os.path.abspath(fallback) if cls._ABSOLUTE_FALLBACK_OFFLOAD_PATH else fallback
 
-    @staticmethod
+    @classmethod
     def _offload_messages_to_memory(
+            cls,
             role: str,
             content: str,
             messages: List[BaseMessage],
@@ -402,10 +414,10 @@ class ContextProcessor(metaclass=MetaContextProcessor):
             offload_handle: str = None,
             **kwargs
     ) -> Optional[BaseMessage]:
-        content = content + _OFFLOAD_MESSAGE_HANDLE.format(handle=offload_handle, type="in_memory")
+        offload_handle = offload_handle or uuid.uuid4().hex
+        content = content + cls._OFFLOAD_HANDLE_TEMPLATE.format(handle=offload_handle, type="in_memory")
         if hasattr(context, "offload_messages"):
             context.offload_messages(offload_handle, messages)
-            offload_handle = offload_handle if offload_handle else uuid.uuid4().hex
             return create_offload_message(
                 role=role,
                 content=content,
@@ -415,8 +427,9 @@ class ContextProcessor(metaclass=MetaContextProcessor):
             )
         return None
 
-    @staticmethod
+    @classmethod
     async def _offload_messages_to_filesystem(
+            cls,
             role: str,
             content: str,
             offload_handle: str = None,
@@ -424,16 +437,16 @@ class ContextProcessor(metaclass=MetaContextProcessor):
             session_id: str = None,
             **kwargs
     ) -> Optional[BaseMessage]:
+        _ = session_id
         if offload_path:
-            content = content + _OFFLOAD_MESSAGE_HANDLE_WITH_PATH.format(
+            content = content + cls._OFFLOAD_HANDLE_WITH_PATH_TEMPLATE.format(
                 handle=offload_handle, type="filesystem", path=offload_path
             )
         else:
-            content = content + _OFFLOAD_MESSAGE_HANDLE.format(
+            content = content + cls._OFFLOAD_HANDLE_TEMPLATE.format(
                 handle=offload_handle, type="filesystem"
             )
 
-        # 如果有原始内容需要写入文件
         return create_offload_message(
             role=role,
             content=content,
@@ -459,10 +472,7 @@ class ContextProcessor(metaclass=MetaContextProcessor):
         Returns:
             bool: True if file was written successfully, False if failed.
         """
-        if offload_path:
-            file_path = offload_path
-        else:
-            file_path = f"memory/offloads/{session_id}/{offload_handle}.json"
+        file_path = offload_path or f"memory/offloads/{session_id}/{offload_handle}.json"
 
         message_data = {
             "offload_handle": offload_handle,
@@ -473,9 +483,7 @@ class ContextProcessor(metaclass=MetaContextProcessor):
             if sys_operation is None:
                 if not os.path.isabs(file_path):
                     return False
-                os.makedirs(os.path.dirname(file_path), exist_ok=True)
-                with open(file_path, "w", encoding="utf-8") as file:
-                    file.write(content_json)
+                await asyncio.to_thread(_write_text_file_sync, file_path, content_json)
                 return True
             await sys_operation.fs().write_file(file_path, content_json)
             return True
@@ -487,7 +495,4 @@ class ContextProcessor(metaclass=MetaContextProcessor):
         if not messages:
             return False
         completed_rounds = group_completed_api_rounds(messages)
-        if not completed_rounds:
-            return False
-        last_end = completed_rounds[-1][1]
-        return last_end == len(messages)
+        return bool(completed_rounds and completed_rounds[-1][1] == len(messages))

@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from datetime import datetime, timezone
 import hashlib
 import json
+from collections.abc import Iterable
+from datetime import datetime, timezone
 from typing import Any, Callable, MutableMapping
 
 from openjiuwen.core.context_engine.base import ContextWindow
@@ -18,8 +18,8 @@ from openjiuwen.core.context_engine.usage.models import (
     ContextPartUsage,
     ContextUsageMeasurement,
     ContextUsageSnapshot,
-    ContextWindowUsage,
     ContextWindowTokenReport,
+    ContextWindowUsage,
 )
 
 

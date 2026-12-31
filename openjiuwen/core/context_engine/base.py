@@ -2,13 +2,16 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 from abc import ABC, abstractmethod
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
+
 from pydantic import BaseModel, Field
 
+from openjiuwen.core.context_engine.token.base import TokenCounter
 from openjiuwen.core.foundation.llm import BaseMessage
 from openjiuwen.core.foundation.tool import ToolInfo
-from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig, ContextEngineConfig
-from openjiuwen.core.context_engine.token.base import TokenCounter
+
+if TYPE_CHECKING:
+    from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig, ContextEngineConfig
 
 
 class ContextWindowChange(BaseModel):
@@ -175,7 +178,6 @@ class ModelContext(ABC):
         ContextWindow
             A window object containing the constructed message list and metadata.
         """
-        pass
 
     def detect_context_window_change(
             self,
@@ -250,8 +252,10 @@ class ModelContext(ABC):
         """
         raise NotImplementedError("context usage reports are not supported by this ModelContext")
 
-    def compression_recall_config(self) -> CompressionRecallConfig:
+    def compression_recall_config(self) -> "CompressionRecallConfig":
         """Return the context-wide compression recall configuration."""
+        from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig
+
         return CompressionRecallConfig()
 
     def last_context_window_access_at(self) -> float | None:

@@ -15,7 +15,6 @@ from openjiuwen.core.context_engine.token.tokenizer_spec import (
     TokenizerSpec,
 )
 
-
 _HUGGINGFACE_ENDPOINT = "https://hf-mirror.com"
 _HUGGINGFACE_TIMEOUT = 10.0
 

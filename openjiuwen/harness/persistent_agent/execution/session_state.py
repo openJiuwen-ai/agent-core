@@ -664,14 +664,14 @@ def tidy_window(messages: list, ending: ExecutionEnding, execution_id: str) -> l
     return kept
 
 
-# Processors that write the offload buffer. ToolResultBudgetProcessor and MessageSummaryOffloader
-# derive from MessageOffloader; the forked MessageSummaryOffloader does not and replaces the core one
-# under the same type name. Classes are named by path: importing them would register them again.
+# Processors that write the offload buffer. ToolResultBudgetProcessor derives from
+# MessageOffloader; MessageSummaryOffloader inherits directly from ContextProcessor.
+# Classes are named by path: importing them would register them again.
 _OFFLOADER_TYPES = frozenset({"MessageOffloader", "MessageSummaryOffloader", "ToolResultBudgetProcessor"})
 _OFFLOADER_CLASSES = frozenset(
     {
         "openjiuwen.core.context_engine.processor.offloader.message_offloader.MessageOffloader",
-        "openjiuwen.core.context_engine.processor.forked.offloader.message_offloader.MessageSummaryOffloader",
+        "openjiuwen.core.context_engine.processor.offloader.message_summary_offloader.MessageSummaryOffloader",
     }
 )
 

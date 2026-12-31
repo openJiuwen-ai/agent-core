@@ -9,13 +9,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig
-from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
+from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import (
     MessageSummaryOffloaderConfig,
 )
 from openjiuwen.core.context_engine.schema.messages import OffloadMixin
 from openjiuwen.core.foundation.llm import AssistantMessage, ToolCall, ToolMessage, UserMessage
-
-pytestmark = pytest.mark.usefixtures("refactored_context_processors")
 
 
 async def create_context(

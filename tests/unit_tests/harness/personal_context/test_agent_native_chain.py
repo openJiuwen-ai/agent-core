@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig
-from openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor import RoundLevelCompressor
+from openjiuwen.core.context_engine.processor.compressor.round_level_compressor import RoundLevelCompressor
 from openjiuwen.core.foundation.llm import AssistantMessage, ModelClientConfig, ModelRequestConfig, ToolCall, ToolMessage, UserMessage
 from openjiuwen.harness.personal_context import agent_support
 

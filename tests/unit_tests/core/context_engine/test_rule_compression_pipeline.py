@@ -1,13 +1,13 @@
 import json
 from pathlib import Path
 
-from openjiuwen.core.context_engine.processor.forked.offloader.rule_compression.compressors.search_results_compressor import (
+from openjiuwen.core.context_engine.processor.offloader.rule_compression.compressors.search_results_compressor import (
     SearchResultsCompressor,
 )
-from openjiuwen.core.context_engine.processor.forked.offloader.rule_compression.pipeline import (
+from openjiuwen.core.context_engine.processor.offloader.rule_compression.pipeline import (
     RuleCompressionPipeline,
 )
-from openjiuwen.core.context_engine.processor.forked.offloader.rule_compression.types import (
+from openjiuwen.core.context_engine.processor.offloader.rule_compression.types import (
     ContentType,
     RuleCompressionResult,
     RuleContext,

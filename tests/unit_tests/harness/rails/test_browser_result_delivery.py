@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
+from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import (
     MessageSummaryOffloader, MessageSummaryOffloaderConfig,
 )
 from openjiuwen.core.foundation.llm import AssistantMessage, ToolMessage

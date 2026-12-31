@@ -16,7 +16,7 @@ from typing import Any, List, Sequence
 
 from pydantic import BaseModel
 
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.bm25 import (
+from openjiuwen.core.context_engine.processor.compressor.recall.bm25 import (
     BM25Index,
 )
 from openjiuwen.core.foundation.tool import ToolInfo

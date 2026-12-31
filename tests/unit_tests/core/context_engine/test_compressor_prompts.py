@@ -1,16 +1,16 @@
 # coding: utf-8
 
-from openjiuwen.core.context_engine.processor.forked.compressor.current_round_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.current_round_compressor import (
     CurrentRoundCompressor,
     CurrentRoundCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressor,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.round_level_compressor import (
     RoundLevelCompressor,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.prompts.prompts import (
+from openjiuwen.core.context_engine.processor.compressor.prompts.prompts import (
     CURRENT_COMPACT_PROMPT,
     DIALOGUE_COMPACT_PROMPT,
     ROUND_COMPACT_PROMPT,

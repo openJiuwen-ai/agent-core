@@ -6,13 +6,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from openjiuwen.core.context_engine import CompressionRecallConfig, ContextEngineConfig
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.archive import (
+from openjiuwen.core.context_engine.processor.compressor.recall.archive import (
     archive_compression_messages,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.session_memory_compressor import (
     SessionMemoryCompressorConfig,
 )
 from openjiuwen.core.foundation.llm import AssistantMessage, UserMessage

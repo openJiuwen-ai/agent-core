@@ -12,7 +12,7 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig, ContextWindow, ModelContext
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
-from openjiuwen.core.context_engine.processor.forked.compressor.support.util import (
+from openjiuwen.core.context_engine.processor.compressor.util import (
     count_usage_tokens_with_tail,
 )
 from openjiuwen.core.foundation.llm import (

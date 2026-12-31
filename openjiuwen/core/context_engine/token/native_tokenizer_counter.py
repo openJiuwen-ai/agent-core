@@ -11,7 +11,7 @@ from typing import List
 
 from openjiuwen.core.context_engine.content_sanitize import sanitize_content_for_text, sanitize_value_for_text
 from openjiuwen.core.context_engine.token.base import TokenCounter
-from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage
+from openjiuwen.core.foundation.llm import BaseMessage
 from openjiuwen.core.foundation.tool import ToolInfo
 
 
@@ -48,36 +48,10 @@ class NativeTokenizerCounter(TokenCounter):
         return len(self._tokenizer.encode(str(text)).ids)
 
     def count_messages(self, messages: List[BaseMessage], *, model: str = "", **kwargs) -> int:
-        if not messages:
-            return 0
-        total = 0
-        for message in messages:
-            content = self.content_text(message.content)
-            piece = f"<|start|>{message.role}\n{content}<|end|>"
-            total += self.count(piece, model=model, **kwargs)
-            if isinstance(message, AssistantMessage) and message.tool_calls:
-                total += self.count(
-                    json.dumps([call.model_dump() for call in message.tool_calls], ensure_ascii=False),
-                    model=model,
-                    **kwargs,
-                )
-        return total + 3
+        return self._count_messages_default(messages, content_formatter=self.content_text, model=model, **kwargs)
 
     def count_tools(self, tools: List[ToolInfo], *, model: str = "", **kwargs) -> int:
-        if not tools:
-            return 0
-        total = 0
-        for index, tool in enumerate(tools):
-            function_obj = {
-                "name": tool.name,
-                "description": tool.description or "",
-                "parameters": tool.parameters,
-            }
-            piece = f"<|start|>functions.{tool.name}:{index}\n"
-            piece += json.dumps(function_obj, ensure_ascii=False, separators=(",", ":"))
-            piece += "<|end|>"
-            total += self.count(piece, model=model, **kwargs)
-        return total + 3
+        return self._count_tools_default(tools, model=model, **kwargs)
 
     @staticmethod
     def content_text(content: object) -> str:

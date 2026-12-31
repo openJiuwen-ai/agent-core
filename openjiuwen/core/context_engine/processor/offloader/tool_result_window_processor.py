@@ -16,7 +16,6 @@ from openjiuwen.core.context_engine.processor.offloader.tool_result_budget_proce
 )
 from openjiuwen.core.foundation.llm import BaseMessage, ToolMessage
 
-
 _WINDOW_MANAGED_METADATA_KEY = "tool_result_window_managed"
 WINDOWED_OUTPUT_TAG = "<windowed-output>"
 WINDOWED_OUTPUT_CLOSING_TAG = "</windowed-output>"

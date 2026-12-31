@@ -1,16 +1,18 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import fnmatch
+import json
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Set
 
 import requests
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.logging import context_engine_logger, logger
 from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.context_engine.content_sanitize import sanitize_content_for_text
 from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage, ToolMessage
@@ -25,6 +27,44 @@ _OPENROUTER_MODEL_CONTEXT_WINDOW_TOKENS_FETCHED_AT = 0.0
 _OPENROUTER_MODEL_CONTEXT_WINDOW_TOKENS_LOCK = threading.Lock()
 _OPENROUTER_PREFETCH_LOCK = threading.Lock()
 _OPENROUTER_PREFETCH_THREAD: Optional[threading.Thread] = None
+
+# Unified provider context-overflow matcher constants (shared by ContextEngine
+# and CompressionExecutor).
+_CONTEXT_OVERFLOW_PHRASES = (
+    "context length",
+    "context window",
+    "maximum context",
+    "max context",
+    "context limit",
+    "too many tokens",
+    "prompt is too long",
+    "prompt too long",
+    "input is too long",
+    "input too long",
+    "request too large",
+    "payload too large",
+    # Alibaba Cloud Bailian (DashScope) OpenAI-compatible endpoint:
+    # "Range of input length should be [1, 1000000]".
+    "range of input length",
+)
+_CONTEXT_OVERFLOW_FIELDS = (
+    "message",
+    "body",
+    "details",
+    "error",
+    "errors",
+    "response",
+    "code",
+    "type",
+    "param",
+    "status_code",
+    "status",
+    "text",
+    "content",
+    "cause",
+    "__cause__",
+    "__context__",
+)
 
 MODEL_DEFAULT_CONTEXT_WINDOW_TOKENS: Dict[str, int] = {
     # GLM
@@ -393,10 +433,6 @@ class ContextUtils:
         while first_non_tool < len(messages) and isinstance(messages[first_non_tool], ToolMessage):
             first_non_tool += 1
 
-        if first_non_tool == len(messages):
-            context_window.context_messages = []
-            return
-
         if first_non_tool > 0:
             context_window.context_messages = messages[first_non_tool:]
 
@@ -419,20 +455,14 @@ class ContextUtils:
             return fallback_context_window_tokens
 
         if isinstance(model_name, str) and model_name:
-            value = ContextUtils._get_positive_int_by_model_name(model_context_window_tokens, model_name)
-            if value is not None:
-                return value
-
-            builtin = ContextUtils._get_positive_int_by_model_name(MODEL_DEFAULT_CONTEXT_WINDOW_TOKENS, model_name)
-            if builtin is not None:
-                return builtin
-
-            openrouter = ContextUtils._get_positive_int_by_model_name(
+            for mapping in (
+                model_context_window_tokens,
+                MODEL_DEFAULT_CONTEXT_WINDOW_TOKENS,
                 _OPENROUTER_MODEL_CONTEXT_WINDOW_TOKENS,
-                model_name,
-            )
-            if openrouter is not None:
-                return openrouter
+            ):
+                value = ContextUtils._get_positive_int_by_model_name(mapping, model_name)
+                if value is not None:
+                    return value
 
         return DEFAULT_CONTEXT_MAX_TOKENS
 
@@ -587,29 +617,185 @@ class ContextUtils:
         return target_round[0]
 
     @staticmethod
+    def _get_field(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    @staticmethod
     def tool_call_matches_id(tool_call: Any, tool_call_id: str) -> bool:
         """Check if a tool_call object matches a given tool_call_id."""
-        if isinstance(tool_call, dict):
-            return tool_call.get("id") == tool_call_id
-        return getattr(tool_call, "id", None) == tool_call_id
+        return ContextUtils._get_field(tool_call, "id") == tool_call_id
 
     @staticmethod
     def extract_tool_name(tool_call: Any) -> Optional[str]:
         """Extract the tool name from a tool_call object (dict or object)."""
-        if isinstance(tool_call, dict):
-            function = tool_call.get("function")
-            if isinstance(function, dict):
-                function_name = function.get("name")
-                if isinstance(function_name, str) and function_name:
-                    return function_name
-            name = tool_call.get("name")
-            return name if isinstance(name, str) and name else None
-        function = getattr(tool_call, "function", None)
-        function_name = getattr(function, "name", None) if function is not None else None
-        if isinstance(function_name, str) and function_name:
-            return function_name
-        name = getattr(tool_call, "name", None)
+        function = ContextUtils._get_field(tool_call, "function")
+        if function is not None:
+            function_name = ContextUtils._get_field(function, "name")
+            if isinstance(function_name, str) and function_name:
+                return function_name
+        name = ContextUtils._get_field(tool_call, "name")
         return name if isinstance(name, str) and name else None
+
+    @staticmethod
+    def extract_tool_arguments(tool_call: Any) -> Any:
+        """Extract raw arguments value (dict, str, or None) from a tool_call."""
+        function = ContextUtils._get_field(tool_call, "function")
+        if function is not None:
+            arguments = ContextUtils._get_field(function, "arguments")
+            if arguments is not None:
+                return arguments
+        return ContextUtils._get_field(tool_call, "arguments")
+
+    @staticmethod
+    def extract_tool_args(tool_call: Any) -> Dict[str, Any]:
+        """Extract parsed argument dictionary from a tool_call object."""
+        arguments = ContextUtils.extract_tool_arguments(tool_call)
+        if isinstance(arguments, dict):
+            return arguments
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except json.JSONDecodeError:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
+    @staticmethod
+    def is_protected_tool_message(
+        message: BaseMessage,
+        context_messages: List[BaseMessage],
+        protected_tool_names: List[str],
+    ) -> bool:
+        """Check whether a ToolMessage matches a protected ``tool`` or ``tool:glob`` rule."""
+        if not isinstance(message, ToolMessage):
+            return False
+        tool_call = ContextUtils.resolve_tool_call_from_message(message, context_messages)
+        if not tool_call:
+            return False
+        tool_name = ContextUtils.extract_tool_name(tool_call)
+        tool_args = ContextUtils.extract_tool_args(tool_call)
+        for protected in protected_tool_names:
+            if ":" not in protected:
+                if tool_name == protected:
+                    return True
+                continue
+            protected_tool, protected_pattern = protected.split(":", 1)
+            if tool_name == protected_tool and any(
+                isinstance(value, str) and fnmatch.fnmatch(value, protected_pattern)
+                for value in tool_args.values()
+            ):
+                return True
+        return False
+
+    @classmethod
+    def is_context_overflow_error(cls, exception: Optional[BaseException]) -> bool:
+        """Return whether an exception describes an input context overflow.
+
+        Unified matcher shared by ``ContextEngine`` and ``CompressionExecutor``.
+        Checks structured error fields, response text, HTTP 413 status codes,
+        and the Python cause/context chain while ignoring output-token limits,
+        billing/quota, auth, and network errors.
+        """
+        if exception is None:
+            return False
+
+        if cls._extract_http_status_code(exception) == 413:
+            return True
+
+        for value in cls._iter_exception_texts(exception):
+            message = value.casefold().replace("_", " ").replace("-", " ")
+            if any(phrase in message for phrase in _CONTEXT_OVERFLOW_PHRASES):
+                return True
+            if "token limit" in message and not any(term in message for term in ("output", "completion", "response")):
+                return True
+            if "too long" in message and any(term in message for term in ("context", "prompt", "input")):
+                return True
+            if ("exceed" in message or "over limit" in message) and any(
+                term in message for term in ("context", "prompt", "input")
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _extract_http_status_code(exception: BaseException) -> Optional[int]:
+        current: Optional[BaseException] = exception
+        seen: Set[int] = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            candidates = [
+                getattr(current, "status_code", None),
+                getattr(current, "status", None),
+            ]
+            response = getattr(current, "response", None)
+            if response is not None:
+                candidates.append(getattr(response, "status_code", None))
+            for raw in candidates:
+                if isinstance(raw, int):
+                    return raw
+                if isinstance(raw, str) and raw.isdigit():
+                    return int(raw)
+            current = getattr(current, "cause", None) or getattr(current, "__cause__", None)
+        return None
+
+    @classmethod
+    def _iter_exception_texts(
+        cls,
+        value: Any,
+        *,
+        depth: int = 0,
+        seen: Optional[Set[int]] = None,
+    ) -> Iterator[str]:
+        """Yield text from common provider error wrappers without recursion loops."""
+        if value is None or depth > 6:
+            return
+        if seen is None:
+            seen = set()
+
+        if isinstance(value, str):
+            yield value
+            return
+        if isinstance(value, (bytes, bytearray)):
+            yield bytes(value).decode("utf-8", errors="replace")
+            return
+
+        value_id = id(value)
+        if value_id in seen:
+            return
+        seen.add(value_id)
+
+        if isinstance(value, BaseException):
+            try:
+                value_text = str(value)
+            except Exception:
+                value_text = ""
+            if value_text:
+                yield value_text
+            fields = _CONTEXT_OVERFLOW_FIELDS
+        elif isinstance(value, dict):
+            fields = ()
+            for key, nested_value in value.items():
+                yield from cls._iter_exception_texts(key, depth=depth + 1, seen=seen)
+                yield from cls._iter_exception_texts(nested_value, depth=depth + 1, seen=seen)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            fields = ()
+            for nested_value in value:
+                yield from cls._iter_exception_texts(nested_value, depth=depth + 1, seen=seen)
+        else:
+            fields = _CONTEXT_OVERFLOW_FIELDS
+
+        for field in fields:
+            try:
+                nested_value = getattr(value, field, None)
+            except Exception as exc:
+                context_engine_logger.warning(
+                    "Could not read field '%s' while checking the model error. Reason: %s",
+                    field,
+                    exc,
+                )
+                continue
+            if nested_value is None or nested_value is value or callable(nested_value):
+                continue
+            yield from cls._iter_exception_texts(nested_value, depth=depth + 1, seen=seen)
 
     @staticmethod
     def resolve_tool_call_from_message(

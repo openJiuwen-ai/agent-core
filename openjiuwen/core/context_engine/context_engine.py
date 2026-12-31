@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import functools
-from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 
@@ -11,6 +11,7 @@ from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import LogEventType, context_engine_logger
 from openjiuwen.core.context_engine.base import ContextWindow, ModelContext
 from openjiuwen.core.context_engine.compaction import (
+    CompactionCoordinator,
     CompactionDecision,
     CompactionError,
     CompactionHook,
@@ -50,41 +51,6 @@ class ContextEngine:
 
     _PROCESSOR_MAP: Dict[str, type[ContextProcessor]] = dict()
 
-    # Provider-specific error codes are not consistent enough to identify a
-    # context overflow on their own. Keep the detection message-based and
-    # inspect both wrapped exception fields and the exception cause chain.
-    _CONTEXT_OVERFLOW_PHRASES = (
-        "context length",
-        "context window",
-        "maximum context",
-        "context limit",
-        "prompt is too long",
-        "prompt too long",
-        "input is too long",
-        "input too long",
-        # Alibaba Cloud Bailian (DashScope) OpenAI-compatible endpoint:
-        # "Range of input length should be [1, 1000000]".
-        "range of input length",
-    )
-    _CONTEXT_OVERFLOW_FIELDS = (
-        "message",
-        "body",
-        "details",
-        "error",
-        "errors",
-        "response",
-        "code",
-        "type",
-        "param",
-        "status_code",
-        "status",
-        "text",
-        "content",
-        "cause",
-        "__cause__",
-        "__context__",
-    )
-
     def __init__(
         self,
         config: ContextEngineConfig = None,
@@ -95,8 +61,6 @@ class ContextEngine:
         self._workspace = workspace
         self._sys_operation = sys_operation
         self._context_pool: Dict[str, ModelContext] = dict()
-        from openjiuwen.core.context_engine.compaction import CompactionCoordinator
-
         self._compaction = CompactionCoordinator(self)
         self._window_mutators: List[Callable[[ModelContext, ContextWindow], Awaitable[ContextWindow]]] = []
 
@@ -226,23 +190,14 @@ class ContextEngine:
         self._config = self._config.model_copy(update=context_updates)
         token_counter = self._select_token_counter(self._config) if self._context_pool else None
         for context in self._context_pool.values():
-            rebound = False
-            rebind = getattr(context, "rebind_model", None)
-            if callable(rebind):
-                try:
-                    rebound = bool(
-                        rebind(
-                            self._config,
-                            token_counter=token_counter,
-                            model=model,
-                            model_config=model_config,
-                            model_client_config=model_client_config,
-                        )
-                    )
-                except TypeError:
-                    # Keep third-party ModelContext implementations with the
-                    # pre-rebind signature source-compatible.
-                    rebound = bool(rebind(self._config, token_counter=token_counter))
+            rebound = self._invoke_context_rebind(
+                context,
+                self._config,
+                token_counter=token_counter,
+                model=model,
+                model_config=model_config,
+                model_client_config=model_client_config,
+            )
             if not rebound:
                 update_context = getattr(context, "update_model_context", None)
                 if callable(update_context):
@@ -250,6 +205,34 @@ class ContextEngine:
                         model_name=model_name,
                         context_window_tokens=context_window_tokens,
                     )
+
+    @staticmethod
+    def _invoke_context_rebind(
+        context: ModelContext,
+        config: ContextEngineConfig,
+        *,
+        token_counter: TokenCounter = None,
+        model: Any = None,
+        model_config: Any = None,
+        model_client_config: Any = None,
+    ) -> bool:
+        rebind = getattr(context, "rebind_model", None)
+        if not callable(rebind):
+            return False
+        try:
+            return bool(
+                rebind(
+                    config,
+                    token_counter=token_counter,
+                    model=model,
+                    model_config=model_config,
+                    model_client_config=model_client_config,
+                )
+            )
+        except TypeError:
+            # Keep third-party ModelContext implementations with the
+            # pre-rebind signature source-compatible.
+            return bool(rebind(config, token_counter=token_counter))
 
     @_fw.emit_after(ContextEvents.CONTEXT_RETRIEVED, result_key="context")
     async def create_context(
@@ -372,23 +355,15 @@ class ContextEngine:
                 continue
             if normalized_context_id is not None and context.context_id() != normalized_context_id:
                 continue
-            rebind = getattr(context, "rebind_model", None)
-            if not callable(rebind):
-                continue
             try:
-                try:
-                    did_rebind = rebind(
-                        config,
-                        token_counter=token_counter,
-                        model=model,
-                        model_config=model_config,
-                        model_client_config=model_client_config,
-                    )
-                except TypeError:
-                    # Keep third-party ModelContext implementations with the
-                    # pre-rebind signature source-compatible.
-                    did_rebind = rebind(config, token_counter=token_counter)
-                if did_rebind:
+                if self._invoke_context_rebind(
+                    context,
+                    config,
+                    token_counter=token_counter,
+                    model=model,
+                    model_config=model_config,
+                    model_client_config=model_client_config,
+                ):
                     rebound += 1
             except Exception:  # noqa: BLE001 - one custom context must not block switching
                 context_engine_logger.warning(
@@ -559,91 +534,8 @@ class ContextEngine:
 
     @classmethod
     def is_context_overflow_error(cls, exception: Exception) -> bool:
-        """Return whether an exception describes an input context overflow.
-
-        Model clients commonly wrap the provider response several times. The
-        matcher therefore checks structured error fields, response text, and
-        the Python cause/context chain. It intentionally avoids treating a
-        generic quota, authentication, or network error as recoverable.
-        """
-        if exception is None:
-            return False
-
-        for value in cls._iter_exception_texts(exception):
-            message = value.casefold().replace("_", " ").replace("-", " ")
-            if any(phrase in message for phrase in cls._CONTEXT_OVERFLOW_PHRASES):
-                return True
-            if "token limit" in message and not any(term in message for term in ("output", "completion", "response")):
-                return True
-            if "too long" in message and any(term in message for term in ("context", "prompt", "input")):
-                return True
-            if ("exceed" in message or "over limit" in message) and any(
-                term in message for term in ("context", "prompt", "input")
-            ):
-                return True
-        return False
-
-    @classmethod
-    def _iter_exception_texts(
-        cls,
-        value: Any,
-        *,
-        depth: int = 0,
-        seen: Set[int] = None,
-    ) -> Iterator[str]:
-        """Yield text from common provider error wrappers without recursion loops."""
-        if value is None or depth > 6:
-            return
-        if seen is None:
-            seen = set()
-
-        if isinstance(value, str):
-            yield value
-            return
-        if isinstance(value, (bytes, bytearray)):
-            yield bytes(value).decode("utf-8", errors="replace")
-            return
-
-        value_id = id(value)
-        if value_id in seen:
-            return
-        seen.add(value_id)
-
-        if isinstance(value, BaseException):
-            try:
-                value_text = str(value)
-            except Exception:
-                value_text = ""
-            if value_text:
-                yield value_text
-            fields = cls._CONTEXT_OVERFLOW_FIELDS
-        elif isinstance(value, dict):
-            fields = ()
-            for key, nested_value in value.items():
-                yield from cls._iter_exception_texts(key, depth=depth + 1, seen=seen)
-                yield from cls._iter_exception_texts(nested_value, depth=depth + 1, seen=seen)
-        elif isinstance(value, (list, tuple, set, frozenset)):
-            fields = ()
-            for nested_value in value:
-                yield from cls._iter_exception_texts(nested_value, depth=depth + 1, seen=seen)
-        else:
-            fields = cls._CONTEXT_OVERFLOW_FIELDS
-
-        for field in fields:
-            try:
-                nested_value = getattr(value, field, None)
-            except Exception as exc:
-                # Reading one field must not abort the context-length check.
-                # An unread streaming response raises when its body is touched.
-                context_engine_logger.warning(
-                    "Could not read field '%s' while checking the model error. Reason: %s",
-                    field,
-                    exc,
-                )
-                continue
-            if nested_value is None or nested_value is value or callable(nested_value):
-                continue
-            yield from cls._iter_exception_texts(nested_value, depth=depth + 1, seen=seen)
+        """Return whether an exception describes an input context overflow."""
+        return ContextUtils.is_context_overflow_error(exception)
 
     def list_context_ids(self, session_id: str) -> list[str]:
         """Return ids of live contexts owned by one session without saving state."""
@@ -751,15 +643,8 @@ class ContextEngine:
             # Partial save: start from the complete persisted mapping so a
             # batch save never erases contexts that are persisted but not
             # loaded in this session (e.g. another sub-agent's context).
-            # Entries actually saved below overwrite their persisted
-            # snapshots; requested-but-not-loaded contexts keep their old
-            # state instead of being dropped.
-            if hasattr(session, "get_state"):
-                existing_states = session.get_state("context")
-            elif hasattr(session, "_inner"):
-                existing_states = getattr(session, "_inner").get_state("context") if session else None
-            else:
-                existing_states = None
+            target = self._resolve_session_target(session, "get_state")
+            existing_states = target.get_state("context") if target is not None else None
             if isinstance(existing_states, dict):
                 states.update(existing_states)
         else:
@@ -847,37 +732,35 @@ class ContextEngine:
         return processor
 
     @staticmethod
-    def _load_state_from_session(context: ModelContext, session: Session, history_messages: List[BaseMessage] = None):
+    def _resolve_session_target(session: Any, method_name: str) -> Any:
         if not session:
-            return
-        states = None
-        if hasattr(session, "get_state"):
-            states = session.get_state("context")
-        elif hasattr(session, "_inner"):
-            states = getattr(session, "_inner").get_state("context") if session else None
+            return None
+        if hasattr(session, method_name):
+            return session
+        inner = getattr(session, "_inner", None)
+        if inner is not None and hasattr(inner, method_name):
+            return inner
+        return None
 
+    @staticmethod
+    def _load_state_from_session(context: ModelContext, session: Session, history_messages: List[BaseMessage] = None):
+        target = ContextEngine._resolve_session_target(session, "get_state")
+        if target is None or not hasattr(context, "load_state"):
+            return
+        states = target.get_state("context")
         if states is None:
             return
-
-        if not hasattr(context, "load_state"):
-            return
-
         if history_messages is not None:
-            context_id = context.context_id()
-            states[context_id]["messages"] = history_messages
-
+            states[context.context_id()]["messages"] = history_messages
         context.load_state(states)
 
     @staticmethod
     def _save_state_to_session(session, states: dict):
-        if not session:
+        target = ContextEngine._resolve_session_target(session, "update_state")
+        if target is None:
             return
-        if hasattr(session, "update_state"):
-            session.update_state({"context": None})
-            session.update_state({"context": states})
-        elif hasattr(session, "_inner"):
-            getattr(session, "_inner").update_state({"context": None})
-            getattr(session, "_inner").update_state({"context": states})
+        target.update_state({"context": None})
+        target.update_state({"context": states})
 
     @staticmethod
     def _process_context_id(context_id: str) -> str:

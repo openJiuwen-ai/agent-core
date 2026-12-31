@@ -10,26 +10,18 @@ from typing import Any, Dict, List, Tuple, Union
 from pydantic import BaseModel
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.context_engine import (
+    CompressionRecallConfig,
+    CurrentRoundCompressorConfig,
+    DialogueCompressorConfig,
+    MessageSummaryOffloaderConfig,
+    RoundLevelCompressorConfig,
+    SessionMemoryCompressorConfig,
+)
 from openjiuwen.core.context_engine.context.session_memory_manager import (
     SessionMemoryConfig,
     SessionMemoryManager,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.current_round_compressor import (
-    CurrentRoundCompressorConfig as ForkedCurrentRoundCompressorConfig,
-)
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
-    DialogueCompressorConfig as ForkedDialogueCompressorConfig,
-)
-from openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor import (
-    RoundLevelCompressorConfig as ForkedRoundLevelCompressorConfig,
-)
-from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_compressor import (
-    SessionMemoryCompressorConfig,
-)
-from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
-    MessageSummaryOffloaderConfig as ForkedMessageSummaryOffloaderConfig,
-)
-from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
     ModelRequestConfig,
@@ -216,19 +208,16 @@ class ContextProcessorRail(DeepAgentRail):
             model_cfg = ModelRequestConfig.model_copy(model_config)
         else:
             model_cfg = None
-        from openjiuwen.core.context_engine.processor import forked
-
-        forked.activate()
-        # The forked chain is the default preset. SessionMemoryCompressor ships
-        # disabled: users opt in by overriding it with enabled=True, which also
-        # starts the companion SessionMemoryManager (see init()).
+        # SessionMemoryCompressor ships disabled in the default preset chain:
+        # users opt in by overriding it with enabled=True, which also starts the
+        # companion SessionMemoryManager (see init()).
         # When the unified enable_context_debug flag is on, propagate it to every
-        # forked processor so threshold/span/retry/before-after records are all
+        # processor so threshold/span/retry/before-after records are all
         # persisted to the same debug directory.
         presets: List[Tuple[str, BaseModel]] = [
             (
                 "MessageSummaryOffloader",
-                ForkedMessageSummaryOffloaderConfig(
+                MessageSummaryOffloaderConfig(
                     enable_debug_dump=context_debug_enabled,
                     debug_dump_dir=context_debug_dir,
                 ),
@@ -247,7 +236,7 @@ class ContextProcessorRail(DeepAgentRail):
             ),
             (
                 "DialogueCompressor",
-                ForkedDialogueCompressorConfig(
+                DialogueCompressorConfig(
                     model=model_cfg,
                     model_client=model_client_config,
                     enable_compression_dump=context_debug_enabled,
@@ -256,7 +245,7 @@ class ContextProcessorRail(DeepAgentRail):
             ),
             (
                 "CurrentRoundCompressor",
-                ForkedCurrentRoundCompressorConfig(
+                CurrentRoundCompressorConfig(
                     model=model_cfg,
                     model_client=model_client_config,
                     enable_compression_dump=context_debug_enabled,
@@ -265,7 +254,7 @@ class ContextProcessorRail(DeepAgentRail):
             ),
             (
                 "RoundLevelCompressor",
-                ForkedRoundLevelCompressorConfig(
+                RoundLevelCompressorConfig(
                     model=model_cfg,
                     model_client=model_client_config,
                     enable_compression_dump=context_debug_enabled,
@@ -287,18 +276,6 @@ class ContextProcessorRail(DeepAgentRail):
         context_engine_config = getattr(config, "context_engine_config", None)
         context_debug_enabled = bool(getattr(context_engine_config, "enable_context_debug", False))
         context_debug_dir = getattr(context_engine_config, "context_debug_dir", None)
-
-        # The engine instantiates every processor in the final list regardless
-        # of its ``enabled`` flag, so the forked implementations must be
-        # resolvable whenever a SessionMemoryCompressor is present. The preset
-        # chain activates them in _build_preset_processors; with preset=False
-        # do it here when the user registers one explicitly. The companion
-        # async updater (SessionMemoryManager) only starts when the merged
-        # compressor config is enabled.
-        if not self._preset and any(key == _SESSION_MEMORY_PROCESSOR_KEY for key, _ in self._user_processors):
-            from openjiuwen.core.context_engine.processor import forked
-
-            forked.activate()
 
         if self._preset:
             all_processors = self._merge_processors(

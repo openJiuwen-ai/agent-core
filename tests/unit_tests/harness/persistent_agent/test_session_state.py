@@ -1033,7 +1033,7 @@ def test_offloading_processors_are_found_by_their_registered_type():
 def test_offloader_subclasses_registered_under_new_names_are_found(monkeypatch):
     from openjiuwen.core.context_engine.context_engine import ContextEngine
     from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import DialogueCompressor
-    from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
+    from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import (
         MessageSummaryOffloader as ForkedSummaryOffloader,
     )
     from openjiuwen.core.context_engine.processor.offloader.message_offloader import MessageOffloader

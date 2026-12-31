@@ -8,29 +8,29 @@ import pytest
 
 from openjiuwen.core.context_engine import CompressionRecallConfig, ContextEngine, ContextEngineConfig
 from openjiuwen.core.context_engine.base import ContextWindow
-from openjiuwen.core.context_engine.processor.forked.compressor.current_round_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.current_round_compressor import (
     CurrentRoundCompressor,
     CurrentRoundCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressor,
     DialogueCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.archive import (
+from openjiuwen.core.context_engine.processor.compressor.recall.archive import (
     CompressionArchive,
     archive_compression_messages,
     delete_compression_archive,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.bm25 import normalize_markdown
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.retriever import (
+from openjiuwen.core.context_engine.processor.compressor.recall.bm25 import normalize_markdown
+from openjiuwen.core.context_engine.processor.compressor.recall.retriever import (
     CompressionRecallError,
     recall_compressed_context,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.round_level_compressor import (
     RoundLevelCompressor,
     RoundLevelCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+from openjiuwen.core.context_engine.processor.compressor.support.compression_executor import (
     CompressionResult,
 )
 from openjiuwen.core.foundation.llm import AssistantMessage, ToolMessage, UserMessage
@@ -316,7 +316,7 @@ raise RuntimeError("database timeout")
 
 def test_recall_is_strictly_isolated_between_colliding_session_names(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        "openjiuwen.core.context_engine.processor.forked.compressor.recall.archive._new_memory_id",
+        "openjiuwen.core.context_engine.processor.compressor.recall.archive._new_memory_id",
         lambda _: "same-memory-id",
     )
     first = _archive(

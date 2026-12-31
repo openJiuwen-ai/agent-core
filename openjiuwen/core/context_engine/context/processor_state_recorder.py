@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional
 
@@ -25,6 +25,13 @@ from openjiuwen.core.runner.callback import lazy_callback_framework as _fw
 from openjiuwen.core.runner.callback.events import ContextEvents
 from openjiuwen.core.session.stream.base import OutputSchema
 
+_ROLE_STAT_FIELDS: dict[str, tuple[str, str]] = {
+    "assistant": ("assistant_messages", "assistant_message_tokens"),
+    "user": ("user_messages", "user_message_tokens"),
+    "system": ("system_messages", "system_message_tokens"),
+    "tool": ("tool_messages", "tool_message_tokens"),
+}
+
 
 @dataclass(frozen=True)
 class ContextProcessorStateInput:
@@ -35,25 +42,15 @@ class ContextProcessorStateInput:
     processor: Optional[ContextProcessor]
     reason: str
     before_messages: list[BaseMessage]
-    after_messages: Optional[list[BaseMessage]]
-    started_at: float
-    ended_at: Optional[float]
-    error: Optional[str]
-    messages_to_modify: list[int]
-    force: bool
-    context_max: Optional[int]
+    after_messages: Optional[list[BaseMessage]] = None
+    started_at: float = 0.0
+    ended_at: Optional[float] = None
+    error: Optional[str] = None
+    messages_to_modify: list[int] = field(default_factory=list)
+    force: bool = False
+    context_max: Optional[int] = None
     compact_summary: str = ""
     compression_usage: Optional[dict[str, Any]] = None
-
-
-@dataclass(frozen=True)
-class _SummaryInput:
-    status: str
-    before: ContextCompressionMetric
-    after: Optional[ContextCompressionMetric]
-    saved: Optional[ContextCompressionSaved]
-    reason: str
-    messages_to_modify: list[int]
 
 
 class ContextProcessorStateRecorder:
@@ -184,7 +181,7 @@ class ContextProcessorStateRecorder:
             status=state_input.status,
             phase=state_input.phase,
             processor=state_input.processor.processor_type() if state_input.processor is not None else "",
-            model=self._resolve_model_name(state_input.processor, state_input.trigger, state_input.force),
+            model=self._resolve_model_name(state_input.processor),
             before=before,
             after=after,
             statistic=self._build_statistic(statistic_messages),
@@ -194,21 +191,23 @@ class ContextProcessorStateRecorder:
                 if state_input.after_messages is not None
                 else []
             ),
-            compression_usage=self._build_compression_usage(state_input.compression_usage),
+            compression_usage=ContextCompressionUsage(**state_input.compression_usage)
+            if state_input.compression_usage
+            else None,
             duration_ms=(
                 int((state_input.ended_at - state_input.started_at) * 1000)
                 if state_input.ended_at is not None
                 else None
             ),
             context_max=state_input.context_max,
-            summary=self._build_summary(_SummaryInput(
+            summary=self._build_summary(
                 status=state_input.status,
                 before=before,
                 after=after,
                 saved=saved,
                 reason=state_input.reason,
                 messages_to_modify=state_input.messages_to_modify,
-            )),
+            ),
             compact_summary=state_input.compact_summary or "",
             error=state_input.error,
             reason=state_input.reason,
@@ -271,12 +270,6 @@ class ContextProcessorStateRecorder:
             return ""
         return str(metadata.get(CONTEXT_MESSAGE_ID_KEY) or "")
 
-    @staticmethod
-    def _build_compression_usage(usage: Optional[dict[str, Any]]) -> Optional[ContextCompressionUsage]:
-        if not usage:
-            return None
-        return ContextCompressionUsage(**usage)
-
     def _record(self, state: ContextCompressionState) -> None:
         self._history.append(state.model_dump(mode="json"))
         if len(self._history) > self._history_limit:
@@ -310,29 +303,20 @@ class ContextProcessorStateRecorder:
         return math.ceil(total_chars / 3)
 
     def _build_statistic(self, messages: Optional[list[BaseMessage]]) -> ContextStats:
-        stat = ContextStats()
-        for message in list(messages or []):
-            stat.total_messages += 1
-            tokens = self._count_message_for_statistic(message)
-            if message.role == "assistant":
-                stat.assistant_messages += 1
-                stat.assistant_message_tokens += tokens
-            elif message.role == "user":
-                stat.user_messages += 1
-                stat.user_message_tokens += tokens
-            elif message.role == "system":
-                stat.system_messages += 1
-                stat.system_message_tokens += tokens
-            elif message.role == "tool":
-                stat.tool_messages += 1
-                stat.tool_message_tokens += tokens
-        stat.total_tokens += (
-            stat.assistant_message_tokens +
-            stat.user_message_tokens +
-            stat.system_message_tokens +
-            stat.tool_message_tokens
+        message_list = list(messages or [])
+        stat = ContextStats(
+            total_messages=len(message_list),
+            total_dialogues=len(ContextUtils.find_all_dialogue_round(message_list)),
         )
-        stat.total_dialogues = len(ContextUtils.find_all_dialogue_round(list(messages or [])))
+        for message in message_list:
+            fields = _ROLE_STAT_FIELDS.get(message.role)
+            if fields is None:
+                continue
+            count_field, token_field = fields
+            tokens = self._count_message_for_statistic(message)
+            setattr(stat, count_field, getattr(stat, count_field) + 1)
+            setattr(stat, token_field, getattr(stat, token_field) + tokens)
+            stat.total_tokens += tokens
         return stat
 
     def _count_message_for_statistic(self, message: BaseMessage) -> int:
@@ -398,12 +382,14 @@ class ContextProcessorStateRecorder:
 
     def _build_summary(
             self,
-            summary_input: _SummaryInput,
+            *,
+            status: str,
+            before: ContextCompressionMetric,
+            after: Optional[ContextCompressionMetric],
+            saved: Optional[ContextCompressionSaved],
+            reason: str,
+            messages_to_modify: list[int],
     ) -> str:
-        status = summary_input.status
-        before = summary_input.before
-        after = summary_input.after
-        saved = summary_input.saved
         if status == "started":
             return f"Compressing {before.messages} messages, ~{self._compact_number(before.tokens)} tokens"
         if status == "paused":
@@ -421,13 +407,12 @@ class ContextProcessorStateRecorder:
                 f"Context processor failed; context remains ~{self._compact_number(before.tokens)} tokens"
             )
         if after is None or saved is None:
-            return f"Context processor skipped: {summary_input.reason}"
+            return f"Context processor skipped: {reason}"
         if status == "noop":
             return (
                 f"Context unchanged at ~{self._compact_number(after.tokens)} tokens "
                 f"(saved {saved.percent:.1f}%)"
             )
-        messages_to_modify = summary_input.messages_to_modify
         modified = f", modified {len(messages_to_modify)} messages" if messages_to_modify else ""
         return (
             f"Compressed {before.messages} -> {after.messages} messages, "
@@ -437,21 +422,13 @@ class ContextProcessorStateRecorder:
         )
 
     @staticmethod
-    def _resolve_model_name(
-            processor: Optional[ContextProcessor],
-            trigger: str,
-            force: bool,
-    ) -> str:
-        _ = trigger, force
+    def _resolve_model_name(processor: Optional[ContextProcessor]) -> str:
         config = getattr(processor, "config", None)
-        model_config = getattr(config, "model", None)
-        if model_config is not None:
+        for source in (getattr(config, "model", None), config):
+            if source is None:
+                continue
             for key in ("model_name", "model"):
-                value = getattr(model_config, key, None)
+                value = getattr(source, key, None)
                 if isinstance(value, str) and value:
                     return value
-        for key in ("model_name", "model"):
-            value = getattr(config, key, None)
-            if isinstance(value, str) and value:
-                return value
         return ""

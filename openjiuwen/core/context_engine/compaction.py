@@ -187,34 +187,40 @@ class CompactionDraft:
 
         return tuple(type(message).model_validate(convert(message.model_dump())) for message in messages)
 
-    async def publish_files(self, messages):
-        """Publish only resources referenced by the final installed messages."""
+    def _collect_referenced_files(self, messages) -> list[tuple[Path, Path]]:
         serialized = json.dumps([message.model_dump(mode="json") for message in messages], ensure_ascii=False)
         recall_ids = set(re.findall(r"COMPRESSION_RECALL:\s*id=([^\]\s]+)", serialized))
-        files = list(self.root.rglob("*"))
-        for source in files:
+        planned: list[tuple[Path, Path]] = []
+        for source in self.root.rglob("*"):
             if not source.is_file():
                 continue
             relative = source.relative_to(self.root)
             if relative in self.seeded_files:
                 continue
             referenced = source.stem in serialized or any(part in recall_ids for part in relative.parts)
-            if referenced:
-                if self.workspace is None:
-                    raise CompactionError("COMPACT_UNSUPPORTED")
-                target = self.workspace / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    raise CompactionError("COMPACT_RESOURCE_CONFLICT")
-                sys_operation = self.original.sys_operation()
-                if sys_operation is None:
-                    shutil.copyfile(source, target)
-                else:
-                    result = await sys_operation.fs().write_file(
-                        str(target), source.read_text(encoding="utf-8")
-                    )
-                    if result.code != 0:
-                        raise CompactionError("COMPACT_RESOURCE_WRITE_FAILED")
+            if not referenced:
+                continue
+            if self.workspace is None:
+                raise CompactionError("COMPACT_UNSUPPORTED")
+            target = self.workspace / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                raise CompactionError("COMPACT_RESOURCE_CONFLICT")
+            planned.append((source, target))
+        return planned
+
+    async def publish_files(self, messages):
+        """Publish only resources referenced by the final installed messages."""
+        planned = await asyncio.to_thread(self._collect_referenced_files, messages)
+        sys_operation = self.original.sys_operation()
+        for source, target in planned:
+            if sys_operation is None:
+                await asyncio.to_thread(shutil.copyfile, source, target)
+            else:
+                content = await asyncio.to_thread(source.read_text, encoding="utf-8")
+                result = await sys_operation.fs().write_file(str(target), content)
+                if result.code != 0:
+                    raise CompactionError("COMPACT_RESOURCE_WRITE_FAILED")
 
     def close(self):
         self.directory.cleanup()
