@@ -2425,8 +2425,10 @@ class DeepAgent(BaseAgent):
 
             sys_operation = resolve_extension_operation(spec, self._deep_config.sys_operation)
 
+        from openjiuwen.core.single_agent.request_model import inherited_model, inherited_affinity
+
         create_kwargs = {
-            "model": spec.model or self._deep_config.model,
+            "model": inherited_model(self._react_agent, spec.model, self._deep_config.model),
             "tool_call_timeouts": self._deep_config.tool_call_timeouts,
             "subagent_timeouts": self._deep_config.subagent_timeouts,
             "card": spec.agent_card,
@@ -2478,8 +2480,8 @@ class DeepAgent(BaseAgent):
             # installs the affinity hooks, so its normal model requests omit
             # agent_hint even though TaskTool supplies conversation_id and
             # parent_session_id.
-            "kv_cache_affinity_config": (
-                self._deep_config.kv_cache_affinity_config
+            "kv_cache_affinity_config": inherited_affinity(
+                self._react_agent, spec.model, self._deep_config.model, self._deep_config.kv_cache_affinity_config,
             ),
             "subagents": None,
             "enable_async_subagent": False,
