@@ -9,7 +9,7 @@ from dataclasses import replace
 import pytest
 
 from openjiuwen.core.context_engine.context.context import SessionModelContext
-from openjiuwen.core.context_engine.processor.forked.compressor.base import find_last_real_user_message_index
+from openjiuwen.core.context_engine.processor.compressor.base import find_last_real_user_message_index
 from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
 from openjiuwen.core.events import Event, EventHandlerOps, ExtensionEventBus
 from openjiuwen.core.events.builtins.event_types.prompt_attachment import (

@@ -73,15 +73,15 @@ def test_forked_pipeline_serialization_is_sanitized() -> None:
     flatteners are the live seams. Pins the forked copies: support-util
     (compaction prompts, dedupe keys), reinjection builders, and the recall
     archive whose text is BM25-indexed and re-rendered into context."""
-    from openjiuwen.core.context_engine.processor.forked.compressor.recall.archive import _content_to_text
-    from openjiuwen.core.context_engine.processor.forked.compressor.reinjection import builders
-    from openjiuwen.core.context_engine.processor.forked.compressor.support import util as forked_util
+    from openjiuwen.core.context_engine.processor.compressor import util as compressor_util
+    from openjiuwen.core.context_engine.processor.compressor.recall.archive import _content_to_text
+    from openjiuwen.core.context_engine.processor.compressor.reinjection import builders
 
     message = UserMessage(content=_MULTIMODAL_CONTENT)
     payload_scale = len(_DATA_URL) // 3
 
-    assert _DATA_URL not in forked_util.message_to_text(message)
-    assert forked_util.estimate_content_tokens(_MULTIMODAL_CONTENT) < payload_scale // 10
+    assert _DATA_URL not in compressor_util.message_to_text(message)
+    assert compressor_util.estimate_content_tokens(_MULTIMODAL_CONTENT) < payload_scale // 10
     assert _DATA_URL not in builders.message_to_text(message)
     archived = _content_to_text(_MULTIMODAL_CONTENT)
     assert _DATA_URL not in archived and "what is on screen?" in archived

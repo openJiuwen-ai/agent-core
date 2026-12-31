@@ -2,11 +2,11 @@ from unittest.mock import MagicMock
 
 from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressor,
     DialogueCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.support.util import (
+from openjiuwen.core.context_engine.processor.compressor.util import (
     count_messages_tokens,
     resolve_context_max,
     resolve_ratio_token_threshold,
@@ -18,7 +18,7 @@ from openjiuwen.core.foundation.tool import ToolInfo
 def test_compressor_delegates_message_counting_to_shared_helper(monkeypatch):
     shared_counter = MagicMock(return_value=37)
     monkeypatch.setattr(
-        "openjiuwen.core.context_engine.processor.forked.compressor.base.count_messages_tokens",
+        "openjiuwen.core.context_engine.processor.compressor.base.count_messages_tokens",
         shared_counter,
     )
     context = MagicMock()

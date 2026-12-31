@@ -44,7 +44,7 @@ from openjiuwen.agent_teams.tools.tool_member import (
     validate_member_name,
 )
 from openjiuwen.core.common.logging import team_logger
-from openjiuwen.core.context_engine.processor.forked.compressor.recall.bm25 import BM25Index
+from openjiuwen.core.context_engine.processor.compressor.recall.bm25 import BM25Index
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.harness.resources import (
     AgentTemplateCard,

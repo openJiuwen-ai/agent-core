@@ -9,11 +9,10 @@ from typing import Any, Dict, List, Tuple
 from pydantic import BaseModel, Field
 
 from openjiuwen.core.context_engine.base import ModelContext
-from openjiuwen.core.context_engine.context_engine import ContextEngine
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
+from openjiuwen.core.context_engine.context_engine import ContextEngine
 from openjiuwen.core.context_engine.processor.base import ContextEvent, ContextProcessor
 from openjiuwen.core.foundation.llm import BaseMessage, ToolMessage
-
 
 MICRO_COMPACT_CLEARED_MARKER = "[Old tool result content cleared]"
 
@@ -77,12 +76,7 @@ class MicroCompactProcessor(ContextProcessor):
 
         modified_indices: List[int] = []
         for index in indices_to_clear:
-            message = all_messages[index]
-            if not isinstance(message, ToolMessage):
-                continue
-            if message.content == self.config.cleared_marker:
-                continue
-            all_messages[index] = message.model_copy(update={"content": self.config.cleared_marker})
+            all_messages[index] = all_messages[index].model_copy(update={"content": self.config.cleared_marker})
             modified_indices.append(index)
 
         context.set_messages(all_messages)

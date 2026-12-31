@@ -1,840 +1,647 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 import json
-from typing import Any, Literal
+import os
+import uuid
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import context_engine_logger as logger
-from openjiuwen.core.context_engine.base import ModelContext
+from openjiuwen.core.context_engine.base import ContextWindow, ModelContext
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
 from openjiuwen.core.context_engine.context_engine import ContextEngine
-from openjiuwen.core.context_engine.processor.base import ContextEvent
-from openjiuwen.core.context_engine.processor.budget_guard import (
+from openjiuwen.core.context_engine.processor.base import ContextEvent, ContextProcessor
+from openjiuwen.core.context_engine.processor.compressor.util import (
     count_messages_tokens,
-    effective_context_budget,
-    truncate_message_content_to_fixed_head_tail_if_over_token_limit,
+    resolve_context_max,
+    resolve_ratio_token_threshold,
 )
-from openjiuwen.core.context_engine.processor.compression_events import (
-    content_chars,
-    log_compression_applied,
-    resolve_session_id,
+from openjiuwen.core.context_engine.processor.offloader.rule_compression import RuleCompressionPipeline
+from openjiuwen.core.context_engine.processor.support.context_debug import (
+    resolve_debug_dir,
+    safe_context_value,
 )
-from openjiuwen.core.context_engine.processor.offloader.message_offloader import MessageOffloader
 from openjiuwen.core.context_engine.schema.messages import OffloadMixin
-from openjiuwen.core.foundation.llm import (
-    AssistantMessage,
-    BaseMessage,
-    Model,
-    ModelClientConfig,
-    ModelRequestConfig,
-    UserMessage,
-)
+from openjiuwen.core.foundation.llm import BaseMessage, ToolMessage
 
-# Kept for compatibility with callers that imported the old keyword list.
-# Actual matching is centralized in ContextEngine so wrapped provider errors
-# are handled consistently by active recovery and offloader fallback paths.
-CONTEXT_OVERFLOW_KEYWORDS = (
-    "context length",
-    "token limit",
-    "too long",
-    "exceeds",
-    "maximum context",
-    "context window",
-)
+OMIT_STRING = "..."
+MESSAGE_OFFLOADER_DEBUG_LOG_DIR_ENV = "OPENJIUWEN_MESSAGE_OFFLOADER_DEBUG_LOG_DIR"
+MESSAGE_OFFLOADER_DEBUG_LOG_FILE = "message_offloader_debug.jsonl"
+OffloadStrategy = Literal["rule_then_truncate", "rule_only", "truncate_only"]
 
-TRUNCATED_MARKER = "...[TRUNCATED]..."
-
-ADAPTIVE_OFFLOAD_PROMPT_TEMPLATE = """\
-# Adaptive Information Compression Expert
-
-## Core Role
-You are an adaptive information compression expert in a React Agent. Your task is to intelligently analyze the information density and structural characteristics of tool return content, automatically select the most suitable compression strategy, generate an optimal condensed text, and offload detailed content to the file system for on-demand loading.
-
-## Constraints
-- **Strictly prohibited from executing the step**: You are only responsible for compression; you must not execute any steps, calculations, or operations from the step.
-- **Based solely on provided information**: Only use the information in tool_content for compression.
-- **No speculative operations**: Do not perform additional queries, calculations, or analysis based on step content.
-
-# Compression Logic Flow
-
-## Step 1: Analyze User Intent
-- **Tool Purpose**: Understand the core purpose of this tool call (e.g., querying information, performing calculations, obtaining status).
-- **Key Parameters**: What parameters were passed in the function_call? This directly indicates the focus of required information.
-- **Role in the step**: What subtasks in the current step is this tool call meant to accomplish?
-
-## Step 2: Select Compression Strategy
-Based on the analyzed user intent, quickly scan the important information in tool_content:
-
-### Characteristics favoring EXTRACTIVE compression:
-- **Clear and direct results**: Key information related to user intent is explicitly present in the tool return results.
-- **No deep processing needed**: The answer already exists directly in the return content; it only needs to be "extracted" to satisfy user intent without summarization or reasoning.
-- **Clear structure**: For example, batches of key information, attribute lists, keyword collections, address details, etc.
-
-### Characteristics favoring ABSTRACTIVE compression:
-- **Requires integration and understanding**: To obtain an answer that matches user intent, it is necessary to summarize and synthesize multiple paragraphs, viewpoints, or data.
-- **Highly narrative**: For example, long analytical reports, article content, Q&A responses, log analysis, etc.
-
-## Step 3: Execute Compression Strategy
-Based on the above evaluation, select a compression strategy according to the following process:
-
-### **If EXTRACTIVE compression was selected in the previous step**:
-Analyze `tool_content` and perform the following operations:
-- **Identify core information**: Find sentences and key data that directly answer the calling intent.
-- **Execute extractive compression**:
-  - **RETAIN**: All original sentences or phrases that directly contain core answers, key facts, final results, main status, and necessary definitions. Prefer not to rewrite; use original expressions when possible.
-  - **DELETE**:
-    - Background introductions and process descriptions unrelated to the core answer.
-    - Sentences that express the same meaning repeatedly.
-    - Overly detailed examples and explanatory expansions (if their main points are already covered).
-    - Pure formatting metadata, internal log information, redundant transitional statements.
-- **Ensure coherence**: Connect the retained original sentences or fragments in a logically clear way to form coherent key information.
-
-### **If ABSTRACTIVE compression was selected in the previous step**:
-Compress the tool message content to generate a **high-density, high-integrity** summary that can adequately support the current `step`'s task needs without loading the original text.
-
-**Summary requirements:**
-- **Integrity priority**: The summary should retain **all key facts, data, conclusions, conditions, and limitations** related to the current `step` from the original text. Do not omit information that substantially impacts understanding or decision-making.
-- **Strict accuracy**: All data, names, relationships, and judgments must be strictly accurate; do not distort, blur, or simplify to the point of potential misunderstanding.
-- **Focus and conciseness**: Center around the `step` requirements; organize in concise, clear language; remove redundant descriptions, repetitive examples, and irrelevant background buildup, but **do not oversimplify core information**.
-- **Clear structure**: Maintain logical coherence; reasonably segment or bulletize to ensure clear information hierarchy and easy reading comprehension.
-- **Objective neutrality**: Make only factual statements; do not add explanations, evaluations, or speculations not present in the original text.
-
-【Current step requirements】
-{step}
-
-【Current tool call function call】
-{function_call}
-
-【Tool message content begins】
-{tool_content}
-【Tool message content ends】
-
-Return JSON with this schema:
-{output_json_schema}
-"""
-
-OUTPUT_JSON_SCHEMA = """\
-{{
-  "compression_strategy": "extractive" | "abstractive",
-  "summary": "A compact result generated based on the selected strategy (within {summary_max_tokens} tokens). If using extractive strategy, directly concatenate key original text; if using abstractive strategy, provide a condensed summary. Ensure it contains all key information needed for the step, with clear structure and appropriate length.",
-  "offload_data_explanation": {{
-    "category": "The category of information offloaded (e.g., 'raw log data', 'complete product list', 'detailed calculation steps')",
-    "description": "Briefly describe what detailed information is missing from the compressed text and its potential use cases, for subsequent on-demand loading of these offloaded information.",
-    "inferability": "high" | "medium" | "low" // Based on the current compressed text, how easily can the deleted details be inferred:
-      // - high: The compressed text already contains core logic or conclusions; details can be reasonably inferred.
-      // - medium: The compressed text provides a summary, but exact values or complete lists are unknown.
-      // - low: The compressed text does not cover this detail at all, or the detail is unique/complex and cannot be inferred.
-  }}
-}}
-"""
-
-STEP_SUMMARY_PROMPT = """\
-Summarize the current user task in one concise sentence.
-Return the task only.
-
-Conversation context:
-{context}
-"""
-
-# Legacy simple-summary prompt retained only for old serialized references.
-DEFAULT_OFFLOAD_SUMMARY_PROMPT: str = \
-    """
-    You are a "high-density summarizer".
-    Your task is to shrink the overly long message below into 2–4 concise sentences that:
-    Contain ≤ 15 % of the original token count;
-    Keep all critical facts, figures, conclusions, requests or decisions verbatim;
-    Remove greetings, repetition, filler, examples, jokes, and ornamental language;
-    Speak in neutral, third-person style;
-    Do NOT explain, comment, or add extra information—output the summary only.
-    Begin:
-    """
+_OFFLOAD_STRATEGY: OffloadStrategy = "rule_then_truncate"
+_OFFLOAD_PREVIEW_HEAD_TAIL_CHARS = 2000
 
 
 class MessageSummaryOffloaderConfig(BaseModel):
-    """
-    Configuration for MessageSummaryOffloader.
+    """Minimal configuration for context-relative tool-result offloading."""
 
-    Always uses adaptive compression to generate context-aware summaries.
+    model_config = ConfigDict(extra="ignore")
 
-    Triggering is based on newly added messages whose role appears in
-    `offload_message_type` and whose size exceeds
-    `large_message_threshold`.
+    add_message_threshold_ratio: float = Field(default=0.1, gt=0)
+    """Context-token-capacity ratio above which a newly added tool message is processed."""
 
-    Adaptive compression only evaluates newly added messages.
-    """
+    ttl_seconds: int = Field(default=300, ge=0)
+    """Idle time between LLM context-window requests before TTL processing is eligible."""
 
-    large_message_threshold: int = Field(default=1000, gt=0)
-    """Minimum message size for adaptive compression candidates."""
-
-    offload_message_type: list[Literal["user", "assistant", "tool"]] = Field(default=["tool"])
-    """Roles eligible for adaptive summary offloading."""
-
-    protected_tool_names: list[str] = Field(default=["read_file"])
-    """Tool messages produced by these tools are always kept in full in both modes."""
-
-    model: ModelRequestConfig | None = Field(default=None)
-    """Supplies tokenizer and context-window limits for the summary/compression model."""
-
-    model_client: ModelClientConfig | None = Field(default=None)
-    """Client-level settings for the summary/compression model."""
-
-    # Advanced prompt, task-extraction, and compression-input settings.
-    summary_max_tokens: int = Field(default=900, gt=0)
-    """Maximum tokens allowed in the generated summary."""
-
-    enable_precise_step: bool = Field(
-        default=False,
-        description="Use the LLM to extract the current task before adaptive compression.",
-    )
-    """Enable a second LLM call that makes adaptive summaries more task-aware."""
-
-    step_summary_max_context_messages: int = Field(
-        default=8,
+    ttl_context_occupancy_ratio: float = Field(
+        default=0.5,
         gt=0,
-        description="Maximum recent messages used when extracting the current task.",
     )
-    """Recent context size used by precise step extraction."""
+    """Context-token-capacity ratio above which TTL processing is eligible."""
 
-    content_max_chars_for_compression: int = Field(
-        default=200000,
+    ttl_message_threshold_ratio: float = Field(
+        default=0.05,
         gt=0,
-        description="Maximum original content characters sent to the compression model before fallback truncation.",
     )
-    """Input size cap for adaptive compression attempts."""
+    """Context-token-capacity ratio above which one TTL tool message is processed."""
+
+    protected_tool_names: list[str] = Field(default_factory=lambda: ["read_file"])
+    """Tool names, or ``tool:argument-pattern`` entries, that must remain inline."""
+
+    enable_debug_dump: bool = Field(default=False)
+    """Persist rule-compression and offload debug records when enabled."""
+
+    debug_dump_dir: str | None = Field(default=None)
+    """Optional directory for MessageSummaryOffloader debug records."""
 
 
 @ContextEngine.register_processor()
-class MessageSummaryOffloader(MessageOffloader):
-    """
-    Message offloader with intelligent compression capabilities.
-
-    - Per-message triggering: triggers when newly added eligible messages exceed threshold.
-    - Task-aware compression: considers current task context when summarizing.
-    - Fallback mechanisms: retries with truncated content if LLM context overflows.
-    """
+class MessageSummaryOffloader(ContextProcessor):
+    _OFFLOAD_HANDLE_TEMPLATE = "\n[[OFFLOAD: handle={handle}, type={type}]]"
+    _OFFLOAD_HANDLE_WITH_PATH_TEMPLATE = "\n[[OFFLOAD: handle={handle}, type={type}, path={path}]]"
+    _FALLBACK_TO_MEMORY_ON_WRITE_FAILURE = False
+    _ABSOLUTE_FALLBACK_OFFLOAD_PATH = True
 
     def __init__(self, config: MessageSummaryOffloaderConfig):
-        """Initialize with config and set up the LLM model."""
-        self._adaptive_config = config
         super().__init__(config)
-        self._model = Model(
-            model_client_config=self.config.model_client,
-            model_config=self.config.model,
+        self._rule_pipeline = RuleCompressionPipeline(
+            enable_dump=bool(getattr(config, "enable_debug_dump", False)),
+            dump_dir=getattr(config, "debug_dump_dir", None),
         )
-
-    @property
-    def config(self) -> MessageSummaryOffloaderConfig:
-        """Return the configuration (shadowing parent's config)."""
-        return self._adaptive_config
 
     async def trigger_add_messages(
-            self,
-            context: ModelContext,
-            messages_to_add: list[BaseMessage],
-            **kwargs: Any,
+        self,
+        context: ModelContext,
+        messages_to_add: list[BaseMessage],
+        **kwargs: Any,
     ) -> bool:
-        """Determine whether offloading should be triggered.
-
-        Checks whether any newly added eligible message exceeds `large_message_threshold`.
-
-        Args:
-            context: Current conversation context.
-            messages_to_add: New messages being added.
-
-        Returns:
-            True if offloading should be triggered.
-        """
-        context_messages = context.get_messages() + messages_to_add
-        return any(self._should_offload_message(message, context, context_messages) for message in messages_to_add)
+        _ = kwargs
+        threshold_tokens = self._add_message_token_threshold(context)
+        triggered = False
+        for index, message in enumerate(messages_to_add):
+            if not isinstance(message, ToolMessage) or not isinstance(getattr(message, "content", None), str):
+                continue
+            content_tokens = self._count_messages_tokens(context, [message])
+            if content_tokens > threshold_tokens:
+                triggered = True
+                self._write_debug_log(
+                    context,
+                    event="add_message_triggered_offload",
+                    pass_name="add",
+                    message=message,
+                    message_index=index,
+                    threshold_tokens=threshold_tokens,
+                    content_tokens=content_tokens,
+                    content_chars=len(message.content),
+                    original_content=message.content,
+                )
+            else:
+                self._write_debug_log(
+                    context,
+                    event="threshold_check",
+                    pass_name="add",
+                    message=message,
+                    message_index=index,
+                    threshold_tokens=threshold_tokens,
+                    content_tokens=content_tokens,
+                    hit=False,
+                    reason="message_below_threshold",
+                )
+        return triggered
 
     async def on_add_messages(
-            self,
-            context: ModelContext,
-            messages_to_add: list[BaseMessage],
-            **kwargs: Any,
-    ) -> tuple[ContextEvent | None, list[BaseMessage]]:
-        """Process messages and offload large ones.
-
-        Only processes newly added messages, not the existing context.
-
-        Args:
-            context: Current conversation context.
-            messages_to_add: New messages being added.
-
-        Returns:
-            Tuple of (event with modified indices, processed messages).
-        """
-        processed_messages = list(messages_to_add)
+        self,
+        context: ModelContext,
+        messages_to_add: list[BaseMessage],
+        **kwargs: Any,
+    ) -> tuple[Optional[ContextEvent], list[BaseMessage]]:
+        all_messages = context.get_messages() + messages_to_add
+        threshold_tokens = self._add_message_token_threshold(context)
+        max_chars = self._add_message_max_chars(context)
+        processed = list(messages_to_add)
         event = ContextEvent(event_type=self.processor_type())
-        base_index = len(context)
+        context_size = len(context)
 
         for index, message in enumerate(messages_to_add):
-            if not self._should_offload_message(message, context, context.get_messages() + messages_to_add):
+            replacement = await self._process_added_message(
+                message,
+                context,
+                all_messages,
+                threshold_tokens,
+                max_chars,
+                **kwargs,
+            )
+            if replacement is message:
                 continue
-            processed_messages[index] = await self._offload_message_adaptive(message, context, **kwargs)
-            event.messages_to_modify.append(base_index + index)
+            processed[index] = replacement
+            event.messages_to_modify.append(context_size + index)
 
-        if not event.messages_to_modify:
-            return None, messages_to_add
-        return event, processed_messages
+        if event.messages_to_modify:
+            return event, processed
+        return None, processed
 
-    async def _offload_message(
-            self,
-            message: BaseMessage,
-            context: ModelContext,
-            **kwargs: Any,
+    async def _process_added_message(
+        self,
+        message: BaseMessage,
+        context: ModelContext,
+        context_messages: list[BaseMessage],
+        threshold_tokens: int,
+        max_chars: int,
+        **kwargs: Any,
     ) -> BaseMessage:
-        """Offload a message using adaptive compression.
-
-        Args:
-            message: The message to offload.
-            context: Current conversation context.
-
-        Returns:
-            The offloaded (summarized) message.
-        """
-        return await self._offload_message_adaptive(message, context, **kwargs)
-
-    async def _offload_message_adaptive(
-            self,
-            message: BaseMessage,
-            context: ModelContext,
-            **kwargs: Any,
-    ) -> BaseMessage:
-        """Generate task-aware adaptive summary for the message.
-
-        **When adaptive mode is enabled:**
-        - Extracts function call information from context chain
-        - Identifies current task/step from conversation
-        - Uses structured JSON output with compression strategy metadata
-        - Includes fallback mechanisms for context overflow
-
-        Args:
-            message: The message to offload.
-            context: Current conversation context.
-
-        Returns:
-            The adaptively summarized message with rich metadata.
-        """
-        context_messages = context.get_messages()
-        function_call = self._get_function_call_from_chain(message, context_messages)
-
-        if self.config.enable_precise_step:
-            step = await self._get_step_from_chain_precise(context_messages + [message])
-            if step == "":
-                step = self._get_step_from_chain_default(context_messages)
-        else:
-            step = self._get_step_from_chain_default(context_messages)
-
-        if isinstance(message.content, str):
-            tool_content = message.content
-        else:
-            try:
-                tool_content = json.dumps(message.content, ensure_ascii=False)
-            except TypeError:
-                tool_content = str(message.content)
-        compression_result = await self._compress_with_fallback(
-            step=step,
-            function_call=function_call,
-            tool_content=tool_content,
-        )
-        if compression_result is None:
+        if not self._is_processable_tool_message(message, context_messages):
+            return message
+        if self._count_messages_tokens(context, [message]) <= threshold_tokens:
             return message
 
-        summary = compression_result.get("summary", "")
-        final_content = summary
-        offload_data_explanation = compression_result.get("offload_data_explanation") or {}
-        if offload_data_explanation:
-            explanation_lines = [
-                "[offloaded_info]",
-                f"category: {offload_data_explanation.get('category', '')}",
-                f"description: {offload_data_explanation.get('description', '')}",
-                f"inferability: {offload_data_explanation.get('inferability', '')}",
-            ]
-            final_content = f"{summary}\n\n" + "\n".join(explanation_lines)
+        if self._should_try_rule_compression():
+            self._write_debug_log(
+                context,
+                event="rule_compression_triggered",
+                pass_name="add",
+                message=message,
+                threshold_tokens=threshold_tokens,
+                max_chars=max_chars,
+                original_content=message.content,
+            )
+            compressed = self._rule_pipeline.compress(
+                message,
+                context,
+                pass_name="add",
+                max_chars=max_chars,
+                context_messages=context_messages,
+            )
+            if self._is_rule_compressed_message(compressed):
+                self._write_debug_log(
+                    context,
+                    event="rule_compression_completed",
+                    pass_name="add",
+                    message=compressed,
+                    threshold_tokens=threshold_tokens,
+                    max_chars=max_chars,
+                    original_content=message.content,
+                    compressed_content=compressed.content,
+                    compressed_metadata=getattr(compressed, "metadata", None) or {},
+                )
+                return await self._finalize_rule_compressed_message(
+                    compressed,
+                    context,
+                    original_message=message,
+                    max_chars=max_chars,
+                    offload_original=True,
+                    truncate_offloaded_preview=self._should_truncate_rule_preview(),
+                    **kwargs,
+                )
 
+        if self._should_fallback_to_plain_offload():
+            return await self._offload_message(
+                message,
+                context,
+                original_message=message,
+                **kwargs,
+            )
+        return message
+
+    async def _finalize_rule_compressed_message(
+        self,
+        message: BaseMessage,
+        context: ModelContext,
+        *,
+        original_message: BaseMessage,
+        max_chars: int,
+        offload_original: bool,
+        truncate_offloaded_preview: bool,
+        **kwargs: Any,
+    ) -> BaseMessage:
+        if not offload_original and len(message.content) <= max_chars:
+            return message
+
+        offloaded = await self._offload_message(
+            message,
+            context,
+            original_message=original_message,
+            **kwargs,
+        )
+        if not truncate_offloaded_preview:
+            return offloaded
+        if self._should_keep_full_rule_compressed_preview(message):
+            return offloaded
+        if len(offloaded.content) <= max_chars:
+            return offloaded
+        return offloaded.model_copy(
+            update={
+                "content": self._truncate_preserving_offload_marker(
+                    offloaded.content,
+                    max_chars,
+                )
+            }
+        )
+
+    async def trigger_get_context_window(
+        self,
+        context: ModelContext,
+        context_window: ContextWindow,
+        **kwargs: Any,
+    ) -> bool:
+        _ = context_window
+        now = self._rule_pipeline.current_time()
+        previous_access = context.last_context_window_access_at()
+        context.set_last_context_window_access_at(now)
+        if self.config.ttl_seconds <= 0:
+            return False
+        if previous_access is None:
+            return False
+        if now - previous_access < self.config.ttl_seconds:
+            return False
+        return self._context_occupancy_tokens(context) >= self._ttl_occupancy_token_threshold(context)
+
+    async def on_get_context_window(
+        self,
+        context: ModelContext,
+        context_window: ContextWindow,
+        **kwargs: Any,
+    ) -> tuple[Optional[ContextEvent], ContextWindow]:
+        messages = context.get_messages()
+        processed = list(messages)
+        event = ContextEvent(event_type=self.processor_type())
+        ttl_message_threshold_tokens = self._ttl_message_token_threshold(context)
+        ttl_max_chars = self._ttl_message_max_chars(context)
+
+        for index, message in enumerate(processed):
+            if not self._is_processable_tool_message(message, processed):
+                continue
+            if self._count_messages_tokens(context, [message]) <= ttl_message_threshold_tokens:
+                continue
+            replacement = await self._process_ttl_message(
+                message,
+                context,
+                ttl_message_threshold_tokens,
+                ttl_max_chars,
+                **kwargs,
+            )
+            if replacement is message:
+                continue
+            processed[index] = replacement
+            event.messages_to_modify.append(index)
+
+        if event.messages_to_modify:
+            context.set_messages(processed)
+            self._replace_window_messages(context_window, processed)
+            return event, context_window
+        return None, context_window
+
+    async def _process_ttl_message(
+        self,
+        message: ToolMessage,
+        context: ModelContext,
+        ttl_message_threshold_tokens: int,
+        max_chars: int,
+        **kwargs: Any,
+    ) -> BaseMessage:
+        self._write_debug_log(
+            context,
+            event="ttl_message_triggered_offload",
+            pass_name="ttl",
+            message=message,
+            threshold_tokens=ttl_message_threshold_tokens,
+            max_chars=max_chars,
+            content_tokens=self._count_messages_tokens(context, [message]),
+            content_chars=len(message.content),
+            original_content=message.content,
+        )
+        if not self._should_try_rule_compression():
+            if not self._should_fallback_to_plain_offload():
+                return message
+            return await self._offload_message(
+                message,
+                context,
+                original_message=message,
+                **kwargs,
+            )
+        if self._is_rule_compressed_message(message):
+            return message
+        self._write_debug_log(
+            context,
+            event="rule_compression_triggered",
+            pass_name="ttl",
+            message=message,
+            threshold_tokens=ttl_message_threshold_tokens,
+            max_chars=max_chars,
+            original_content=message.content,
+        )
+        processed = self._rule_pipeline.compress(
+            message,
+            context,
+            pass_name="ttl",
+            max_chars=max_chars,
+            force=True,
+            context_messages=context.get_messages(),
+        )
+        if self._is_rule_compressed_message(processed):
+            self._write_debug_log(
+                context,
+                event="rule_compression_completed",
+                pass_name="ttl",
+                message=processed,
+                threshold_tokens=ttl_message_threshold_tokens,
+                max_chars=max_chars,
+                original_content=message.content,
+                compressed_content=processed.content,
+                compressed_metadata=getattr(processed, "metadata", None) or {},
+            )
+            return await self._finalize_rule_compressed_message(
+                processed,
+                context,
+                original_message=message,
+                max_chars=max_chars,
+                offload_original=True,
+                truncate_offloaded_preview=self._should_truncate_rule_preview(),
+                **kwargs,
+            )
+        if len(processed.content) <= max_chars:
+            return processed
+        if not self._should_fallback_to_plain_offload():
+            return message
+        return await self._offload_message(
+            processed,
+            context,
+            original_message=message,
+            **kwargs,
+        )
+
+    async def _offload_message(
+        self,
+        message: BaseMessage,
+        context: ModelContext,
+        *,
+        original_message: BaseMessage,
+        **kwargs: Any,
+    ) -> BaseMessage:
+        content = message.content
+        if not self._is_rule_compressed_message(message):
+            content = self._head_tail_preview(
+                content,
+                description="Content truncated and offloaded.",
+            )
+        elif self._rule_compression_requests_original_offload(message):
+            content = f"{content}\n[Original content offloaded.]"
         extra_fields = message.model_dump()
         extra_fields.pop("role", None)
         extra_fields.pop("content", None)
         offload_handle, offload_path = self._new_offload_handle_and_path(context)
-
-        offload_message = await self.offload_messages(
+        offloaded = await self.offload_messages(
             role=message.role,
-            content=final_content,
-            messages=[message],
+            content=content,
+            messages=[original_message],
             context=context,
             offload_handle=offload_handle,
             offload_path=offload_path,
             **extra_fields,
             **kwargs,
         )
-        if offload_message is None:
-            return message
-        self._truncate_offload_placeholder_preview_if_large(offload_message, context)
-        log_compression_applied(
-            logger,
-            session_id=resolve_session_id(context),
-            processor=self.processor_type() or type(self).__name__,
-            strategy="adaptive_summary",
-            trigger="offload_threshold",
-            before_chars=content_chars(message.content),
-            after_chars=content_chars(final_content),
-            tool_call_id=str(getattr(message, "tool_call_id", "") or "") or None,
-        )
-        return offload_message
+        if offloaded is not None:
+            self._write_debug_log(
+                context,
+                event="message_offloaded",
+                message=offloaded,
+                original_message=original_message,
+                offload_handle=getattr(offloaded, "offload_handle", None),
+                offload_type=getattr(offloaded, "offload_type", None),
+                offload_path=offload_path,
+                offloaded_content=getattr(offloaded, "content", None),
+            )
+        return offloaded or original_message
 
-    def _should_offload_message(
-            self,
-            message: BaseMessage,
-            context: ModelContext,
-            context_messages: list[BaseMessage] | None = None,
+    def _is_processable_tool_message(
+        self,
+        message: BaseMessage,
+        context_messages: list[BaseMessage],
     ) -> bool:
-        """Check if a message should be offloaded.
-
-        **When adaptive mode is enabled:**
-        - Only processes roles configured by offload_message_type
-        - Uses token count (if available) or character count
-        - Skips messages already marked as offloaded (OffloadMixin)
-
-        Args:
-            message: The message to check.
-            context: Current conversation context.
-
-        Returns:
-            True if the message should be offloaded.
-        """
-        if message.role not in self.config.offload_message_type:
-            return False
-        if isinstance(message, OffloadMixin):
-            return False
-        if isinstance(message, AssistantMessage) and message.tool_calls:
-            return False
-        if context_messages is None:
-            context_messages = context.get_messages()
-        if message.role == "tool" and self._is_protected_tool_message(message, context_messages):
-            return False
-        length = self._message_size(message, context)
-        return length > self.config.large_message_threshold
-
-    def _message_size(self, message: BaseMessage, context: ModelContext) -> int:
-        """Calculate the size of a message for threshold comparison.
-
-        **When adaptive mode is enabled:**
-        - Prioritizes token count via context's token_counter
-        - Falls back to character count / 3 as an approximation of token count
-          (3 is a rough average: English ~4 chars/token, Chinese ~1-2 chars/token)
-
-        Args:
-            message: The message to measure.
-            context: Current conversation context.
-
-        Returns:
-            Token count (preferred) or approximate token count based on character length.
-        """
-        token_counter = context.token_counter()
-        if token_counter is not None:
-            return token_counter.count_messages([message])
-        if isinstance(message.content, str):
-            return len(message.content) // 3
-        try:
-            return len(json.dumps(message.content, ensure_ascii=False)) // 3
-        except TypeError:
-            return len(str(message.content)) // 3
-
-    def _truncate_offload_placeholder_preview_if_large(
-            self,
-            message: BaseMessage,
-            context: ModelContext,
-    ) -> None:
-        if not isinstance(message.content, str):
-            return
-        trigger_token_limit = min(
-            self.config.large_message_threshold,
-            effective_context_budget(context, model_config=self.config.model),
+        return (
+            isinstance(message, ToolMessage)
+            and isinstance(message.content, str)
+            and not isinstance(message, OffloadMixin)
+            and not self._is_protected_tool_message(message, context_messages)
         )
-        if count_messages_tokens(context, [message]) <= trigger_token_limit:
-            return
-        preserved_suffix = self._extract_offload_marker_suffix(message.content)
-
-        def _count(candidate_content: str) -> int:
-            candidate = message.model_copy(update={"content": candidate_content})
-            return count_messages_tokens(context, [candidate])
-
-        truncated_content = truncate_message_content_to_fixed_head_tail_if_over_token_limit(
-            content=message.content,
-            trigger_token_limit=trigger_token_limit,
-            count_content_tokens=_count,
-            preserved_suffix=preserved_suffix,
-        )
-        message.content = truncated_content
 
     @staticmethod
-    def _extract_offload_marker_suffix(content: str) -> str:
+    def _is_rule_compressed_message(message: BaseMessage) -> bool:
+        return bool((getattr(message, "metadata", None) or {}).get("rule_compressed_at"))
+
+    @staticmethod
+    def _truncate_preserving_offload_marker(content: str, max_chars: int) -> str:
         marker_start = content.rfind("[[OFFLOAD:")
         if marker_start < 0:
-            return ""
-        return content[marker_start:]
-
-    def _get_function_call_from_chain(
-            self,
-            tool_message: BaseMessage,
-            context_messages: list[BaseMessage],
-    ) -> Any:
-        """Extract the function call that triggered this tool message.
-
-        **When adaptive mode is enabled:**
-        - Walks backwards through context to find matching assistant message
-        - Correlates tool_call_id with the original function call
-        - Used to provide context for intelligent summarization
-
-        Args:
-            tool_message: The tool response message.
-            context_messages: All messages in the conversation context.
-
-        Returns:
-            The matched raw tool_call object/dict, or None if not found.
-        """
-        for message in reversed(context_messages):
-            if message.role != "assistant":
-                continue
-            tool_calls = getattr(message, "tool_calls", None) or []
-            for tool_call in tool_calls:
-                if ContextUtils.tool_call_matches_id(tool_call, getattr(tool_message, "tool_call_id", None)):
-                    return tool_call
-        return None
-
-    def _get_step_from_chain_default(
-            self,
-            context_messages: list[BaseMessage],
-    ) -> str:
-        """Extract current task using heuristic (last user message).
-
-        **When adaptive mode is enabled:**
-        - Simple heuristic: find the most recent user message
-        - Used when enable_precise_step=False (default)
-        - Faster than LLM-based extraction but less context-aware
-
-        Args:
-            context_messages: All messages in the conversation context.
-
-        Returns:
-            The last user message content as the task description.
-        """
-        for message in reversed(context_messages):
-            if message.role == "user":
-                if isinstance(message.content, str):
-                    return message.content
-                try:
-                    return json.dumps(message.content, ensure_ascii=False)
-                except TypeError:
-                    return str(message.content)
-        return ""
-
-    async def _get_step_from_chain_precise(self, context_messages: list[BaseMessage]) -> str:
-        """Extract current task using LLM (more accurate but slower).
-
-        **When adaptive mode is enabled:**
-        - Uses LLM to understand the current task from conversation
-        - Includes fallback: reduces context if LLM context overflow
-        - Used when enable_precise_step=True
-
-        Args:
-            context_messages: All messages in the conversation context.
-
-        Returns:
-            LLM-generated task summary.
-
-        Raises:
-            ContextExecutionError: if fails after all retries.
-        """
-        messages_to_use = self._select_messages_for_step_summary(context_messages)
-
-        if messages_to_use == "":
-            return ""
-
-        max_retries = 3
-
-        for attempt in range(max_retries):
-            try:
-                context_text = "\n\n".join(
-                    f"[{message.role}] "
-                    f"{(message.content if isinstance(message.content, str) else str(message.content))[:2000]}"
-                    for message in messages_to_use
-                )
-                response = await self._model.invoke(
-                    [UserMessage(content=STEP_SUMMARY_PROMPT.format(context=context_text))]
-                )
-                if isinstance(response.content, str):
-                    return response.content.strip()
-                try:
-                    return json.dumps(response.content, ensure_ascii=False).strip()
-                except TypeError:
-                    return str(response.content).strip()
-            except Exception as exc:
-                if not self._is_context_overflow_error(exc):
-                    raise
-                if attempt >= max_retries - 1 or len(messages_to_use) <= 2:
-                    raise build_error(
-                        StatusCode.CONTEXT_EXECUTION_ERROR,
-                        error_msg=f"Failed to generate precise step summary after {max_retries} attempts: {exc}",
-                    ) from exc
-                messages_to_use = messages_to_use[2:]
-        return ""
-
-    @staticmethod
-    def _is_valid_for_step_summary(msg: BaseMessage) -> bool:
-        """Check if message is valid for step summary extraction.
-
-        Valid messages are:
-        - User messages
-        - Assistant messages without tool_calls
-
-        Args:
-            msg: Message to check.
-
-        Returns:
-            True if message should be included in step summary context.
-        """
-        if msg.role == "user":
-            return True
-        return msg.role == "assistant" and not getattr(msg, "tool_calls", None)
-
-    def _select_messages_for_step_summary(self, context_messages: list[BaseMessage]) -> list[BaseMessage] | str:
-        """Select recent messages for step extraction.
-
-        **Filtering rules (when adaptive mode is enabled):**
-        - Only keep messages with role == 'user'
-        - Only keep messages with role == 'assistant' and no tool_calls (pure conversational responses)
-        - Excluded: ToolMessage, AssistantMessage with tool_calls
-
-        **Fallback logic:**
-        - If filtered message count <= 1, skip precise step and use fallback
-        - Returns empty string (""), caller should use _get_step_from_chain_default
-
-        Args:
-            context_messages: All messages in the conversation context.
-
-        Returns:
-            Subset of messages for step extraction, filtered by type.
-            Returns empty string ("") when filtered count <= 1 to trigger fallback.
-        """
-        filtered = [msg for msg in context_messages if self._is_valid_for_step_summary(msg)]
-
-        if len(filtered) <= 1:
-            return ""
-
-        max_messages = self.config.step_summary_max_context_messages
-        if len(filtered) <= max_messages:
-            return list(filtered)
-        return list(filtered[-max_messages:])
-
-    async def _compress_with_fallback(
-            self,
-            step: str,
-            function_call: Any,
-            tool_content: str,
-    ) -> dict[str, Any] | None:
-        """Compress tool content with fallback on context overflow.
-
-        **When adaptive mode is enabled:**
-        - Builds multiple content attempts (full, truncated, halved)
-        - Retries with shorter content if LLM context overflows
-        - Returns structured JSON with compression results
-
-        Args:
-            step: Current task description.
-            function_call: Function call that triggered this tool response.
-            tool_content: The tool output to compress.
-
-        Returns:
-            Dict with summary and offload_data_explanation.
-            Returns None when compression should be abandoned and the original
-            message should be kept unchanged.
-
-        Raises:
-            ContextExecutionError: if all compression attempts fail.
-        """
-        attempts = self._build_compression_attempts(tool_content)
-
-        for index, content_to_compress in enumerate(attempts, start=1):
-            try:
-                prompt = self._build_compression_prompt(step, function_call, content_to_compress)
-                response = await self._model.invoke([UserMessage(content=prompt)])
-                if isinstance(response.content, str):
-                    response_content = response.content
-                else:
-                    try:
-                        response_content = json.dumps(response.content, ensure_ascii=False)
-                    except TypeError:
-                        response_content = str(response.content)
-                try:
-                    return self._parse_compression_result(response_content)
-                except Exception:
-                    if len(response_content) >= len(tool_content):
-                        return None
-                    return {
-                        "summary": response_content,
-                        "offload_data_explanation": {},
-                    }
-            except Exception as exc:
-                if not self._is_context_overflow_error(exc):
-                    raise
-                if index >= len(attempts):
-                    raise build_error(
-                        StatusCode.CONTEXT_EXECUTION_ERROR,
-                        error_msg=f"Failed to compress message after {len(attempts)} attempts: {exc}",
-                    ) from exc
-        return {}
-
-    def _build_compression_attempts(self, tool_content: str) -> list[str]:
-        """Build fallback attempts for compression.
-
-        **When adaptive mode is enabled:**
-        - Attempt 1: Full content
-        - Attempt 2: Smart truncated to content_max_chars_for_compression
-        - Attempt 3: Halved limit if still too long
-
-        Args:
-            tool_content: The original tool output.
-
-        Returns:
-            List of content strings to try in order.
-        """
-        attempts = [tool_content]
-        max_chars = self.config.content_max_chars_for_compression
-        if len(tool_content) <= max_chars:
-            return attempts
-
-        attempts.append(self._smart_truncate_content(tool_content, max_chars))
-        reduced_limit = max(max_chars // 2, 1)
-        if reduced_limit < max_chars:
-            attempts.append(self._smart_truncate_content(tool_content, reduced_limit))
-        return attempts
-
-    def _smart_truncate_content(self, content: str, max_chars: int) -> str:
-        """Smartly truncate content preserving head, middle, and tail sections.
-
-        **When adaptive mode is enabled:**
-        - Keeps beginning (33%), middle (33%), and end (33%) of content
-        - Marks truncated sections with TRUNCATED_MARKER
-        - Better than simple truncation for LLM comprehension
-
-        Args:
-            content: The content to truncate.
-            max_chars: Maximum characters to keep (including markers).
-
-        Returns:
-            Truncated content with head, middle, and tail preserved.
-        """
-        if len(content) <= max_chars:
-            return content
-        joiner_overhead = 4
-        if max_chars <= len(TRUNCATED_MARKER) * 2 + joiner_overhead + 3:
             return content[:max_chars]
 
-        available_chars = max_chars - len(TRUNCATED_MARKER) * 2 - joiner_overhead
-        head_chars = max(available_chars // 3, 1)
-        tail_chars = max(available_chars // 3, 1)
-        middle_chars = max(available_chars - head_chars - tail_chars, 1)
+        marker = content[marker_start:].strip()
+        body = content[:marker_start].rstrip()
+        marker_separator = "\n...\n"
+        body_budget = max_chars - len(marker) - len(marker_separator)
+        if body_budget <= 0:
+            return marker
+        if len(body) <= body_budget:
+            return f"{body}{marker_separator}{marker}"
 
-        center = len(content) // 2
-        middle_start = max(center - middle_chars // 2, head_chars)
-        middle_end = min(middle_start + middle_chars, len(content) - tail_chars)
-        middle_start = max(head_chars, middle_end - middle_chars)
+        body_separator = "\n...\n"
+        tail_budget = body_budget // 2
+        head_budget = body_budget - len(body_separator) - tail_budget
+        if head_budget <= 0:
+            return f"{body[-body_budget:].lstrip()}{marker_separator}{marker}"
+        return f"{body[:head_budget].rstrip()}{body_separator}{body[-tail_budget:].lstrip()}{marker_separator}{marker}"
 
-        head = content[:head_chars]
-        middle = content[middle_start:middle_end]
-        tail = content[-tail_chars:]
-        return f"{head}\n{TRUNCATED_MARKER}\n{middle}\n{TRUNCATED_MARKER}\n{tail}"
-
-    def _build_compression_prompt(
-            self,
-            step: str,
-            function_call: Any,
-            tool_content: str,
-    ) -> str:
-        """Build the prompt for adaptive compression.
-
-        **When adaptive mode is enabled:**
-        - Includes current task context (step)
-        - Includes function call details
-        - Specifies JSON output schema for structured results
-
-        Args:
-            step: Current task description.
-            function_call: Function call that triggered this tool response.
-            tool_content: The tool output to compress.
-
-        Returns:
-            Formatted prompt string for LLM.
-        """
-        if function_call is None:
-            function_call_text = "N/A"
-        elif isinstance(function_call, str):
-            function_call_text = function_call
-        else:
-            try:
-                function_call_text = json.dumps(function_call, ensure_ascii=False)
-            except TypeError:
-                function_call_text = str(function_call)
-        output_schema = OUTPUT_JSON_SCHEMA.format(summary_max_tokens=self.config.summary_max_tokens)
-        return ADAPTIVE_OFFLOAD_PROMPT_TEMPLATE.format(
-            step=step or "N/A",
-            function_call=function_call_text,
-            tool_content=tool_content,
-            output_json_schema=output_schema,
+    @staticmethod
+    def _rule_compression_requests_original_offload(message: BaseMessage) -> bool:
+        metadata = getattr(message, "metadata", None) or {}
+        details = metadata.get("rule_compression_details") or {}
+        return (
+            metadata.get("rule_compression_type") == "GIT_DIFF"
+            and bool(details.get("should_offload_original"))
+            and not isinstance(message, OffloadMixin)
         )
 
-    def _parse_compression_result(self, response_content: str) -> dict[str, Any]:
-        """Parse LLM compression response into structured dict.
+    def _should_keep_full_rule_compressed_preview(self, message: BaseMessage) -> bool:
+        return self._rule_compression_requests_original_offload(message)
 
-        **When adaptive mode is enabled:**
-        - Extracts JSON from LLM response (handles markdown wrapping)
-        - Validates required 'summary' field
-        - Returns structured dict with summary and offload_data_explanation
+    def _context_occupancy_tokens(self, context: ModelContext) -> int:
+        return self._count_messages_tokens(context, context.get_messages(), usage_aware=True)
 
-        Args:
-            response_content: Raw LLM response string.
+    def _ttl_occupancy_token_threshold(self, context: ModelContext) -> int:
+        return resolve_ratio_token_threshold(self._context_max(context), self._ttl_context_occupancy_ratio())
 
-        Returns:
-            Parsed dictionary with compression results.
+    def _add_message_token_threshold(self, context: ModelContext) -> int:
+        return resolve_ratio_token_threshold(self._context_max(context), self._add_message_threshold_ratio())
 
-        Raises:
-            ContextExecutionError: if JSON parsing fails or summary missing.
-        """
-        try:
-            result = json.loads(response_content.strip())
-        except json.JSONDecodeError as original_exc:
-            json_start = response_content.find("{")
-            json_end = response_content.rfind("}")
-            if json_start < 0 or json_end <= json_start:
-                raise build_error(
-                    StatusCode.CONTEXT_EXECUTION_ERROR,
-                    error_msg=f"No JSON found in compression result: {response_content[:200]}",
-                ) from original_exc
-            try:
-                result = json.loads(response_content[json_start:json_end + 1])
-            except json.JSONDecodeError as exc:
-                raise build_error(
-                    StatusCode.CONTEXT_EXECUTION_ERROR,
-                    error_msg=f"Failed to parse compression result as JSON: {response_content[:200]}",
-                ) from exc
+    def _ttl_message_token_threshold(self, context: ModelContext) -> int:
+        return resolve_ratio_token_threshold(self._context_max(context), self._ttl_message_threshold_ratio())
 
-        if "summary" not in result:
-            raise build_error(
-                StatusCode.CONTEXT_EXECUTION_ERROR,
-                error_msg="Missing 'summary' field in compression result",
+    def _add_message_max_chars(self, context: ModelContext) -> int:
+        return self._character_budget(context, self._add_message_threshold_ratio())
+
+    def _ttl_message_max_chars(self, context: ModelContext) -> int:
+        return self._character_budget(context, self._ttl_message_threshold_ratio())
+
+    def _character_budget(self, context: ModelContext, ratio: float) -> int:
+        # token 阈值 (context_max * ratio) 反推为字符阈值；×3 与 fallback
+        # 估算 len//3 互逆，保证字符截断阈值与 token 触发阈值口径一致。
+        return max(int(self._context_max(context) * 3 * ratio), 1)
+
+    def _context_max(self, context: ModelContext) -> int:
+        return resolve_context_max(context)
+
+    def _count_messages_tokens(
+        self,
+        context: ModelContext,
+        messages: list[BaseMessage],
+        *,
+        usage_aware: bool = False,
+    ) -> int:
+        return count_messages_tokens(
+            messages,
+            context.token_counter(),
+            self.processor_type(),
+            usage_aware=usage_aware,
+        )
+
+    def _head_tail_preview(self, content: str, *, description: str) -> str:
+        keep_chars = self._offload_preview_head_tail_chars()
+        if keep_chars <= 0:
+            return f"[{description}]"
+        if len(content) <= keep_chars * 2:
+            return content
+        return f"{content[:keep_chars]}\n{OMIT_STRING} [{description}] {OMIT_STRING}\n{content[-keep_chars:]}"
+
+    def _offload_strategy(self) -> OffloadStrategy:
+        return _OFFLOAD_STRATEGY
+
+    def _should_try_rule_compression(self) -> bool:
+        return self._offload_strategy() != "truncate_only"
+
+    def _should_fallback_to_plain_offload(self) -> bool:
+        return self._offload_strategy() != "rule_only"
+
+    def _should_truncate_rule_preview(self) -> bool:
+        return self._offload_strategy() == "rule_then_truncate"
+
+    def _add_message_threshold_ratio(self) -> float:
+        return float(getattr(self.config, "add_message_threshold_ratio", 0.2))
+
+    def _ttl_context_occupancy_ratio(self) -> float:
+        return float(getattr(self.config, "ttl_context_occupancy_ratio", 0.5))
+
+    def _ttl_message_threshold_ratio(self) -> float:
+        return float(getattr(self.config, "ttl_message_threshold_ratio", 0.1))
+
+    def _offload_preview_head_tail_chars(self) -> int:
+        return _OFFLOAD_PREVIEW_HEAD_TAIL_CHARS
+
+    def _write_debug_log(
+        self,
+        context: ModelContext,
+        *,
+        event: str,
+        message: BaseMessage | None = None,
+        **payload: Any,
+    ) -> None:
+        if not getattr(self.config, "enable_debug_dump", False):
+            return
+        log_path = self._debug_log_path(context)
+        record = {
+            "event": event,
+            "session_id": safe_context_value(context, "session_id", "unknown_session"),
+            "context_id": safe_context_value(context, "context_id", "unknown_context"),
+        }
+        if message is not None:
+            record.update(
+                {
+                    "role": getattr(message, "role", None),
+                    "tool_call_id": getattr(message, "tool_call_id", None),
+                    "message_metadata": getattr(message, "metadata", None) or {},
+                }
             )
-        return result
+        record.update(payload)
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as handle:
+                json.dump(record, handle, ensure_ascii=False, default=str)
+                handle.write("\n")
+        except Exception as exc:
+            logger.warning("[MessageSummaryOffloader] failed to write debug log: %s", exc)
 
-    def _is_context_overflow_error(self, exc: Exception) -> bool:
-        """Detect a provider context overflow using the shared matcher."""
-        return ContextEngine.is_context_overflow_error(exc)
+    def _debug_log_path(self, context: ModelContext) -> str:
+        return os.path.join(self._debug_log_dir(context), MESSAGE_OFFLOADER_DEBUG_LOG_FILE)
 
-    def _validate_config(self):
-        """Skip truncation-specific parent validation."""
-        return
+    def _debug_log_dir(self, context: ModelContext) -> str:
+        return resolve_debug_dir(
+            context,
+            getattr(self.config, "debug_dump_dir", None),
+            env_var=MESSAGE_OFFLOADER_DEBUG_LOG_DIR_ENV,
+            default_subdir="message_offloader_debug_logs",
+            fallback_when_no_workspace=True,
+            abspath=True,
+        )
+
+    @staticmethod
+    def _replace_window_messages(
+        context_window: ContextWindow,
+        processed_messages: list[BaseMessage],
+    ) -> None:
+        replacements = {
+            MessageSummaryOffloader._message_id(message): message
+            for message in processed_messages
+            if MessageSummaryOffloader._message_id(message)
+        }
+        context_window.context_messages = [
+            replacements.get(MessageSummaryOffloader._message_id(message), message)
+            for message in context_window.context_messages
+        ]
+
+    @staticmethod
+    def _message_id(message: BaseMessage) -> str | None:
+        return (getattr(message, "metadata", None) or {}).get("context_message_id")
+
+    def _new_offload_handle_and_path(self, context: ModelContext) -> tuple[str, str | None]:
+        offload_handle = uuid.uuid4().hex
+        workspace_dir = context.workspace_dir()
+        if not workspace_dir:
+            return offload_handle, None
+        file_name = f"{self.processor_type()}_{offload_handle}.json"
+        return (
+            offload_handle,
+            os.path.join(
+                workspace_dir,
+                "context",
+                f"{context.session_id()}_context",
+                "offload",
+                file_name,
+            ),
+        )
+
+    def _is_protected_tool_message(
+        self,
+        message: BaseMessage,
+        context_messages: list[BaseMessage],
+    ) -> bool:
+        return ContextUtils.is_protected_tool_message(
+            message,
+            context_messages,
+            getattr(self.config, "protected_tool_names", ["read_file"]),
+        )
+
+    def load_state(self, state: dict[str, Any]) -> None:
+        _ = state
+
+    def save_state(self) -> dict[str, Any]:
+        return {}

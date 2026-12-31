@@ -1,13 +1,14 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 from typing import Any, Dict
-from pydantic import Field, BaseModel
+
+from pydantic import BaseModel, Field
 
 from openjiuwen.core.foundation.llm import (
-    ToolMessage,
-    UserMessage,
     AssistantMessage,
     SystemMessage,
+    ToolMessage,
+    UserMessage,
 )
 
 
@@ -55,6 +56,13 @@ class OffloadToolMessage(ToolMessage, OffloadMixin):
     pass
 
 
+_OFFLOAD_MESSAGE_CLASSES = {
+    "assistant": OffloadAssistantMessage,
+    "tool": OffloadToolMessage,
+    "system": OffloadSystemMessage,
+}
+
+
 def create_offload_message(
         role: str,
         content: str,
@@ -64,31 +72,10 @@ def create_offload_message(
 ):
     kwargs.pop("role", None)
     kwargs.pop("content", None)
-    if role == "assistant":
-        return OffloadAssistantMessage(
-            content=content,
-            offload_handle=offload_handle,
-            offload_type=offload_type,
-            **kwargs
-        )
-    elif role == "tool":
-        return OffloadToolMessage(
-            content=content,
-            offload_handle=offload_handle,
-            offload_type=offload_type,
-            **kwargs
-        )
-    elif role == "system":
-        return OffloadSystemMessage(
-            content=content,
-            offload_handle=offload_handle,
-            offload_type=offload_type,
-            **kwargs
-        )
-    else:
-        return OffloadUserMessage(
-            content=content,
-            offload_handle=offload_handle,
-            offload_type=offload_type,
-            **kwargs
-        )
+    message_cls = _OFFLOAD_MESSAGE_CLASSES.get(role, OffloadUserMessage)
+    return message_cls(
+        content=content,
+        offload_handle=offload_handle,
+        offload_type=offload_type,
+        **kwargs,
+    )

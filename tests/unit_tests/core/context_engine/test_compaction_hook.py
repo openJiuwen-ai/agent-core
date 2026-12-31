@@ -331,7 +331,7 @@ def test_installed_forked_processors_have_isolated_candidate_state(name):
 @pytest.mark.parametrize("instructions", [None, "keep project constraints"])
 def test_compaction_instructions_change_only_draft_memory_policy(instructions):
     from openjiuwen.core.context_engine.processor.compressor.full_compact_processor import FullCompactProcessor
-    from openjiuwen.core.context_engine.processor.forked import SessionMemoryCompressor, SessionMemoryCompressorConfig
+    from openjiuwen.core.context_engine import SessionMemoryCompressor, SessionMemoryCompressorConfig
 
     full = FullCompactProcessor(FullCompactProcessorConfig(session_memory_enabled=True))
     memory = SessionMemoryCompressor(SessionMemoryCompressorConfig(enabled=True))
@@ -346,8 +346,8 @@ def test_compaction_instructions_change_only_draft_memory_policy(instructions):
 
 @pytest.mark.asyncio
 async def test_forked_executor_keeps_live_response_and_applies_draft_instructions():
-    from openjiuwen.core.context_engine.processor.forked import DialogueCompressor, DialogueCompressorConfig
-    from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+    from openjiuwen.core.context_engine import DialogueCompressor, DialogueCompressorConfig
+    from openjiuwen.core.context_engine.processor.compressor.support.compression_executor import (
         CompressionError,
         CompressionRequest,
     )

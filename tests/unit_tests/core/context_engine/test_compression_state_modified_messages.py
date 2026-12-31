@@ -11,7 +11,7 @@ from openjiuwen.core.context_engine.context.processor_state_recorder import (
     ContextProcessorStateInput,
     ContextProcessorStateRecorder,
 )
-from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
+from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import (
     MessageSummaryOffloaderConfig,
 )
 from openjiuwen.core.context_engine.schema.messages import OffloadMixin, create_offload_message
@@ -106,7 +106,6 @@ def test_started_state_reports_no_modified_messages():
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("refactored_context_processors")
 async def test_offloader_completion_state_names_the_offloaded_tool_message(tmp_path):
     engine = ContextEngine(
         ContextEngineConfig(context_window_tokens=100, enable_tiktoken_counter=True),

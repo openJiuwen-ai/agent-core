@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
-from openjiuwen.core.context_engine.processor.forked.compressor.recall import (
+from openjiuwen.core.context_engine.processor.compressor.recall import (
     CompressionRecallError,
     recall_compressed_context,
 )

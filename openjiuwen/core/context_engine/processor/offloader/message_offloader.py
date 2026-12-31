@@ -1,22 +1,21 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
-import fnmatch
-import json
 import os
 import uuid
-from typing import List, Dict, Any, Literal, Tuple, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
 from pydantic import BaseModel, Field
 
-from openjiuwen.core.common.logging import logger
-from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.context_engine.context_engine import ContextEngine
-from openjiuwen.core.context_engine.processor.base import ContextProcessor, ContextEvent
+from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine.base import ModelContext
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
+from openjiuwen.core.context_engine.context_engine import ContextEngine
+from openjiuwen.core.context_engine.processor.base import ContextEvent, ContextProcessor
 from openjiuwen.core.context_engine.schema.messages import OffloadMixin
-from openjiuwen.core.foundation.llm import BaseMessage, ToolMessage
+from openjiuwen.core.foundation.llm import BaseMessage
 
 
 class MessageOffloaderConfig(BaseModel):
@@ -155,7 +154,7 @@ class MessageOffloader(ContextProcessor):
         extra_fields.pop("role", None)
         extra_fields.pop("content", None)
         offload_handle, offload_path = self._new_offload_handle_and_path(context)
-        offload_message = await self.offload_messages(
+        return await self.offload_messages(
             role=message.role,
             content=trimmed_content,
             messages=[message],
@@ -165,13 +164,18 @@ class MessageOffloader(ContextProcessor):
             **extra_fields,
             **kwargs
         )
-        return offload_message
 
-    def _new_offload_handle_and_path(self, context: ModelContext) -> tuple[str, str | None]:
+    def _new_offload_handle_and_path(
+            self,
+            context: ModelContext,
+            *,
+            file_prefix: str | None = None,
+    ) -> tuple[str, str | None]:
         offload_handle = uuid.uuid4().hex
         session_id = context.session_id()
         workspace_dir = context.workspace_dir()
-        file_name = f"{self.processor_type()}_{offload_handle}.json"
+        prefix = file_prefix or self.processor_type()
+        file_name = f"{prefix}_{offload_handle}.json"
         if workspace_dir:
             return (
                 offload_handle,
@@ -233,6 +237,7 @@ class MessageOffloader(ContextProcessor):
         context_messages: List[BaseMessage],
         context: ModelContext,
     ) -> bool:
+        _ = context
         if message.role not in self.config.offload_message_type:
             return False
         if not isinstance(getattr(message, "content", None), str):
@@ -241,50 +246,24 @@ class MessageOffloader(ContextProcessor):
             return False
         if isinstance(message, OffloadMixin):
             return False
-        if self._is_protected_tool_message(message, context_messages):
-            return False
-        return True
+        return not self._is_protected_tool_message(message, context_messages)
 
     def _is_protected_tool_message(
         self,
         message: BaseMessage,
         context_messages: List[BaseMessage],
     ) -> bool:
-        if not isinstance(message, ToolMessage):
-            return False
-        tool_call = self._resolve_tool_call_from_message(message, context_messages)
-        if not tool_call:
-            return False
-
-        tool_name = ContextUtils.extract_tool_name(tool_call)
-        tool_args = self._extract_tool_args(tool_call)
-
-        for protected in self.config.protected_tool_names:
-            if ":" in protected:
-                protected_tool, protected_pattern = protected.split(":", 1)
-                if tool_name == protected_tool:
-                    if self._match_pattern(tool_args, protected_pattern):
-                        return True
-            else:
-                if tool_name == protected:
-                    return True
-
-        return False
+        return ContextUtils.is_protected_tool_message(
+            message,
+            context_messages,
+            self.config.protected_tool_names,
+        )
 
     def _resolve_tool_call_from_message(
         self,
         message: BaseMessage,
         context_messages: List[BaseMessage],
     ) -> Optional[Any]:
-        """Look up the tool_call object that corresponds to a tool message by traversing context backwards.
-
-        Args:
-            message: ToolMessage to look up.
-            context_messages: Context message list.
-
-        Returns:
-            The matching tool_call object, or None if not found.
-        """
         return ContextUtils.resolve_tool_call_from_message(message, context_messages)
 
     def _resolve_tool_name_from_message(
@@ -292,76 +271,8 @@ class MessageOffloader(ContextProcessor):
         message: BaseMessage,
         context_messages: List[BaseMessage],
     ) -> Optional[str]:
-        """Look up the tool name that corresponds to a tool message by traversing context backwards.
-
-        Args:
-            message: ToolMessage to look up.
-            context_messages: Context message list.
-
-        Returns:
-            Tool name string, or None if not found.
-        """
         return ContextUtils.resolve_tool_name_from_message(message, context_messages)
 
     @staticmethod
     def _extract_tool_args(tool_call: Any) -> dict[str, Any]:
-        """Extract argument dictionary from a tool_call object.
-
-        Args:
-            tool_call: tool_call object (dict or object with attributes).
-
-        Returns:
-            Argument dict, or empty dict on failure.
-        """
-        if isinstance(tool_call, dict):
-            function = tool_call.get("function")
-            if isinstance(function, dict):
-                args_str = function.get("arguments")
-                if isinstance(args_str, str):
-                    try:
-                        return json.loads(args_str)
-                    except json.JSONDecodeError:
-                        return {}
-                if isinstance(args_str, dict):
-                    return args_str
-            args_str = tool_call.get("arguments")
-            if isinstance(args_str, str):
-                try:
-                    return json.loads(args_str)
-                except json.JSONDecodeError:
-                    return {}
-            if isinstance(args_str, dict):
-                return args_str
-
-        # Attribute-based access
-        function = getattr(tool_call, "function", None)
-        if function is not None:
-            args_str = getattr(function, "arguments", None)
-        else:
-            args_str = getattr(tool_call, "arguments", None)
-
-        if isinstance(args_str, dict):
-            return args_str
-        if isinstance(args_str, str):
-            try:
-                return json.loads(args_str)
-            except json.JSONDecodeError:
-                return {}
-        return {}
-
-    @staticmethod
-    def _match_pattern(args: dict[str, Any], pattern: str) -> bool:
-        """Check if any argument value matches a fnmatch wildcard pattern.
-
-        Args:
-            args: Argument dictionary.
-            pattern: fnmatch wildcard pattern, e.g. "*.md", "path/to/*.py".
-
-        Returns:
-            True if any argument value matches the pattern.
-        """
-
-        for value in args.values():
-            if isinstance(value, str) and fnmatch.fnmatch(value, pattern):
-                return True
-        return False
+        return ContextUtils.extract_tool_args(tool_call)

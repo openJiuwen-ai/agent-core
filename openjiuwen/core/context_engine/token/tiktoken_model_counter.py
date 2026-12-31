@@ -11,9 +11,8 @@ from typing import List
 
 from openjiuwen.core.context_engine.token.base import TokenCounter
 from openjiuwen.core.context_engine.token.native_tokenizer_counter import NativeTokenizerCounter
-from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage
+from openjiuwen.core.foundation.llm import BaseMessage
 from openjiuwen.core.foundation.tool import ToolInfo
-
 
 # Kimi K2/K2.5/K2.6/K2.7/K3 use the same base BPE pre-tokenization rule. The
 # model repositories provide the special-token ID map in tokenizer_config.json;
@@ -126,36 +125,15 @@ class TiktokenModelCounter(TokenCounter):
         return len(self._encoding.encode(str(text), allowed_special="all"))
 
     def count_messages(self, messages: List[BaseMessage], *, model: str = "", **kwargs) -> int:
-        if not messages:
-            return 0
-        total = 0
-        for message in messages:
-            content = NativeTokenizerCounter.content_text(message.content)
-            piece = f"<|start|>{message.role}\n{content}<|end|>"
-            total += self.count(piece, model=model, **kwargs)
-            if isinstance(message, AssistantMessage) and message.tool_calls:
-                total += self.count(
-                    json.dumps([call.model_dump() for call in message.tool_calls], ensure_ascii=False),
-                    model=model,
-                    **kwargs,
-                )
-        return total + 3
+        return self._count_messages_default(
+            messages,
+            content_formatter=NativeTokenizerCounter.content_text,
+            model=model,
+            **kwargs,
+        )
 
     def count_tools(self, tools: List[ToolInfo], *, model: str = "", **kwargs) -> int:
-        if not tools:
-            return 0
-        total = 0
-        for index, tool in enumerate(tools):
-            function_obj = {
-                "name": tool.name,
-                "description": tool.description or "",
-                "parameters": tool.parameters,
-            }
-            piece = f"<|start|>functions.{tool.name}:{index}\n"
-            piece += json.dumps(function_obj, ensure_ascii=False, separators=(",", ":"))
-            piece += "<|end|>"
-            total += self.count(piece, model=model, **kwargs)
-        return total + 3
+        return self._count_tools_default(tools, model=model, **kwargs)
 
 
 def _load_special_tokens(

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 
-import openjiuwen.core.context_engine.processor.forked.offloader.rule_compression.pipeline as pipeline_module
+import openjiuwen.core.context_engine.processor.offloader.rule_compression.pipeline as pipeline_module
 from openjiuwen.core.context_engine.processor.compression_events import (
     content_chars,
     count_messages_tokens_if_available,
@@ -21,10 +21,10 @@ from openjiuwen.core.context_engine.processor.compression_events import (
     messages_total_chars,
     resolve_session_id,
 )
-from openjiuwen.core.context_engine.processor.forked.offloader.rule_compression.pipeline import (
+from openjiuwen.core.context_engine.processor.offloader.rule_compression.pipeline import (
     RuleCompressionPipeline,
 )
-from openjiuwen.core.context_engine.processor.forked.offloader.rule_compression.types import (
+from openjiuwen.core.context_engine.processor.offloader.rule_compression.types import (
     ContentType,
     RuleCompressionResult,
 )

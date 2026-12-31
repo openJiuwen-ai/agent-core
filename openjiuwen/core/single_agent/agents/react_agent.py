@@ -284,7 +284,7 @@ def _write_llm_request_debug_record(
         return
 
     try:
-        from openjiuwen.core.context_engine.processor.forked.support.context_debug import (
+        from openjiuwen.core.context_engine.processor.support.context_debug import (
             write_llm_request_record,
         )
 

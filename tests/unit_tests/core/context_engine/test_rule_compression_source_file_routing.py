@@ -7,15 +7,15 @@ import json
 import pytest
 
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig
-from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
+from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import (
     MessageSummaryOffloaderConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.offloader.rule_compression import (
+from openjiuwen.core.context_engine.processor.offloader.rule_compression import (
     ContentType,
     RuleContentRouter,
     RuleContext,
 )
-from openjiuwen.core.context_engine.processor.forked.offloader.rule_compression.common import (
+from openjiuwen.core.context_engine.processor.offloader.rule_compression.common import (
     extract_file_path_argument,
     is_source_file_path,
 )
@@ -167,7 +167,6 @@ def test_extract_file_path_argument(tool_arguments: object, expected: str | None
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("refactored_context_processors")
 async def test_offloader_keeps_source_file_verbatim_in_preview_and_offloads_original(tmp_path):
     engine = ContextEngine(
         ContextEngineConfig(context_window_tokens=1000, enable_tiktoken_counter=True),

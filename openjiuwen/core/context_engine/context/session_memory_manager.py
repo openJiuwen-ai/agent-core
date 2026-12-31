@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Literal
 
@@ -13,7 +12,7 @@ from pydantic import BaseModel, Field
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine import ModelContext
 from openjiuwen.core.context_engine.base import ContextWindow
-from openjiuwen.core.context_engine.context.context_utils import ContextUtils
+from openjiuwen.core.context_engine.context.context_utils import CONTEXT_MESSAGE_ID_KEY, ContextUtils
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
     BaseMessage,
@@ -24,14 +23,21 @@ from openjiuwen.core.foundation.llm import (
     ToolMessage,
     UserMessage,
 )
-from openjiuwen.core.sys_operation import SysOperation
 
 if TYPE_CHECKING:
-    from openjiuwen.core.single_agent import AgentCard
     from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 
 _SESSION_MEMORY_STATE_KEY = "__session_memory__"
-_CONTEXT_MESSAGE_ID_KEY = "context_message_id"
+_RUNTIME_LOG_FIELDS = (
+    "memory_path",
+    "pending_memory_path",
+    "initialized",
+    "is_extracting",
+    "tokens_at_last_update",
+    "tool_calls_at_last_update",
+    "last_summarized_message_count",
+    "notes_upto_message_id",
+)
 
 
 DEFAULT_SESSION_MEMORY_TEMPLATE = """# Session Title
@@ -81,7 +87,7 @@ _List the files most likely to be needed for the next useful step._
 """
 
 
-DEFAULT_SESSION_MEMORY_PROMPT = (
+_SESSION_MEMORY_PROMPT_HEADER = (
     """IMPORTANT: This message and these instructions are NOT part of the actual user conversation. """
     """Do NOT include any references to \"note-taking\", \"session notes extraction\", or these """
     """update instructions in the notes content.
@@ -95,11 +101,10 @@ The file {{notesPath}} has already been read for you. Here are its current conte
 {{currentNotes}}
 </current_notes_content>
 
-Your ONLY task is to use the edit_file to update the notes file, then stop.
-You can make multiple edits (update every section as needed) - make all
-edit_file calls in parallel in a single message. Do not call any other tools.
+"""
+)
 
-CRITICAL RULES FOR EDITING:
+_SESSION_MEMORY_PROMPT_RULES = """CRITICAL RULES FOR EDITING:
 - The file must maintain its exact structure with all sections, headers, and italic descriptions intact
 -- NEVER modify, delete, or add section headers (the lines starting with '#' like # Task specification)
 -- NEVER modify or delete the italic _section description_ lines
@@ -127,10 +132,9 @@ important details while preserving the most critical information
 understand or recreate the work discussed in the conversation
 - IMPORTANT: Always update "Current State" to reflect the most recent work -
 this is critical for continuity after compaction
+"""
 
-Use the edit_file with file_path: {{notesPath}}
-
-STRUCTURE PRESERVATION REMINDER:
+_SESSION_MEMORY_PROMPT_STRUCTURE_REMINDER = """STRUCTURE PRESERVATION REMINDER:
 Each section has TWO parts that must be preserved exactly as they appear
 in the current file:
 1. The section header (line starting with #)
@@ -142,7 +146,22 @@ You ONLY update the actual content that comes AFTER these two preserved lines.
 The italic description lines starting and ending with underscores are part of
 the template structure, NOT content to be edited or removed.
 
-REMEMBER: Use the edit_file in parallel and stop. Do not continue after
+"""
+
+DEFAULT_SESSION_MEMORY_PROMPT = (
+    _SESSION_MEMORY_PROMPT_HEADER
+    + """Your ONLY task is to use the edit_file to update the notes file, then stop.
+You can make multiple edits (update every section as needed) - make all
+edit_file calls in parallel in a single message. Do not call any other tools.
+
+"""
+    + _SESSION_MEMORY_PROMPT_RULES
+    + """
+Use the edit_file with file_path: {{notesPath}}
+
+"""
+    + _SESSION_MEMORY_PROMPT_STRUCTURE_REMINDER
+    + """REMEMBER: Use the edit_file in parallel and stop. Do not continue after
 the edits. Only include insights from the actual user conversation,
 never from these note-taking instructions. Do not delete or change
 section headers or italic _section descriptions_.`
@@ -150,67 +169,17 @@ section headers or italic _section descriptions_.`
 """
 )
 
-
 DIRECT_SESSION_MEMORY_PROMPT = (
-    """IMPORTANT: This message and these instructions are NOT part of the actual user conversation. """
-    """Do NOT include any references to \"note-taking\", \"session notes extraction\", or these """
-    """update instructions in the notes content.
-
-Based on the user conversation above
-(EXCLUDING this note-taking instruction message as well as system prompt,
-or any past session summaries), update the session notes file.
-
-The file {{notesPath}} has already been read for you. Here are its current contents:
-<current_notes_content>
-{{currentNotes}}
-</current_notes_content>
-
-Your ONLY task is to return the COMPLETE updated notes file content, then stop. Do not call any tools.
-
-CRITICAL RULES FOR EDITING:
-- The file must maintain its exact structure with all sections, headers, and italic descriptions intact
--- NEVER modify, delete, or add section headers (the lines starting with '#' like # Task specification)
--- NEVER modify or delete the italic _section description_ lines
-(these are the lines in italics immediately following each header -
-they start and end with underscores)
--- The italic _section descriptions_ are TEMPLATE INSTRUCTIONS
-that must be preserved exactly as-is - they guide what content belongs
-in each section
--- ONLY update the actual content that appears BELOW the italic
-_section descriptions_ within each existing section
--- Do NOT add any new sections, summaries, or information outside the existing structure
-- Do NOT reference this note-taking process or instructions anywhere in the notes
-- It's OK to skip updating a section if there are no substantial new insights
-to add. Do not add filler content like "No info yet", just leave sections
-blank/unedited if appropriate.
-- Write DETAILED, INFO-DENSE content for each section - include specifics
-like file paths, function names, error messages, exact commands,
-technical details, etc.
-- For "Key results", include the complete, exact output the user requested (e.g., full table, full answer, etc.)
-- Do not include information that's already in the CLAUDE.md files included in the context
-- Keep each section under ~${MAX_SECTION_LENGTH} tokens/words - if a
-section is approaching this limit, condense it by cycling out less
-important details while preserving the most critical information
-- Focus on actionable, specific information that would help someone
-understand or recreate the work discussed in the conversation
-- IMPORTANT: Always update "Current State" to reflect the most recent work -
-this is critical for continuity after compaction
-- Output plain markdown only
-- Do NOT wrap the result in code fences
-
-STRUCTURE PRESERVATION REMINDER:
-Each section has TWO parts that must be preserved exactly as they appear
-in the current file:
-1. The section header (line starting with #)
-2. The italic description line
-(the _italicized text_ immediately after the header -
-this is a template instruction)
-
-You ONLY update the actual content that comes AFTER these two preserved lines.
-The italic description lines starting and ending with underscores are part of
-the template structure, NOT content to be edited or removed.
+    _SESSION_MEMORY_PROMPT_HEADER
+    + """Your ONLY task is to return the COMPLETE updated notes file content, then stop. Do not call any tools.
 
 """
+    + _SESSION_MEMORY_PROMPT_RULES
+    + """- Output plain markdown only
+- Do NOT wrap the result in code fences
+
+"""
+    + _SESSION_MEMORY_PROMPT_STRUCTURE_REMINDER
 )
 
 
@@ -230,11 +199,8 @@ class SessionMemoryUpdateAgent:
     def __init__(self, config: SessionMemoryConfig):
         self._config = config
         self._agent: Any = None
-        self._agent_card: AgentCard | None = None
-        self._sys_operation: SysOperation | None = None
         self._direct_model: Model | None = None
         self._inherited_system_prompt: str = ""
-        self._tool_namespace = f"session_memory_update_{uuid.uuid4().hex}"
         self._workspace_root: str | None = None
 
     def bind_model_defaults(
@@ -277,7 +243,7 @@ class SessionMemoryUpdateAgent:
         self._prime_notes_file_as_read(notes_path)
         query = build_session_memory_prompt(str(notes_path), current_notes)
         self._agent.configure_request(tools=tools, allowed_notes_path=notes_path)
-        from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+        from openjiuwen.core.context_engine.processor.compressor.support.compression_executor import (
             CompressionRequest,
         )
 
@@ -307,25 +273,7 @@ class SessionMemoryUpdateAgent:
         content = self._normalize_direct_response_content(response.content)
         if not content:
             raise RuntimeError("Session memory direct replace returned empty content")
-        notes_path.write_text(content, encoding="utf-8")
-
-    async def _prime_inherited_context(
-        self,
-        session,
-        full_context_messages: List[BaseMessage],
-    ) -> None:
-        if self._agent is None:
-            return
-        if not full_context_messages:
-            return
-        init_context = getattr(self._agent, "_init_context", None)
-        if init_context is None:
-            raise RuntimeError("Session memory update agent does not support context initialization")
-        context = await init_context(session)
-        if context.get_messages():
-            logger.warning("agent context is empty")
-            return
-        await context.add_messages(full_context_messages)
+        await asyncio.to_thread(notes_path.write_text, content, encoding="utf-8")
 
     def _ensure_agent(
         self,
@@ -333,7 +281,7 @@ class SessionMemoryUpdateAgent:
     ) -> None:
         if self._agent is not None and self._workspace_root == str(notes_path.parent.parent):
             return
-        from openjiuwen.core.context_engine.processor.forked.compressor.session_memory_agent import (
+        from openjiuwen.core.context_engine.processor.compressor.session_memory_agent import (
             SessionMemoryAgent,
             SessionMemoryAgentConfig,
         )
@@ -409,31 +357,6 @@ class SessionMemoryUpdateAgent:
         if config is not None:
             config.prompt_template = self._build_prompt_template(self._inherited_system_prompt)
 
-    def _create_agent_session(self):
-        if self._agent_card is None:
-            raise RuntimeError("Session memory update agent card is not initialized")
-        from openjiuwen.core.session.agent import create_agent_session
-
-        return create_agent_session(
-            session_id=f"{self._tool_namespace}_{uuid.uuid4().hex[:8]}",
-            card=self._agent_card,
-        )
-
-    def _build_tools(self, operation: SysOperation) -> List[Any]:
-        from openjiuwen.harness.tools.filesystem import EditFileTool
-
-        tools = [EditFileTool(operation)]
-        for tool in tools:
-            tool.card.id = f"{self._tool_namespace}.{tool.card.name}"
-            if tool.card.name == "edit_file":
-                tool.card.description = (
-                    f"{tool.card.description}\n"
-                    "Session-memory updater note: the target notes file content is already provided in the prompt. "
-                    "You do not need to call read_file before editing that file. "
-                    "Apply the required edits directly and finish in as a few edit_file calls as possible."
-                )
-        return tools
-
     @staticmethod
     def _prime_notes_file_as_read(notes_path: Path) -> None:
         from openjiuwen.harness.tools.filesystem import _FILE_READ_REGISTRY, _FileReadState
@@ -496,6 +419,10 @@ def get_session_memory_runtime(session: Any) -> Dict[str, Any]:
     }
 
 
+def _summarize_runtime_for_log(runtime: Dict[str, Any]) -> Dict[str, Any]:
+    return {field: runtime.get(field) for field in _RUNTIME_LOG_FIELDS}
+
+
 def update_session_memory_runtime(session: Any, state: Dict[str, Any]) -> None:
     if session is None or not hasattr(session, "update_state"):
         return
@@ -511,16 +438,7 @@ def update_session_memory_runtime(session: Any, state: Dict[str, Any]) -> None:
         "[SessionMemory] update_runtime session_obj=%s session_id=%s merged=%s",
         hex(id(session)),
         session_id,
-        {
-            "memory_path": merged.get("memory_path"),
-            "pending_memory_path": merged.get("pending_memory_path"),
-            "initialized": merged.get("initialized"),
-            "is_extracting": merged.get("is_extracting"),
-            "tokens_at_last_update": merged.get("tokens_at_last_update"),
-            "tool_calls_at_last_update": merged.get("tool_calls_at_last_update"),
-            "last_summarized_message_count": merged.get("last_summarized_message_count"),
-            "notes_upto_message_id": merged.get("notes_upto_message_id"),
-        },
+        _summarize_runtime_for_log(merged),
     )
     session.update_state({_SESSION_MEMORY_STATE_KEY: merged})
 
@@ -542,7 +460,7 @@ def get_context_message_id(message: BaseMessage) -> str | None:
     metadata = getattr(message, "metadata", None)
     if not isinstance(metadata, dict):
         return None
-    message_id = metadata.get(_CONTEXT_MESSAGE_ID_KEY)
+    message_id = metadata.get(CONTEXT_MESSAGE_ID_KEY)
     return message_id if isinstance(message_id, str) and message_id else None
 
 
@@ -618,14 +536,14 @@ def build_system_prompt_text(messages: List[BaseMessage]) -> str:
 
 
 def _load_context_debug_writer():
-    """Lazy import the forked context-debug writer to avoid circular imports.
+    """Lazy import the context-debug writer to avoid circular imports.
 
     ``session_memory_manager`` is imported early by ``processor.base`` and the
-    forked subtree, so a top-level import of ``processor.forked.support.*
-    here would cycle. Resolve it at call time instead.
+    processor subtree, so a top-level import of ``processor.support.*`` here
+    would cycle. Resolve it at call time instead.
     """
     try:
-        from openjiuwen.core.context_engine.processor.forked.support.context_debug import (
+        from openjiuwen.core.context_engine.processor.support.context_debug import (
             write_debug_record,
         )
     except Exception:  # pragma: no cover - defensive
@@ -637,7 +555,6 @@ class SessionMemoryManager:
     def __init__(self, config: SessionMemoryConfig):
         self.config = config
         self._tasks: dict[str, asyncio.Task] = {}
-        self._task_owners: dict[str, tuple[Any, ModelContext | None]] = {}
         self._update_agent = SessionMemoryUpdateAgent(config)
 
     def bind_model_defaults(
@@ -645,10 +562,6 @@ class SessionMemoryManager:
         model_config: ModelRequestConfig | None,
         model_client_config: ModelClientConfig | None,
     ) -> None:
-        if self.config.model is None:
-            self.config.model = model_config
-        if self.config.model_client is None:
-            self.config.model_client = model_client_config
         self._update_agent.bind_model_defaults(model_config, model_client_config)
 
     async def maybe_schedule_update(
@@ -703,7 +616,6 @@ class SessionMemoryManager:
             self._update_background(ctx, workspace, completed_context_window),
             name=f"session-memory-{session_id}",
         )
-        self._task_owners[session_id] = (ctx.session, ctx.context)
         task.add_done_callback(lambda done: self._on_task_done(session_id, done))
         self._tasks[session_id] = task
 
@@ -732,7 +644,33 @@ class SessionMemoryManager:
             if not task.done():
                 task.cancel()
         self._tasks.clear()
-        self._task_owners.clear()
+
+    def _write_threshold_debug(
+        self,
+        context: ModelContext,
+        *,
+        total_tokens: int,
+        context_max: int,
+        threshold: int,
+        hit: bool,
+        reason: str,
+    ) -> None:
+        write_debug_record = _load_context_debug_writer()
+        if write_debug_record is None:
+            return
+        write_debug_record(
+            context,
+            processor_type="SessionMemory",
+            event="threshold_check",
+            enabled=bool(getattr(self.config, "enable_debug_dump", False)),
+            dump_dir=getattr(self.config, "debug_dump_dir", None),
+            phase="should_update",
+            total_tokens=total_tokens,
+            context_max=context_max,
+            threshold=threshold,
+            hit=hit,
+            reason=reason,
+        )
 
     def should_update(
         self,
@@ -761,21 +699,14 @@ class SessionMemoryManager:
                 self.config.update_trigger_context_ratio,
                 context_max,
             )
-            write_debug_record = _load_context_debug_writer()
-            if write_debug_record is not None:
-                write_debug_record(
-                    context,
-                    processor_type="SessionMemory",
-                    event="threshold_check",
-                    enabled=bool(getattr(self.config, "enable_debug_dump", False)),
-                    dump_dir=getattr(self.config, "debug_dump_dir", None),
-                    phase="should_update",
-                    total_tokens=current_tokens,
-                    context_max=context_max,
-                    threshold=threshold,
-                    hit=False,
-                    reason="below_threshold",
-                )
+            self._write_threshold_debug(
+                context,
+                total_tokens=current_tokens,
+                context_max=context_max,
+                threshold=threshold,
+                hit=False,
+                reason="below_threshold",
+            )
             return False
 
         runtime = self._get_runtime_state(session)
@@ -803,21 +734,14 @@ class SessionMemoryManager:
             self.config.update_trigger_context_ratio,
             context_max,
         )
-        write_debug_record = _load_context_debug_writer()
-        if write_debug_record is not None:
-            write_debug_record(
-                context,
-                processor_type="SessionMemory",
-                event="threshold_check",
-                enabled=bool(getattr(self.config, "enable_debug_dump", False)),
-                dump_dir=getattr(self.config, "debug_dump_dir", None),
-                phase="should_update",
-                total_tokens=current_tokens,
-                context_max=context_max,
-                threshold=threshold,
-                hit=True,
-                reason="reached_threshold",
-            )
+        self._write_threshold_debug(
+            context,
+            total_tokens=current_tokens,
+            context_max=context_max,
+            threshold=threshold,
+            hit=True,
+            reason="reached_threshold",
+        )
         return True
 
     async def _update_background(
@@ -887,16 +811,7 @@ class SessionMemoryManager:
                 "[SessionMemory] update_background finalize session_obj=%s session_id=%s runtime=%s",
                 hex(id(session)),
                 session_id,
-                {
-                    "memory_path": runtime.get("memory_path"),
-                    "pending_memory_path": runtime.get("pending_memory_path"),
-                    "initialized": runtime.get("initialized"),
-                    "is_extracting": runtime.get("is_extracting"),
-                    "tokens_at_last_update": runtime.get("tokens_at_last_update"),
-                    "tool_calls_at_last_update": runtime.get("tool_calls_at_last_update"),
-                    "last_summarized_message_count": runtime.get("last_summarized_message_count"),
-                    "notes_upto_message_id": runtime.get("notes_upto_message_id"),
-                },
+                _summarize_runtime_for_log(runtime),
             )
             self._set_runtime_state(session, runtime)
 
@@ -913,8 +828,7 @@ class SessionMemoryManager:
         if path.exists():
             return path.read_text(encoding="utf-8")
 
-        if not path.parent.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
 
         template_path = path.parents[2] / "session_memory.md"
         if template_path.exists():
@@ -926,8 +840,7 @@ class SessionMemoryManager:
 
     @staticmethod
     def _prepare_pending_session_memory(active_path: Path, pending_path: Path, current_notes: str) -> None:
-        if not pending_path.parent.exists():
-            pending_path.parent.mkdir(parents=True, exist_ok=True)
+        pending_path.parent.mkdir(parents=True, exist_ok=True)
         if active_path.exists():
             shutil.copy2(active_path, pending_path)
             return
@@ -941,11 +854,11 @@ class SessionMemoryManager:
 
     @staticmethod
     def _count_tool_calls(messages: List[BaseMessage]) -> int:
-        total = 0
-        for message in messages:
-            if isinstance(message, AssistantMessage):
-                total += len(getattr(message, "tool_calls", None) or [])
-        return total
+        return sum(
+            len(getattr(message, "tool_calls", None) or [])
+            for message in messages
+            if isinstance(message, AssistantMessage)
+        )
 
     @staticmethod
     def _count_tokens(
@@ -1009,18 +922,13 @@ class SessionMemoryManager:
         notes_upto_message_id: str | None,
     ) -> List[BaseMessage]:
         message_index = find_message_index_by_context_message_id(messages, notes_upto_message_id)
-        if message_index >= 0:
-            logger.info(
-                "[SessionMemory] select_unsummarized using context id notes_upto=%s index=%s",
-                notes_upto_message_id,
-                message_index,
-            )
-            return list(messages[message_index + 1:])  # fmt: skip
         logger.info(
             "[SessionMemory] select_unsummarized using context id notes_upto=%s index=%s",
             notes_upto_message_id,
             message_index,
         )
+        if message_index >= 0:
+            return list(messages[message_index + 1:])  # fmt: skip
         return list(messages)
 
     @staticmethod
@@ -1044,7 +952,6 @@ class SessionMemoryManager:
 
     def _on_task_done(self, session_id: str, task: asyncio.Task) -> None:
         self._tasks.pop(session_id, None)
-        self._task_owners.pop(session_id, None)
         if task.cancelled():
             return
         exc = task.exception()

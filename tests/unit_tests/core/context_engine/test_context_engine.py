@@ -27,9 +27,9 @@ from openjiuwen.core.context_engine import (
 )
 from openjiuwen.core.context_engine.context.context import SessionModelContext
 from openjiuwen.core.context_engine.processor.base import ContextEvent, ContextProcessor
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import DialogueCompressorConfig
-from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import CompressionResult
-from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import MessageSummaryOffloaderConfig
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import DialogueCompressorConfig
+from openjiuwen.core.context_engine.processor.compressor.support.compression_executor import CompressionResult
+from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import MessageSummaryOffloaderConfig
 from openjiuwen.core.context_engine.schema.messages import OffloadUserMessage
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
@@ -715,7 +715,6 @@ class TestContextEngine:
         assert manager_options["offline"] is True
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("refactored_context_processors")
     async def test_create_context_with_registered_processor(self, engine, session):
         config = MessageSummaryOffloaderConfig()
         context = await engine.create_context(
@@ -743,7 +742,7 @@ class TestContextEngine:
 
     @pytest.mark.asyncio
     async def test_create_context_processor_init_fails_raises(self, engine, session):
-        from openjiuwen.core.context_engine.processor.forked.offloader.message_offloader import (
+        from openjiuwen.core.context_engine.processor.offloader.message_summary_offloader import (
             MessageSummaryOffloaderConfig
         )
         with patch.object(
@@ -763,7 +762,6 @@ class TestContextEngine:
         assert exc_info.value.code == StatusCode.CONTEXT_EXECUTION_ERROR.code
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("refactored_context_processors")
     async def test_create_context_rejects_processor_config_given_as_dict(self, engine, session):
         """A dict config is not converted, so it must fail loudly instead of reaching the processor (#1849)."""
         with pytest.raises(BaseError) as exc_info:
@@ -777,7 +775,6 @@ class TestContextEngine:
         assert "dict" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("refactored_context_processors")
     async def test_create_context_rejects_dict_config_emptied_by_react_agent_config(self, engine, session):
         """ReActAgentConfig turns a dict config into a bare BaseModel; that must not be passed on silently (#1849)."""
         from openjiuwen.core.single_agent.agents.react_agent import ReActAgentConfig
@@ -892,7 +889,6 @@ class TestContextEngine:
         assert [message.content for message in restored_context.get_messages()] == ["[GET-COMPACTED]"]
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("refactored_context_processors")
     async def test_compress_context_runs_offloader_ttl_before_compressor(self, session):
         engine = ContextEngine(ContextEngineConfig(context_window_tokens=100))
         context = await engine.create_context(
@@ -936,7 +932,6 @@ class TestContextEngine:
         assert context.get_messages()[0].content != "tool output " * 80
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("refactored_context_processors")
     async def test_compress_context_skips_offloader_ttl_before_expiration(self, session):
         engine = ContextEngine(ContextEngineConfig(context_window_tokens=100))
         context = await engine.create_context(
@@ -974,7 +969,6 @@ class TestContextEngine:
         assert result["state"]["processor"] == "GetOnlyActiveCompressor"
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("refactored_context_processors")
     async def test_compress_context_ttl_offloader_noops_without_processable_messages(self, session):
         engine = ContextEngine(ContextEngineConfig(context_window_tokens=100))
         context = await engine.create_context(
@@ -1005,7 +999,6 @@ class TestContextEngine:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("refactored_context_processors")
     async def test_compress_context_skips_dialogue_when_history_target_below_trigger(self, session):
         engine = ContextEngine(ContextEngineConfig(context_window_tokens=100))
         context = await engine.create_context(

@@ -253,6 +253,7 @@ class TiktokenCounter(TokenCounter):
         fallback_tokenizer_model: str | None = None,
     ) -> None:
         self._model = model
+        self._fallback_warning_printed = False
         self.measurement_source = source_override or "tiktoken"
         self.measurement_tokenizer = None
         self.measurement_fallback_reason = fallback_reason
@@ -272,14 +273,12 @@ class TiktokenCounter(TokenCounter):
                     if self.measurement_fallback_reason is None:
                         self.measurement_fallback_reason = "model_not_registered"
             self.measurement_tokenizer = getattr(self._enc, "name", default_encoding)
-            self._fallback_warning_printed = False
         except Exception:
             self._enc = None
             self.measurement_source = "string_length_fallback"
             self.measurement_tokenizer = "unicode_codepoints"
             if self.measurement_fallback_reason is None:
                 self.measurement_fallback_reason = "tiktoken_unavailable"
-            self._fallback_warning_printed = False
 
     # ------------------------------------------------------------------
     # Core interfaces
@@ -354,20 +353,4 @@ class TiktokenCounter(TokenCounter):
         return "\n".join(text_parts), block_tokens
 
     def count_tools(self, tools: List[ToolInfo], *, model: str = "", **kwargs) -> int:
-        if not tools:
-            return 0
-        total = 0
-        for idx, tool in enumerate(tools):
-            function_obj = {
-                "name": tool.name,
-                "description": tool.description or "",
-                "parameters": tool.parameters,  # 期望是 JSON Schema dict
-            }
-            json_str = json.dumps(function_obj, ensure_ascii=False, separators=(",", ":"))
-
-            # message format：functions.{name}:{index}
-            piece = f"<|start|>functions.{tool.name}:{idx}\n{json_str}<|end|>"
-            total += self.count(piece)
-
-        # Consistent with count_messages, reserve 3 tokens for the assistant
-        return total + 3
+        return self._count_tools_default(tools, model=model, **kwargs)

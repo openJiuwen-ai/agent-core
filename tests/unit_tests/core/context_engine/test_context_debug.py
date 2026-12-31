@@ -6,7 +6,7 @@ import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from openjiuwen.core.context_engine.processor.forked.support.context_debug import (
+from openjiuwen.core.context_engine.processor.support.context_debug import (
     CONTEXT_DEBUG_DIR_ENV,
     write_llm_request_record,
     write_debug_record,
@@ -99,7 +99,7 @@ def test_write_debug_record_expands_session_template(tmp_path):
 def test_write_debug_record_swallows_filesystem_errors():
     """Debug tracing must never break the compression pipeline."""
     with patch(
-        "openjiuwen.core.context_engine.processor.forked.support.context_debug.open",
+        "openjiuwen.core.context_engine.processor.support.context_debug.open",
         side_effect=OSError("disk full"),
     ):
         log_path = write_debug_record(

@@ -24,10 +24,12 @@ from openjiuwen.core.context_engine.processor.base import ContextEvent, ContextP
 from openjiuwen.core.context_engine.processor.compressor.util import (
     TEAM_POLICY_LABEL,
     FullCompactStateReinjector,
+    build_head_tail_truncated_text,
     build_plan_mode_reinjected_content,
     build_skill_reinjected_content,
     build_task_status_reinjected_content,
     build_team_policy_reinjected_messages,
+    message_to_text,
 )
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
@@ -336,8 +338,7 @@ class FullCompactProcessor(ContextProcessor):
             tools=[],
             context=context,
         )
-        triggered = candidate_tokens > self._trigger_total_tokens
-        return triggered
+        return candidate_tokens > self._trigger_total_tokens
 
     async def on_add_messages(
         self,
@@ -433,7 +434,7 @@ class FullCompactProcessor(ContextProcessor):
         active_messages: List[BaseMessage],
     ) -> Optional[Tuple[List[BaseMessage], str]]:
 
-        compact_source = self._prepare_messages_for_prompt(self._strip_media_messages(active_messages))
+        compact_source = self._prepare_messages_for_prompt(active_messages)
         if not compact_source:
             return None
 
@@ -661,11 +662,6 @@ class FullCompactProcessor(ContextProcessor):
                 break
         return adjusted
 
-    @staticmethod
-    def _strip_media_messages(messages: List[BaseMessage]) -> List[BaseMessage]:
-        # Media-heavy message preprocessing is pending; current behavior passes them through unchanged.
-        return messages
-
     def _prepare_messages_for_prompt(self, messages: List[BaseMessage]) -> List[BaseMessage]:
         result: List[BaseMessage] = []
         for msg in messages:
@@ -696,12 +692,9 @@ class FullCompactProcessor(ContextProcessor):
         if session_memory_path is None:
             return ""
         try:
-            content = session_memory_path.read_text(encoding="utf-8").strip()
+            return session_memory_path.read_text(encoding="utf-8").strip()
         except Exception:
             return ""
-        if content:
-            return content
-        return ""
 
     def _load_session_memory_runtime(self, context: ModelContext) -> Dict[str, Any]:
         session = getattr(context, "_session_ref", None)
@@ -834,26 +827,21 @@ class FullCompactProcessor(ContextProcessor):
             return text
         return self._build_head_tail_truncated_text(text, self._state_snapshot_max_chars)
 
+    def _count_messages_tokens(self, messages: List[BaseMessage], context: ModelContext) -> int:
+        token_counter = context.token_counter()
+        if token_counter is not None:
+            try:
+                return token_counter.count_messages(messages)
+            except Exception:
+                pass
+        return sum(self._estimate_message_tokens(message) for message in messages)
+
     def _count_prompt_tokens(self, messages: List[BaseMessage], context: ModelContext) -> int:
         prompt_messages = [
             SystemMessage(content=BASE_COMPACT_PROMPT),
             UserMessage(content=self._serialize_messages(messages)),
         ]
-        token_counter = context.token_counter()
-        if token_counter is not None:
-            try:
-                return token_counter.count_messages(prompt_messages)
-            except Exception:
-                return sum(self._estimate_message_tokens(message) for message in prompt_messages)
-        return sum(self._estimate_message_tokens(message) for message in prompt_messages)
-
-    @staticmethod
-    def _count_tool_calls(messages: List[BaseMessage]) -> int:
-        total = 0
-        for message in messages:
-            if isinstance(message, AssistantMessage):
-                total += len(getattr(message, "tool_calls", None) or [])
-        return total
+        return self._count_messages_tokens(prompt_messages, context)
 
     def _count_context_window_tokens(
         self,
@@ -862,17 +850,8 @@ class FullCompactProcessor(ContextProcessor):
         tools: List[Any],
         context: ModelContext,
     ) -> int:
-        token_counter = context.token_counter()
-        all_messages = list(system_messages or []) + list(context_messages or [])
-        total = 0
-        if token_counter is not None:
-            try:
-                total += token_counter.count_messages(all_messages)
-                return total
-            except Exception:
-                total = 0
-        total += sum(self._estimate_message_tokens(message) for message in all_messages)
-        return total
+        _ = tools
+        return self._count_messages_tokens(list(system_messages or []) + list(context_messages or []), context)
 
     def _build_fallback_summary(self, messages: List[BaseMessage]) -> str:
         lines = []
@@ -916,13 +895,7 @@ class FullCompactProcessor(ContextProcessor):
 
     @staticmethod
     def _message_to_text(message: BaseMessage) -> str:
-        content = getattr(message, "content", "")
-        if isinstance(content, str):
-            return content
-        try:
-            return json.dumps(content, ensure_ascii=False)
-        except TypeError:
-            return str(content)
+        return message_to_text(message)
 
     @staticmethod
     def _estimate_message_tokens(message: BaseMessage) -> int:
@@ -934,48 +907,28 @@ class FullCompactProcessor(ContextProcessor):
                 return idx
         return -1
 
+    @staticmethod
+    def _has_message_prefix(message: BaseMessage, msg_type: type[BaseMessage], prefix: str) -> bool:
+        return isinstance(message, msg_type) and isinstance(message.content, str) and message.content.startswith(prefix)
+
     def _is_boundary_message(self, message: BaseMessage) -> bool:
-        return (
-            isinstance(message, SystemMessage)
-            and isinstance(message.content, str)
-            and message.content.startswith(self._marker)
-        )
+        return self._has_message_prefix(message, SystemMessage, self._marker)
 
     def _is_state_message(self, message: BaseMessage) -> bool:
-        return (
-            isinstance(message, UserMessage)
-            and isinstance(message.content, str)
-            and message.content.startswith(self._state_marker)
-        )
+        return self._has_message_prefix(message, UserMessage, self._state_marker)
 
     def _is_session_memory_boundary_message(self, message: BaseMessage) -> bool:
-        return (
-            isinstance(message, SystemMessage)
-            and isinstance(message.content, str)
-            and message.content.startswith(self._session_memory_marker)
-        )
+        return self._has_message_prefix(message, SystemMessage, self._session_memory_marker)
 
     def _is_session_memory_summary_message(self, message: BaseMessage) -> bool:
-        return (
-            isinstance(message, UserMessage)
-            and isinstance(message.content, str)
-            and message.content.startswith(self._session_memory_intro)
-        )
+        return self._has_message_prefix(message, UserMessage, self._session_memory_intro)
 
     def _is_synthetic_marker_message(self, message: BaseMessage) -> bool:
         return isinstance(message, UserMessage) and message.content == self._synthetic_user_marker
 
     @staticmethod
     def _build_head_tail_truncated_text(text: str, kept_chars: int) -> str:
-        if kept_chars <= 0:
-            return "...[TRUNCATED]..."
-        head_chars = max(int(kept_chars * 0.2), 0)
-        tail_chars = max(kept_chars - head_chars, 0)
-        head = text[:head_chars]
-        tail = text[-tail_chars:] if tail_chars > 0 else ""
-        if head and tail:
-            return f"{head}\n...[TRUNCATED]...\n{tail}"
-        return head or tail or "...[TRUNCATED]..."
+        return build_head_tail_truncated_text(text, kept_chars)
 
     def load_state(self, state: Dict[str, Any]) -> None:
         return

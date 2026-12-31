@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import glob
+import json
 import os
 from typing import Dict, List, Optional, Union
 
@@ -21,8 +22,7 @@ class ContextMessageBuffer:
         if isinstance(messages, BaseMessage):
             self._context_messages.append(messages)
         else:
-            for msg in messages:
-                self._context_messages.append(msg)
+            self._context_messages.extend(messages)
         self._log_discarded(previous_start, self._retained_start())
         self._if_need_resize()
 
@@ -165,7 +165,6 @@ class OffloadMessageBuffer:
             try:
                 result = await self._sys_operation.fs().read_file(offload_path)
                 if result.code == 0 and result.data:
-                    import json
                     payload = json.loads(result.data.content)
                     messages_data = payload.get("messages", [])
                     messages = []
@@ -193,16 +192,9 @@ class OffloadMessageBuffer:
         paths.extend(path for path in prefixed_paths if path not in paths)
         return paths
 
-    def clear(
-            self,
-            offload_handle: str,
-            offload_type: str
-    ):
+    def clear(self, offload_handle: str, offload_type: str):
         if offload_type == "in_memory":
             self._in_memory_offload_messages.pop(offload_handle, None)
-        return
 
-    def get_all(
-            self
-    ):
+    def get_all(self):
         return self._in_memory_offload_messages

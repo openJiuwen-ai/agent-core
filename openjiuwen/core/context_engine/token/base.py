@@ -1,11 +1,12 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import List
+from typing import Callable, List
 
-from openjiuwen.core.foundation.llm import BaseMessage
+from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage
 from openjiuwen.core.foundation.tool import ToolInfo
 
 
@@ -57,6 +58,42 @@ class TokenCounter(ABC):
             fallback_reason=self.measurement_fallback_reason,
             fallback_tokenizer_model=self.measurement_fallback_tokenizer_model,
         )
+
+    def _count_messages_default(
+        self,
+        messages: List[BaseMessage],
+        *,
+        content_formatter: Callable[[object], str],
+        model: str = "",
+        **kwargs,
+    ) -> int:
+        if not messages:
+            return 0
+        total = 0
+        for message in messages:
+            content = content_formatter(message.content)
+            total += self.count(f"<|start|>{message.role}\n{content}<|end|>", model=model, **kwargs)
+            if isinstance(message, AssistantMessage) and message.tool_calls:
+                total += self.count(
+                    json.dumps([call.model_dump() for call in message.tool_calls], ensure_ascii=False),
+                    model=model,
+                    **kwargs,
+                )
+        return total + 3
+
+    def _count_tools_default(self, tools: List[ToolInfo], *, model: str = "", **kwargs) -> int:
+        if not tools:
+            return 0
+        total = 0
+        for index, tool in enumerate(tools):
+            function_obj = {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.parameters,
+            }
+            json_str = json.dumps(function_obj, ensure_ascii=False, separators=(",", ":"))
+            total += self.count(f"<|start|>functions.{tool.name}:{index}\n{json_str}<|end|>", model=model, **kwargs)
+        return total + 3
 
     @abstractmethod
     def count(self, text: str, *, model: str = "", **kwargs) -> int:

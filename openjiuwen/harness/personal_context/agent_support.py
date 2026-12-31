@@ -23,8 +23,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.core.context_engine import ContextEngineConfig
-from openjiuwen.core.context_engine.processor.forked.compressor.base import PrefixCompactProcessor
+from openjiuwen.core.context_engine import ContextEngineConfig, PrefixCompactProcessor
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
     BaseMessage,

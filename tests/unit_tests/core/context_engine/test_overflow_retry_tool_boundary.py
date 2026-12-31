@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from openjiuwen.core.context_engine.processor.forked.compressor.base import (
+from openjiuwen.core.context_engine.processor.compressor.base import (
     PrefixCompactProcessor,
     PrefixCompactSpan,
 )

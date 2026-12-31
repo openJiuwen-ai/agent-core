@@ -8,20 +8,20 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from openjiuwen.core.context_engine.base import ContextWindow
-from openjiuwen.core.context_engine.processor.forked.compressor.current_round_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.current_round_compressor import (
     CurrentRoundCompressor,
     CurrentRoundCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.dialogue_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
     DialogueCompressor,
     DialogueCompressorConfig,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+from openjiuwen.core.context_engine.processor.compressor.support.compression_executor import (
     CompressionError,
     CompressionErrorKind,
     CompressionResult,
 )
-from openjiuwen.core.context_engine.processor.forked.compressor.round_level_compressor import (
+from openjiuwen.core.context_engine.processor.compressor.round_level_compressor import (
     RoundLevelCompressor,
     RoundLevelCompressorConfig,
 )
