@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextvars import Context, copy_context
 from pathlib import Path
 
 import pytest
@@ -656,10 +657,46 @@ async def test_working_dir_restores_original_cwd(tmp_path: Path) -> None:
     work.mkdir()
     cwd.init_cwd(str(main))
     cwd.set_cwd(str(work))
+    sibling = copy_context()
+    changed = str((tmp_path / "changed").resolve())
     try:
         with agent_working_dir(_Agent(None, str(work)), SessionContext("cwd", cwd=str(work))):
+            sibling.run(cwd.set_cwd, changed)
             assert cwd.get_cwd() == str(work.resolve())
-        assert cwd.get_cwd() == str(work.resolve())
+        assert cwd.get_cwd() == changed
         assert cwd.get_original_cwd() == str(main.resolve())
     finally:
         cwd.init_cwd(os.getcwd())
+
+
+async def test_working_dir_restores_unbound_context_on_error(tmp_path: Path) -> None:
+    from openjiuwen.core.events.ops_impl.runtime import agent_working_dir
+
+    work = str(tmp_path / "work")
+    agent = _Agent(None, work)
+    session = SessionContext("cwd", cwd=work)
+    caller = Context()
+
+    def run_handler() -> None:
+        with agent_working_dir(agent, session):
+            raise ValueError("handler failed")
+
+    with pytest.raises(ValueError, match="handler failed"):
+        caller.run(run_handler)
+    assert len(caller) == 0
+
+
+async def test_event_working_dir_keeps_callers_team_workspace_out_of_target_session(tmp_path: Path) -> None:
+    from openjiuwen.core.events.ops_impl.runtime import agent_working_dir
+    from openjiuwen.core.sys_operation import cwd
+
+    root = tmp_path.resolve()
+    caller = str(root / "caller")
+    caller_team = str(root / "caller-team")
+    target = str(root / "target")
+    with cwd.scoped_cwd(caller, team_workspace=caller_team):
+        with agent_working_dir(_Agent(None, target), SessionContext("target", cwd=target)):
+            assert cwd.get_cwd() == target
+            assert cwd.get_team_workspace() is None
+        assert cwd.get_cwd() == caller
+        assert cwd.get_team_workspace() == caller_team
