@@ -151,7 +151,13 @@ def _status_and_events(error: Any) -> tuple[dict[str, Any], list[dict[str, Any]]
 
 
 class TrajectoryExtractor:
-    """Extract Session tracer records directly into canonical OTLP."""
+    """Extract Session tracer records directly into canonical OTLP.
+
+    The Session tracer releases span payloads as spans finish. To extract inputs
+    and outputs, call
+    ``session.tracer().tracer_agent_span_manager.retain_payloads()`` before the
+    run; ``Trainer`` does this for the Sessions it creates.
+    """
 
     def __init__(self, resource_manager: Any = None) -> None:
         self._resource_manager = resource_manager
@@ -295,7 +301,11 @@ class TrajectoryExtractor:
         if not callable(get_spans):
             return []
         result = get_spans()
-        return result if isinstance(result, list) else []
+        if not isinstance(result, list):
+            return []
+        # A Session opens its root span before any event; a span that never
+        # received one has no type and records nothing.
+        return [span for span in result if _get(span, "invoke_type")]
 
     @staticmethod
     def _classify_kind(span: Any) -> str:

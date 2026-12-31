@@ -182,6 +182,10 @@ from openjiuwen.agent_evolving.trajectory.offline import (
 
 这些接口用于离线转换和数据集工具。在线 evolution 与 RL 通过 `TrajectorySpanProcessor` 和 Rails 采集。
 
+Session tracer 默认在 span 结束后释放其输入输出。需要用 `TrajectoryExtractor` 读取内容时，在运行前调用
+`session.tracer().tracer_agent_span_manager.retain_payloads()`；`Trainer` 会为自己创建的 Session 调用它。
+提取结果只包含 Session tracer 记录到的调用。
+
 ## 迁移说明
 
 以下旧根包/runtime API 已删除：
