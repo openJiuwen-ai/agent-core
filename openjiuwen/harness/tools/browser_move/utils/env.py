@@ -9,6 +9,8 @@ import os
 import shlex
 from pathlib import Path
 
+from openjiuwen.core.common.logging import logger
+
 try:
     from ..playwright_runtime import REPO_ROOT
 except ImportError:  # pragma: no cover
@@ -55,8 +57,8 @@ def parse_command_args(value: str) -> list[str]:
             parsed = json.loads(value)
             if isinstance(parsed, list):
                 return [str(x) for x in parsed]
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            logger.warning("env.parse_command_args ignored json.JSONDecodeError: %s", type(exc).__name__)
     return shlex.split(value)
 
 

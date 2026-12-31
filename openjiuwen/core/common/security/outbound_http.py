@@ -19,6 +19,7 @@ from yarl import URL
 
 from agent_shield.tool_permission import PermissionLevel, get_permission_manager
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.common.security.outbound import outbound_permission_key
 
 MAX_REDIRECTS = 10
@@ -85,8 +86,8 @@ async def check_connection(url: str) -> ConnectionTarget:
             raise OutboundPermissionError("Invalid outbound DNS host") from None
         try:
             socket.inet_aton(host)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("outbound_http.check_connection ignored OSError: %s", type(exc).__name__)
         else:
             raise OutboundPermissionError("Non-canonical numeric outbound host") from None
         records = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -203,8 +204,8 @@ def requests_request(method: str, url: str, **kwargs):
         raise OutboundPermissionError("Outbound Host/proxy headers cannot be overridden")
     try:
         asyncio.get_running_loop()
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        logger.warning("outbound_http.requests_request ignored RuntimeError: %s", type(exc).__name__)
     else:
         raise OutboundPermissionError("Synchronous outbound HTTP must run in a worker thread")
 
