@@ -50,6 +50,56 @@ async def task_c_fast(config):
 class TestTaskExecutorPool:
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("exit_first", [True, False])
+    async def test_node_exit_drains_siblings_before_propagating(self, exit_first):
+        class NodeExit(BaseException):
+            pass
+
+        exit_signal = NodeExit("stop this step")
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def exit_node():
+            raise exit_signal
+
+        async def slow():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                stopped.set()
+
+        async def fail():
+            raise ValueError("concurrent error")
+
+        pool = TaskExecutorPool(PregelConfig())
+        nodes = [
+            PregelNode("exit", exit_node, []),
+            PregelNode("done", lambda: None, [StaticRouter(["target"])]),
+            PregelNode("error", fail, []),
+        ]
+        for node in nodes if exit_first else reversed(nodes):
+            pool.submit(node, 1)
+        completed = list(pool.running_tasks)
+        pool.submit(PregelNode("slow", slow, []), 1)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await asyncio.wait(completed)
+            with pytest.raises(NodeExit) as caught:
+                await pool.wait_all()
+
+            assert caught.value is exit_signal
+            assert stopped.is_set()
+            assert not pool.running_tasks
+            assert pool.failed["exit"].exception == [exit_signal]
+            assert isinstance(pool.failed["error"].exception[0], ValueError)
+            assert isinstance(pool.failed["slow"].exception[0], asyncio.CancelledError)
+            assert [msg.sender for msg in pool.succeed_messages] == ["done"]
+        finally:
+            await pool.cancel_all()
+
+    @pytest.mark.asyncio
     async def test_concurrent_error_takes_priority_over_cancelled_node(self):
         async def fail():
             raise ValueError("node failed")

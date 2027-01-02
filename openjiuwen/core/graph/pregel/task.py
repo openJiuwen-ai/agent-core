@@ -29,7 +29,7 @@ class TaskExecutorPool:
         async_task = asyncio.create_task(NodeTask(node, self.config, version).run())
         self.running_tasks[async_task] = node
 
-    def _commit_failure(self, node: PregelNode, exc: Exception | asyncio.CancelledError):
+    def _commit_failure(self, node: PregelNode, exc: BaseException):
         """Record failed node and exception"""
         name = node.name
         if name not in self.failed:
@@ -63,6 +63,7 @@ class TaskExecutorPool:
             return
 
         await self._wait_until_done_or_failed()
+        node_exit: Optional[BaseException] = None
         first_err_exc: Optional[Exception] = None
         cancelled_exc: Optional[asyncio.CancelledError] = None
         interrupt_exc: Optional[GraphInterrupt] = None
@@ -81,6 +82,11 @@ class TaskExecutorPool:
                 self._commit_failure(node, exc)
                 if first_err_exc is None:
                     first_err_exc = exc
+            except BaseException as exc:
+                # Defer propagation until completed messages are collected and siblings have stopped.
+                self._commit_failure(node, exc)
+                if node_exit is None:
+                    node_exit = exc
             else:
                 if isinstance(res, GraphInterrupt):
                     self._commit_failure(node, res)
@@ -92,12 +98,14 @@ class TaskExecutorPool:
         if self.running_tasks:
             await self.cancel_all()
 
-        # Preserve a concurrent node error ahead of cancellation or interruption.
-        if first_err_exc:
+        # A non-Exception exit must not be masked by a concurrent recoverable error.
+        if node_exit is not None:
+            raise node_exit
+        if first_err_exc is not None:
             raise first_err_exc
-        elif cancelled_exc:
+        if cancelled_exc is not None:
             raise cancelled_exc
-        elif interrupt_exc:
+        if interrupt_exc is not None:
             raise interrupt_exc
 
     def clear(self):
