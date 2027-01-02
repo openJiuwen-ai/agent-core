@@ -29,3 +29,9 @@ design_note: 补齐任务池已有的失败收尾路径，沿用当前引擎的�
 基线`48c89e7e`，Windows 11、CPython 3.11.14。将异常节点排在成功节点和普通错误节点之前或之后，两项新增测试在基线均失败。修复后检查异常对象身份、失败节点、已完成消息及慢分支的异步清理。上述工作流复验3次，异常返回后仍有模拟写入的次数由3次降至0次。节点取消对照组前后均为0次。
 
 运行`python -m pytest -o addopts="" -q -ra tests/unit_tests/core/graph tests/unit_tests/core/session/checkpointer tests/unit_tests/core/workflow/test_workflow_with_interrupt.py`，198项通过。未运行全仓系统测试。
+
+### 同步develop后的复验
+
+在develop的`a361b22b`上合并本修复后，Windows、CPython 3.11.14下运行`test_task.py`、`test_pregel.py`和`test_compiled_graph_cancel.py`，25项通过。
+
+`b5b81774`的远端单测报告仅有浏览器用例`test_shared_deadline_closes_started_request_and_keeps_source[False]`失败。该用例在请求开始前设定30毫秒的绝对期限，再断言请求已经执行清理。分别在`a361b22b`和`b5b81774`运行原用例，正常调用均通过。在计算剩余时间前模拟50毫秒调度延迟，两者都在进入请求前超时，并在原用例第114行得到相同的空清理列表。去掉延迟后两者再次通过。该对照说明基线可复现相同症状，无法据此确认远端当时的调度时序。未修改浏览器代码或测试。
