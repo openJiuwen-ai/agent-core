@@ -34,8 +34,11 @@ EXTRACT_BEST_TRAJ: true
 EXTRACT_WORST_TRAJ: true
 EXTRACT_COMPARATIVE_TRAJ: true
 
-# Management (Pending Implementation)
+# ReMe summary: remove candidates with cosine similarity strictly above the cutoff.
 MEMORY_DEDUPLICATION: true
+# MEMORY_DEDUPLICATION_THRESHOLD: 0.5  # Optional, range [0, 1]
+
+# Management (Pending Implementation)
 MEMORY_UPDATE: true
 DELETE_USAGE_THRESHOLD: 5
 DELETE_UTILITY_THRESHOLD: 0.5

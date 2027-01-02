@@ -237,8 +237,11 @@ EXTRACT_BEST_TRAJ: true
 EXTRACT_WORST_TRAJ: true
 EXTRACT_COMPARATIVE_TRAJ: true
 
-# Management (Pending Implementation)
+# ReMe 总结流程的经验去重
 MEMORY_DEDUPLICATION: true
+MEMORY_DEDUPLICATION_THRESHOLD: 0.5
+
+# Management (Pending Implementation)
 MEMORY_UPDATE: true
 DELETE_USAGE_THRESHOLD: 5
 DELETE_UTILITY_THRESHOLD: 0.5
@@ -249,6 +252,10 @@ COMBINED_MATTS_PROMPT: "diversity" # Options : diversity/refine
 # Logging
 LOG_LEVEL: "INFO"
 ```
+
+当 `SUMMARY_ALGO` 为 `REME` 且启用去重时，只有余弦相似度**大于** `MEMORY_DEDUPLICATION_THRESHOLD` 才判为重复。该值应为 0 到 1 之间的有限数值，含两个端点，默认值为 0.5。提高阈值可放宽过滤条件。设置 `MEMORY_DEDUPLICATION: false` 可关闭去重。
+
+服务在创建或通过 `reconfigure("ReMe")` 重建总结流程时读取此配置。`summarize()` 的 `threshold` 用于划分轨迹结果，与去重阈值相互独立。
 
 ## 主要特性
 
