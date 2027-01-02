@@ -111,6 +111,23 @@ def _resolve_verify_ssl(value: Any, default: bool = True) -> bool:
     return str(value).strip().lower() not in ("0", "false", "no")
 
 
+def _resolve_reme_deduplication_threshold() -> float:
+    """Read the ReMe cosine cutoff independently of the trajectory score threshold."""
+    key = "MEMORY_DEDUPLICATION_THRESHOLD"
+    value = config.get(key, 0.5)
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            value = None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+        raise_error(
+            StatusCode.TOOLCHAIN_EVOLVING_MEMORY_CONFIG_INVALID,
+            error_msg=f"{key} must be a finite number between 0 and 1 inclusive",
+        )
+    return float(value)
+
+
 class LLMWrapper:
     """Wrapper for OpenAIModelClient supporting OpenAI-compatible APIs (OpenAI, DeepSeek, etc.)."""
 
@@ -430,6 +447,14 @@ class TaskMemoryService:
             if config_path is not None:
                 config.load(config_path)
 
+            # Validate before registering new clients in the shared service context.
+            retrieval_algo = (retrieval_algo or config.get("RETRIEVAL_ALGO", "ACE")).upper()
+            summary_algo = (summary_algo or config.get("SUMMARY_ALGO", "ACE")).upper()
+            self.retrieval_algorithm = self.normalize_algo_name(retrieval_algo)
+            self.summary_algorithm = self.normalize_algo_name(summary_algo)
+            if self.summary_algorithm == "ReMe":
+                self._reme_deduplication_threshold = _resolve_reme_deduplication_threshold()
+
             self.service_context = ServiceContext()
 
             # Load configuration from config file
@@ -467,15 +492,7 @@ class TaskMemoryService:
             self.service_context.register_service("embedding_model", self.embedding)
             self.service_context.register_service("vector_store", self.vector_store)
 
-            # Get algorithm selection from config.yaml
-            retrieval_algo = (retrieval_algo or config.get("RETRIEVAL_ALGO", "ACE")).upper()
-            summary_algo = (summary_algo or config.get("SUMMARY_ALGO", "ACE")).upper()
-
             logger.info("Selected algorithms - Retrieval: %s, Summary: %s", retrieval_algo, summary_algo)
-
-            # Store algorithm selections
-            self.retrieval_algorithm = self.normalize_algo_name(retrieval_algo)
-            self.summary_algorithm = self.normalize_algo_name(summary_algo)
 
             # Persistence configuration (passed through to PersistMemoryOp in summary flows)
             self._persist_type: Optional[str] = persist_type or config.get("PERSIST_TYPE")
@@ -572,6 +589,8 @@ class TaskMemoryService:
             ValueError: If *algorithm* is not one of the accepted values.
         """
         normalized = self.normalize_algo_name(algorithm.upper())
+        if normalized == "ReMe":
+            self._reme_deduplication_threshold = _resolve_reme_deduplication_threshold()
         self.retrieval_algorithm = normalized
         self.summary_algorithm = normalized
         self.retrieve_flow = self._create_retrieve_flow()
@@ -726,7 +745,10 @@ class TaskMemoryService:
                  ReMeFailureExtractionOp(use_extraction=extract_worst_traj) |
                  ReMeComparativeExtractionOp(use_extraction=extract_comparative_traj)) >>
                 ReMeMemoryValidationOp(use_validation=memory_validation) >>
-                ReMeMemoryDeduplicationOp(use_deduplication=memory_deduplication) >>
+                ReMeMemoryDeduplicationOp(
+                    use_deduplication=memory_deduplication,
+                    similarity_threshold=self._reme_deduplication_threshold,
+                ) >>
                 ReMeUpdateVectorStoreOp()
             )
             persist = self._persist_op(ReMePersistMemoryOp)

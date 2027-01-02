@@ -20,11 +20,14 @@ if _agent_core_root not in sys.path:
     sys.path.append(_agent_core_root)
 
 import pytest
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import FrameworkError, ValidationError
 from openjiuwen.core.common.logging import context_engine_logger as logger
 
 
 from openjiuwen.extensions.context_evolver import TaskMemoryService
 from openjiuwen.extensions.context_evolver.core import config as app_config
+from openjiuwen.extensions.context_evolver.core.context import ServiceContext
 from openjiuwen.extensions.context_evolver.core.op.sequential_op import SequentialOp
 from openjiuwen.extensions.context_evolver.summary.task.ace.update import (
     PersistMemoryOp as ACEPersist,
@@ -33,6 +36,7 @@ from openjiuwen.extensions.context_evolver.summary.task.reasoning_bank.update im
     PersistMemoryOp as RBPersist,
 )
 from openjiuwen.extensions.context_evolver.summary.task.reme.update import (
+    MemoryDeduplicationOp,
     PersistMemoryOp as ReMePersist,
 )
 from openjiuwen.extensions.context_evolver.summary.task.cognition.update import (
@@ -792,6 +796,107 @@ class TestSummaryFlowMock:
         for key, name in expected.items():
             result = TaskMemoryService.normalize_algo_name(key)
             assert result == name, f"{key} -> expected {name}, got {result}"
+
+
+class TestReMeDeduplicationThreshold:
+    """Exercise the SDK's summary flow without calling model providers."""
+
+    KEY = "MEMORY_DEDUPLICATION_THRESHOLD"
+
+    @pytest.fixture(autouse=True)
+    def isolate_config(self, monkeypatch):
+        previous = app_config.snapshot()
+        monkeypatch.setattr(ServiceContext, "_instance", None)
+        monkeypatch.delenv(self.KEY, raising=False)
+        app_config.delete(self.KEY)
+        app_config.set_value("MEMORY_DEDUPLICATION", True)
+        try:
+            yield
+        finally:
+            app_config.restore(previous)
+
+    @staticmethod
+    def _dedup(service):
+        op, = [item for item in service.summary_flow.ops if isinstance(item, MemoryDeduplicationOp)]
+        return op
+
+    def test_default_threshold(self):
+        service = TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        assert self._dedup(service).similarity_threshold == 0.5
+
+    @pytest.mark.parametrize("value", [0, 0.85, "0.75", 1])
+    def test_configured_threshold(self, value):
+        app_config.set_value(self.KEY, value)
+        service = TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        assert self._dedup(service).similarity_threshold == float(value)
+
+    def test_custom_yaml_threshold(self, tmp_path):
+        path = tmp_path / "config.yaml"
+        path.write_text(f"{self.KEY}: 0.85\n", encoding="utf-8")
+        service = TestSummaryFlowMock._make_service(summary_algo="ReMe", config_path=str(path))
+        assert self._dedup(service).similarity_threshold == 0.85
+
+    @pytest.mark.parametrize("value", ["0", "1"])
+    def test_numeric_environment_endpoints(self, monkeypatch, value):
+        app_config.delete("MEMORY_DEDUPLICATION")
+        monkeypatch.setenv("MEMORY_DEDUPLICATION", value)
+        monkeypatch.setenv(self.KEY, value)
+        service = TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        assert self._dedup(service).use_deduplication is (value == "1")
+        assert self._dedup(service).similarity_threshold == float(value)
+
+    def test_env_file_numeric_threshold(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(self.KEY, "")
+        env_file = tmp_path / "settings.env"
+        env_file.write_text(f"{self.KEY}=0\n", encoding="utf-8")
+        app_config.load(env_path=str(env_file))
+        service = TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        assert self._dedup(service).similarity_threshold == 0.0
+
+    def test_threshold_does_not_enable_disabled_deduplication(self):
+        app_config.set_value("MEMORY_DEDUPLICATION", False)
+        app_config.set_value(self.KEY, 0.9)
+        service = TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        assert self._dedup(service).use_deduplication is False
+
+    @pytest.mark.parametrize("value", [True, False, None, "", "bad", -0.1, 1.1, float("nan"), float("inf")])
+    def test_invalid_threshold(self, value):
+        app_config.set_value(self.KEY, value)
+        with pytest.raises(FrameworkError, match=self.KEY) as error:
+            TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        assert error.value.status == StatusCode.TOOLCHAIN_EVOLVING_MEMORY_SERVICE_INIT_FAILED
+        assert error.value.cause.status == StatusCode.TOOLCHAIN_EVOLVING_MEMORY_CONFIG_INVALID
+
+    @pytest.mark.parametrize("algorithm", ["RefCon", "DivCon"])
+    def test_other_algorithms_keep_their_default(self, algorithm):
+        app_config.set_value(self.KEY, 0.9)
+        service = TestSummaryFlowMock._make_service(summary_algo=algorithm)
+        assert self._dedup(service).similarity_threshold == 0.5
+
+    def test_invalid_threshold_preserves_existing_services(self):
+        service = TestSummaryFlowMock._make_service(summary_algo="ACE")
+        app_config.set_value(self.KEY, 2)
+        with pytest.raises(FrameworkError, match=self.KEY):
+            TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        assert ServiceContext().vector_store is service.vector_store
+
+    def test_reconfigure_reads_current_value_without_mutating_previous_flow(self):
+        service = TestSummaryFlowMock._make_service(summary_algo="ReMe")
+        previous = self._dedup(service)
+        app_config.set_value(self.KEY, 0.85)
+        service.reconfigure("ReMe")
+        assert self._dedup(service).similarity_threshold == 0.85
+        assert previous.similarity_threshold == 0.5
+
+    def test_invalid_threshold_does_not_interrupt_another_algorithm(self):
+        app_config.set_value(self.KEY, "invalid")
+        service = TestSummaryFlowMock._make_service(summary_algo="ACE", retrieval_algo="ACE")
+        original = service.retrieve_flow, service.summary_flow
+        with pytest.raises(ValidationError, match=self.KEY) as error:
+            service.reconfigure("ReMe")
+        assert error.value.status == StatusCode.TOOLCHAIN_EVOLVING_MEMORY_CONFIG_INVALID
+        assert service.summary_algorithm == service.retrieval_algorithm == "ACE"
+        assert (service.retrieve_flow, service.summary_flow) == original
 
 
 if __name__ == "__main__":

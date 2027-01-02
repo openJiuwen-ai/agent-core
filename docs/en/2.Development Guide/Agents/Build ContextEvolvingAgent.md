@@ -238,8 +238,11 @@ EXTRACT_BEST_TRAJ: true
 EXTRACT_WORST_TRAJ: true
 EXTRACT_COMPARATIVE_TRAJ: true
 
-# Management (Pending Implementation)
+# ReMe summary deduplication
 MEMORY_DEDUPLICATION: true
+MEMORY_DEDUPLICATION_THRESHOLD: 0.5
+
+# Management (Pending Implementation)
 MEMORY_UPDATE: true
 DELETE_USAGE_THRESHOLD: 5
 DELETE_UTILITY_THRESHOLD: 0.5
@@ -250,6 +253,10 @@ COMBINED_MATTS_PROMPT: "diversity" # Options : diversity/refine
 # Logging
 LOG_LEVEL: "INFO"
 ```
+
+When `SUMMARY_ALGO` is `REME` and deduplication is enabled, a candidate is a duplicate only if its cosine similarity **exceeds** `MEMORY_DEDUPLICATION_THRESHOLD`. Use a finite number from 0 to 1 inclusive. The default is 0.5. Raising the threshold makes filtering less aggressive. Set `MEMORY_DEDUPLICATION: false` to disable deduplication.
+
+The service reads this setting when it creates the summary flow or rebuilds it with `reconfigure("ReMe")`. The separate `threshold` argument to `summarize()` classifies trajectory outcomes.
 
 ## Key Features
 

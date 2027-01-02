@@ -18,17 +18,22 @@ _config = {}
 _config_loaded = False
 
 
-def _convert_value(value):
+def _convert_value(value, key=None):
     """Convert string values to appropriate types.
 
     Args:
         value: String value from .env file.
+        key: Configuration key, used to distinguish numeric endpoints from flags.
 
     Returns:
         Converted value (bool, int, float, or original string).
     """
     if not isinstance(value, str):
         return value
+
+    # Both endpoints are valid numbers for the ReMe similarity threshold.
+    if key == "MEMORY_DEDUPLICATION_THRESHOLD" and value in ("0", "1"):
+        return int(value)
 
     # Handle boolean values
     if value.lower() in ('true', 'yes', '1'):
@@ -73,7 +78,8 @@ def load(config_path=None, env_path=None):
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     key, value = line.split("=", 1)
-                    _config[key.strip()] = _convert_value(value.strip())
+                    key = key.strip()
+                    _config[key] = _convert_value(value.strip(), key)
 
     # Load config.yaml (for algorithm and other settings)
     if config_path is None:
@@ -115,7 +121,7 @@ def get(key, default=None):
     # Then check environment variables
     env_value = os.environ.get(key)
     if env_value is not None:
-        return _convert_value(env_value)
+        return _convert_value(env_value, key)
 
     return default
 
