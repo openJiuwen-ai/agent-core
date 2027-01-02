@@ -9,6 +9,8 @@ event_key → handler 的路由归 `AsyncCallbackFramework`；**"收到这个事
 [`.agents/agent-docs/specs/agent_teams/S_03_coordination-protocol.md`](../../../../../.agents/agent-docs/specs/agent_teams/S_03_coordination-protocol.md)。
 本文件只讲**这些 handler 各自的决策规则**，以及它们共用的那套判断维度。
 
+成员启动时先收邮箱，再检查自己名下的执行中任务和可继续拟订的计划。未提交或被驳回的计划可以定向提醒继续，已提交且待审批的计划等审批结果。只有空闲且没有待确认中断时才发送续做提醒。调度和自主模式共用这一步，待开工任务仍按各模式原有入口处理。
+
 ## 类契约
 
 一个 handler 一个业务域。每个类声明 `EVENT_METHOD_MAP: ClassVar[dict[str, str]]`
@@ -169,10 +171,9 @@ rail，团队状态平时搭下一条外发消息的车（`CliRuntimeBase.send`�
   收尾，压掉就等于删掉它要看的信号。
 
 **`on_initial_task_poll`（inner，F_69）** 是 C 组的一次性入口：成员 runtime 起来时由
-`kernel.enqueue_initial_task_poll()` 投一次，对称于首启邮箱 sweep —— 那条收停机期间来的
-**消息**，这条收停机期间指派来的**活**（`TASK_CLAIMED` 是瞬时事件，`UNSTARTED` 的成员根本
-收不到）。空片静默不烧轮次。**刻意不挂在周期 `POLL_TASK` 上**：挂上去就变成 teammate 每 30s
-重扫一次没变化的板。
+`kernel.enqueue_initial_task_poll()` 投一次，排在首启邮箱巡视之后。成员先检查已有轮次是否继续执行，再核对自己名下的
+`IN_PROGRESS`。若仍有在手任务、当前空闲且无待确认中断，则定向提醒继续。自主模式随后仍巡视可领取的
+`PENDING`，提示以非抢占方式投递。空片静默。该入口每次启动只投一次。
 
 ### `StaleTaskHandler`（1 个事件，持 4 个私有记账容器）
 
@@ -257,9 +258,8 @@ run_id**——人工交互靠 `correlation_id` 路由，设计如此）。`deliv
 - `ScheduledTaskBoardHandler`：`EVENT_METHOD_MAP` 把 verify 闸三事件 + `TASK_REVIEW_VOTE`
   全部路由到 `on_task_board_event`，而后者被重写成 **resume_polls-only**（交接是调度器的
   leader 身份邮箱消息，再自反应就是双投递；leader 的感知走调度器的摘要/升级）。
-  `on_initial_task_poll` 覆写为 no-op（同理：调度器的 handoff 是邮箱里的持久行，首启邮箱
-  sweep 会 drain 它；改派到手的活跃任务也不例外——调度器的交接补发扫描会给没有开工行的
-  新 owner 补一封，B_06）。**继承** `TASK_CLAIMED` / `REVOKED` / `CANCELLED` 的定向 steer——改派 / 取消在两个
+  `on_initial_task_poll` 只检查自己名下仍处于 `IN_PROGRESS` 的任务，并在空闲且无待确认中断时定向提醒继续。
+  待开工任务仍由调度器以持久邮箱行交接；没有开工行时，由调度器的交接扫描补发（B_06）。**继承** `TASK_CLAIMED` / `REVOKED` / `CANCELLED` 的定向 steer——改派 / 取消在两个
   模式下同义；`TASK_UPDATED` 例外，也路由到 `on_task_board_event`（F_129）：编辑由调度器的修改推送邮件把最新内容
   送到执行者手上，再 steer "重看后继续" 就是双投递，对挂起中的父任务还会把执行者叫回去做父任务。
 - `ScheduledStaleTaskHandler`：`on_poll_task` 只扫自己的 stale 活跃任务（漏投递的兜底），

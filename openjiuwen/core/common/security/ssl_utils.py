@@ -105,7 +105,9 @@ class SslUtils:
 
     @staticmethod
     def _secure_load_cert(ctx, ssl_cert):
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        # os.O_NOFOLLOW / os.O_CLOEXEC are POSIX-only; on Windows os.open
+        # accepts O_RDONLY alone, so degrade the missing flags to 0.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         mode = stat.S_IRUSR
         try:
             fd = os.open(ssl_cert, flags, mode)
@@ -123,13 +125,18 @@ class SslUtils:
                 raise build_error(
                     StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED, error_msg="file size is invalid")
 
+            # os.fdopen takes ownership of fd on success. Mark it transferred
+            # before reading so an error inside the with block never closes
+            # the descriptor a second time.
             with os.fdopen(fd, "rb") as f:
+                fd = -1
                 ca_pem = f.read()
             if not ca_pem:
                 raise build_error(
                     StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED, error_msg="file content is empty")
         except Exception as e:
-            os.close(fd)
+            if fd != -1:
+                os.close(fd)
             raise build_error(
                 StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED,
                 error_msg="failed to read certificate file"

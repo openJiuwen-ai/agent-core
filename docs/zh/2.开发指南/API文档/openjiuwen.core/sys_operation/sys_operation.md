@@ -17,6 +17,19 @@
 
 * **shell_allowlist**(List[str], 可选)：允许执行的Shell命令前缀白名单。默认值：`["echo", "ls", "dir", "cd", "pwd", "python", "python3", "pip", "pip3", "npm", "node", "git", "cat", "type", "mkdir", "md", "rm", "rd", "cp", "copy", "mv", "move", "grep", "find", "curl", "wget", "ps", "df", "ping"]`。如果值为`None`，表示允许执行所有Shell命令，需要注意，这是不满足安全要求的，所以不建议设置为`None`。
 * **work_dir**(str, 可选)：本地工作目录路径。默认值：`None`。
+* **shell_resource_limits**(ShellResourceLimits, 可选)：本地 Shell 命令（前台、流式、后台）的内存限制。默认值：`None`，表示不限制。限制无法施加时命令不会执行，并返回错误。
+
+## class ShellResourceLimits
+
+本地 Shell 命令的资源策略，由宿主配置，不作为工具参数提供给模型。
+
+**参数**：
+
+* **tree_memory_bytes**(int, 可选)：单次命令及其全部子进程的内存总上限。Linux 使用 cgroup，必须同时设置 `cgroup_parent`；Windows 使用 Job Object，按提交内存计算。
+* **cgroup_parent**(str, 可选)：仅 Linux。由部署侧授权写入的 cgroup v1 memory 目录或 v2 目录的绝对路径，每次命令在其下单独建组。对该目录本身设置上限，可约束并发命令的总内存。
+* **process_address_space_bytes**(int, 可选)：仅 Linux。通过 `RLIMIT_AS` 限制每个进程的虚拟地址空间，不限制多个进程的总量。Node.js、Java 会预留大量虚拟内存，设置过小可能无法启动。
+
+命令因 `tree_memory_bytes`、`cgroup_parent` 目录上限或宿主机内存不足被系统终止或拒绝分配时，结果的 `memory_limit_exceeded` 为 `True`，标准错误中会附加原因和处理建议。命令退出码可能仍为 0。
 
 ## class SysOperationCard
 

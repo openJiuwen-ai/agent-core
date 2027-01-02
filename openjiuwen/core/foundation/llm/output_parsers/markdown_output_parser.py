@@ -187,32 +187,6 @@ class MarkdownOutputParser(BaseOutputParser):
                         )
                     continue
 
-        if buffer.strip():
-            try:
-                markdown_content = MarkdownContent(raw_content=buffer)
-
-                self._extract_all_elements(buffer, markdown_content)
-
-                self._populate_categorized_lists(markdown_content)
-
-                yield markdown_content
-
-            except Exception as e:
-                if UserConfig.is_sensitive():
-                    llm_logger.error(
-                        "An unexpected error during final streaming Markdown parsing",
-                        event_type=LogEventType.LLM_CALL_ERROR,
-                        model_name=model_name
-                    )
-                else:
-                    llm_logger.error(
-                        "An unexpected error during final streaming Markdown parsing",
-                        event_type=LogEventType.LLM_CALL_ERROR,
-                        model_name=model_name,
-                        exception=str(e),
-                        metadata={"content": buffer}
-                    )
-
     def _extract_all_elements(self, text: str, markdown_content: MarkdownContent):
         elements = []
         prose_start = 0

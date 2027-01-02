@@ -268,6 +268,49 @@ async def test_mixed_graph_qualifies_skill_observations_without_learning_same_na
 
 
 @pytest.mark.asyncio
+async def test_same_named_expert_and_skill_publish_distinct_classified_leaves(tmp_path):
+    skills, experts = tmp_path / "skills", tmp_path / "experts"
+    _skill(skills, "ledger", "Reconcile invoices")
+    _expert(experts / "ledger", "ledger", "Review audits")
+    config = _config(tmp_path, [("skill", skills), ("expert", experts)]).model_dump()
+    config["retrieval"]["index_build"]["task"]["allow_fallback_tree"] = False
+
+    class Model(GraphModel):
+        fail = False
+
+        async def invoke(self, messages, **kwargs):
+            if "### skill:ledger" in messages[-1]["content"]:
+                if self.fail:
+                    raise ValueError("classification unavailable")
+                return SimpleNamespace(content=json.dumps({
+                    "skills/invoices": ["skill:ledger"],
+                    "skills/audits": ["expert:ledger"],
+                }))
+            return await super().invoke(messages, **kwargs)
+
+    model = Model()
+    runtime = SymphonyRuntime(model, SymphonyConfig.model_validate(config))
+    try:
+        for force in (False, True):
+            result = await runtime.retrieval.build(force=force)
+            assert result["success"], result
+            tree = runtime.retrieval.read()["data"]["tree"]
+            leaves = [(branch["id"], leaf["worker_id"], leaf["capability_type"], leaf["capability_id"])
+                      for branch in tree for leaf in branch["children"]]
+            assert sorted(leaves) == [
+                ("audits", "expert:ledger", "expert", "ledger"),
+                ("invoices", "skill:ledger", "skill", "ledger"),
+            ]
+        published = runtime.retrieval.read()
+        model.fail = True
+        failed = await runtime.retrieval.build(force=True)
+        assert not failed["success"]
+        assert runtime.retrieval.read() == published
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("extra_skill_source", [False, True])
 async def test_shared_tree_projects_typed_results_and_preserves_legacy_collection(tmp_path, extra_skill_source):
     skills, experts, more_experts = (tmp_path / name for name in ("skills", "experts", "more-experts"))

@@ -41,4 +41,4 @@ design_note: 基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配
 
 ## 验证
 
-在 Core 基线 a6ce08b41 上使用 macOS Python 3.12 运行团队、Harness 与 Symphony 定向回归，1478 项通过。覆盖首次权限、成员准备取消后的重试、冷恢复、扫描复用、运行中禁用及构建状态读取线程。宿主接入和 Windows 桌面端验证另行跟踪。
+在 Core 基线 61ad2ce72 上使用 macOS Python 3.12 运行团队、Harness 与 Symphony 定向回归，1485 项通过。覆盖首次权限、成员准备取消后的重试、冷恢复、扫描复用、运行中禁用及构建状态读取线程。宿主接入和 Windows 桌面端验证另行跟踪。

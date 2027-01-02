@@ -40,6 +40,22 @@ class TestLoadVisionConfig:
             == "https://main.example.com/v1"
         )
 
+    def test_fallback_honors_vision_ssl_verify_env(
+        self,
+        cli_cfg: CLIConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Fallback path honors VISION_SSL_VERIFY when VISION_API_KEY unset."""
+        monkeypatch.delenv(
+            "VISION_API_KEY", raising=False
+        )
+        monkeypatch.setenv(
+            "VISION_SSL_VERIFY", "false"
+        )
+        result = _load_vision_config(cli_cfg)
+        assert result is not None
+        assert result.verify_ssl is False
+
     def test_uses_env_when_set(
         self,
         cli_cfg: CLIConfig,

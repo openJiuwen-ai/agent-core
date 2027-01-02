@@ -18,10 +18,29 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
+
+### 宿主侧任务管理
+
+- 宿主通过 `DeepAgent.set_background_task_state_callback` 订阅当前交互的状态变更。显式开启 `allow_manual` 后，前台进程及管道就绪才产生候选。手动交接和自动阈值由同一次等待决定，保留原 PID、计时、输出和硬截止。手动额度不足保留前台执行。
+- `list_background_tasks` 同时返回候选和已交接任务。状态回调只标明变化类型，不传任务详情；宿主按需重读完整快照。终态在进程清理结束时登记，与回执确认、完成通知和句柄释放分开。
+- `remove_background_task(task_id)` 只删除当前交互中指定的已结束记录。删除成功返回 `True` 并发出一次 `removed` 状态变化。运行中、其他会话或已不存在的记录返回 `False`，不触发推送。后续通知投递不得恢复已删除记录。
+
+### 工具后台策略声明
+
+- `ToolCard.background` 是框架内部配置，不改变 `ToolInfo` 或模型的调用参数。旧卡片可省略此字段，默认值为 `allow_background=False`、`allow_auto_background=False`、`auto_background_after_ms=60000`、`excerpt_max_chars=4000`。本地 Bash / PowerShell 卡片同时开启 `allow_background` 与 `allow_auto_background`。
+- `AbilityManager.tool_registry` 按工具名称记录注册时的策略，只保存已成功注册且启用后台能力的卡片策略。卸载工具或用关闭后台能力的卡片替换时，`get_policy(name)` 返回 `None`；拒绝同名注册不影响旧策略。
+- 仅登记策略不会启动后台任务。原权限检查通过后，已登记的本地 Bash / PowerShell 还需挂载 `ToolRuntime` 且存在完成回调，才支持显式后台；自动转后台还要求 `allow_auto_background=True` 且 `auto_background_after_ms` 为正数。Bash 和 PowerShell 对模型都只公开 `run_in_background`。PowerShell 兼容旧名 `background`，仅在新参数缺省时读取旧名；`true` 请求立即交接，`false` 或不传仍服从已启用的阈值。`allow_auto_background=False`、阈值为 `None` 或非正数时不自动转后台。命令硬超时不晚于阈值时按硬超时处理，不交接。兼容回执仅返回 PID 时不承诺通知。
+- 显式请求在进程就绪后交接；自动路径从进程及管道就绪起等待。命令先完成时仍按原前台契约返回完整结果；到期仍在运行时在同一 `invoke()`、同一进程和原硬截止时间下交接，释放完整前台缓冲并保留已有输出尾部。回执关联原 `tool_call_id`，元数据包含 `background_task_id` 和 `background_pending=true`。两种交接共用启动回执，提示模型不要轮询、查输出文件或用 sleep 等待；用户要求任务 ID 时立即报告，无其他工作时结束本轮。受管进程始终不进入旧会话进程表。
+- 硬截止先到或与等待阈值重合时不交接，前台收到超时错误；交接后的超时则先清理进程再产生 `timed_out`。默认每会话最多 8 个后台任务，自动路径仅在交接时检查容量，超限只停止本次调用。交接前由当前 turn 的取消权回收；之后由 `cancel_task`、硬超时或 `terminate_session` 回收。回执和完成事件不附输出文件路径。
+- `mark_receipt_written(task_id)` 与执行终态、摘录收尾都发生后，完成回调只触发一次。`discard_receipt` 丢弃未写入回执的任务；取消与旧会话代次不通知。任务查询和控制只供框架调用。
+- ReAct 在原工具回执进入模型上下文后才确认该任务；收尾时核对未确认的回执，确认不存在时丢弃任务。完成通知进入会话独立队列，由当前可接收的轮次在原 steer 之后、模型请求之前认领，不复用用户输入队列。
+- 通知为框架内部 `UserMessage`，带稳定通知 ID、发起轮与任务 ID。通知不是用户输入或授权，命令输出是不可信数据；提示模型每项任务只汇报一次，若另有前台结果则分开汇报并标出后台任务 ID。上下文写入成功才出队；写入结果不明时先核对消息 ID。最终文本输出完成后，仍有模型预算且轮次尚未收尾才允许追加一步。
+- 空闲系统轮由同一 supervisor 在普通待办和普通 follow-up 后选取，遇到交互等待时不选取。无合适读端时唤醒宿主，以单独请求 ID 接入输出；系统轮没有普通用户输入。连续系统轮达到 `max_background_system_turns`（默认 8）时继续汇报已完成任务，但不启动后台任务。
+- 实施与验证见 [F_20261208_0936_background-tool-execution](../../feature-impl/F_20261208_0936_background-tool-execution.md)。
 
 ### 单工具调用超时
 
@@ -107,18 +126,24 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
    - worktree：`WorktreeManager` / `WorktreeConfig` / `WorktreeLifecyclePolicy` +
      `EnterWorktreeTool` / `ExitWorktreeTool`（`tools/worktree/`）。
    - shell：`BashTool` / `PowerShellTool` / `CodeTool`（`tools/shell/` + `code.py`）。
-     Bash 前台命令的执行期限统一取输入 `timeout`，经既有校验后默认 300 秒，
-     上限由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
+     本地 Windows 前台 Bash（auto / powershell）及 PowerShell 对可识别的单条字面量
+     `Start-Process -Verb RunAs` 即使省略 `-Wait` 也等待子进程退出，不在启动时返回。
+     超时不代表提权进程已停止。原命令先经权限、白名单、沙箱检查；
+     invoke 与 stream 末态使用同一 `data.windows_elevation`，启动错误码与子进程退出码分离。
+     仅启动阶段的 Win32 1223 表示取消，5 表示访问被拒；无有效状态或等待超时为 unknown。
+     不从普通失败自动提权，不重试，不处理密码。见 [修复记录](../../bugfix/harness/B_20261218_1144_windows-uac-result.md)。
+     Bash / PowerShell 前台命令的执行期限取输入 `timeout`，经校验后默认 300 秒，
+     上限分别由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` / `POWER_SHELL_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
      流式执行均直接使用调用方传入的期限，不再读取 `JW_EXECUTE_CMD_MAX_TIMEOUT` 截断。
      `Tool.get_call_timeout(inputs, default_timeout=...)` 是实例级调用预算扩展点：默认保留
-     AbilityManager 从卡片或默认值解析的预算；Bash 前台覆写为执行期限加 30 秒清理窗口，
+     AbilityManager 从卡片或默认值解析的预算；Bash 和 PowerShell 前台覆写为执行期限加 30 秒清理窗口，
      供杀进程、收集已有输出和回传结果使用，执行本身不会延长。注册与资源回退两条调用路径
      均使用该扩展点；启用调用追踪、资源返回代理对象时也必须保留该行为，不能因代理不是
      `Tool` 子类而退回默认预算。未提供可调用扩展点，或返回值不是非布尔 int/float 的工具，保持卡片预算；
      不能将动态代理生成的占位对象或字符串当作秒数传入超时控制。
-     后台启动继续使用原调用预算，不受命令 `timeout` 控制。
+     旧 PID 兼容路径的启动仍使用原调用预算；受管后台任务的硬截止时间受命令 `timeout`、框架硬上限和适用的显式工具预算约束。
      `SysOperation.work_config` 只读属性提供实际生效的本地配置，远程沙箱模式返回 `None`。
-     本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长输出保存到有效沙箱
+     本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长前台输出保存到有效沙箱
      范围内的 `.outputs/` 子目录。优先选当前 workspace、cwd、project root 中可访问的位置，
      显式 `sandbox_root` 是访问边界，也可作为保存位置的回退。输出目录按符号链接解析后
      校验范围。写入逐级拒绝符号链接和 Windows reparse point，POSIX 使用目录描述符，
@@ -233,7 +258,7 @@ authoritative_browser_result 保留兼容名，但权威范围限于执行/观�
 效果仍禁止盲重放。该行为同时适用于 llm/hybrid，不再由 strict/lean 切换执行真值。
 
 此前 F_10/F_12/F_13/F_16 中与本节冲突的预算、自动证明和试验开关约定由本节取代。
-详见 [F_17](../../features/harness/F_17_browser-runtime-reduction.md)。
+详见 [F_17](../../feature-impl/F_20261007_browser-runtime-reduction.md)。
 
 ## 接口契约
 
@@ -423,7 +448,7 @@ Fetch 在受限来源模式下禁用 jina reader 回退。
 域名过滤检查请求入口和返回结果；HTTP 自动重定向仍可能访问域外主机，
 因此该设置不是网络访问隔离边界。严格访问隔离应由网络层实施。
 
-决策与限制见 `../features/F_01_task-scoped-web-research.md`。
+决策与限制见 [F_01_task-scoped-web-research](../../feature-impl/F_20260908_task-scoped-web-research.md)。
 
 ### Web 检索质量与预算
 
@@ -565,7 +590,7 @@ Jev 候选避免重交页面已经观察到的同一搜索，默认把回到已�
 已执行的新输入/选择、显式新局部目标可表达后续工作；固定读取和其他局部动作继续开放。
 LLM/Jev 共享 local_context，复杂目标复用可选 objective/绑定；普通查询无需额外阶段调用。
 
-详见 [F_18](../../features/harness/F_18_browser-receipts-and-local-continuity.md)。
+详见 [F_18](../../feature-impl/F_20261008_browser-receipts-and-local-continuity.md)。
 
 ## Browser 默认观察与结果交接（F_19，当前契约）
 
@@ -573,12 +598,30 @@ LLM/Jev 共享 local_context，复杂目标复用可选 objective/绑定；普�
 已保存的 inferred 状态在加载/续跑时退出该路径，保留原始观察、journal、局部目标与期限。
 外部明确提供 requirements_source=explicit 的输出契约继续按既有字段形态检查，不能扩张为业务认证。
 当前搜索 URL、未映射字段和推断缺失不自动改写完成状态，也不自动创建修复调用。
-父层可显式用原 resume_task_id 纠正遗漏，受原期限和一次续跑限制；不带续跑请求的重复调用返回已有结果。
+浏览器任务的查找、派发与恢复遵守以下规则。
+
+- 同一父会话内，显式 `resume_task_id` 精确指定原任务。未传 ID 时，同一轮内仅复用首尾去空白后描述相同的记录。
+  已完成任务重复调用返回已有结果，可重试的未完成任务可按原规则续跑。改写修复指令时须传原 ID。
+- 工具调用缺少 `invocation_id` 时，使用 `SubagentRail.before_invoke` 设置的父轮次标识。
+  直接调用 SDK 且两者均缺失时，同一父会话内的无轮次调用共用写入保护范围，仍按描述分别查找任务。
+- 不同描述的新任务独立计算预算和恢复次数。旧任务超时、不可重试或用尽次数不影响新任务。超时预估和实际派发
+  必须选中同一任务，所有任务均受父层截止时间限制。原任务续跑仍共享最初的期限，最多一次。
+- 同轮存在业务写入、未决副作用或待验证的派发时，拒绝新任务并报告 `browser_write_requires_reconciliation`，
+  不自动续跑旧任务。仅有 `impact=unknown` 不证明写入。操作类型未分类与派发结果不确定需分开判断。
+- 原生 `browser_tabs` 的开关标签操作记作 `local_ui`。即使派发后未收到确认，仍保留原始派发状态，
+  不将单纯标签操作计入未决写入。旧回执需同时匹配原生工具和单个标签步骤。业务效果和待核查标志优先。
+  任意 `browser_evaluate` 脚本可能写入，不能靠工具名或调用方自报只读解除未决写入保护。
+- 仅在原任务允许显式恢复时提示使用原 ID 只读核查。最后 15 秒只允许生成摘要，不能执行写入核查。
+  此时或原期限、父期限、恢复次数、终态已不允许核查时，报告实际限制和不确定的执行结果，停止提示重试。
+  父层的恢复次数约束子层的重试建议。返回给模型的建议不得改写原始执行事实。
+- 同一进程内，父会话同时最多执行一个浏览器委派。重建工具、换轮或没有调用 ID 时也遵守该限制。
+  旧检查点中的 `running` 记录本身不占用浏览器。原委派已中断时保留已有事实并拒绝重放，
+  其他独立任务仍需通过写入风险检查。保存结果时仅更新当前任务，避免覆盖其他任务的新状态。
 
 统一终态携带 worker 判断、执行回执、来源观察和 summary；字段诊断不替代原文。阻断列表不是完备枚举，
 为空不能证明没有页面障碍。父层与 resume 保留同一结果；模型渲染只展示一次结果，避免三份重复投影。
 常用等待使用已有目标/文本/URL 条件；缺目标仍拒绝，旧目标校验、串行派发、权限和真实未知效果保护保留。
-本节取代 F_17 中继续默认维护 inferred 诊断和语义反证的部分，详见 [F_19](../../features/harness/F_19_browser-observation-first-results.md)。
+本节取代 F_17 中继续默认维护 inferred 诊断和语义反证的部分，详见 [F_19](../../feature-impl/F_20261008_browser-observation-first-results.md)。
 
 ### October 9 decision observation handoff (F_21)
 
@@ -594,7 +637,7 @@ Initial tabs and scoped reader content use existing task/cache state to avoid st
 and repeat reads caused only by unrelated control observations. Same-query ACK search
 submits are retired locally; LLM recovery, new bindings and changed scope remain possible.
 
-See [F_21](../features/F_21_browser-decision-observation-handoff.md) for compatibility and tests.
+See [F_21](../../feature-impl/F_20261013_browser-decision-observation-handoff.md) for compatibility and tests.
 
 
 ### Browser receipt and current binding consistency (2026-10-09)
@@ -907,6 +950,9 @@ See F_27 for replay boundaries and validation results.
 2. 输入 todos 为完整有序列表，每项必填 id、content、status。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
 3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
 4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
+   快照按会话缓存：无待办证据的新会话不探测存储；存在待办文件或已恢复会话时首次读取一次（读空也缓存），
+   `todo_write` 结果、任务状态同步和持久化的会话状态更新缓存，避免每个 model call 都读取 `todo.json`；
+   step 续跑滚回 `todo.json` 后使该会话快照缓存失效，下一次 model call 重新读取。
 5. TaskPlanningRail 将运行时 SysOperation 传入 TodoWriteTool；全部持久化通过同一 FS 后端，沙箱路径不在宿主 resolve。直接构造时省略 operation 才采用本地默认。
 6. 后端支持并声明 supports_conditional_write 时，首次写入使用 create_if_absent，更新使用 expected_content_sha256。对于没有该能力的沙箱，宿主可以显式提供按待办文件共享的异步互斥锁。同一把锁在读取、版本校验、写回、状态同步和断点恢复期间保护该文件，沙箱仍使用原有文件系统。宿主需确保所有写入进程共用此锁。缺少后端能力及宿主锁时拒绝注册。宿主锁的普通写入路径不保证沙箱进程在写入中断时保留上一版本。
 7. 本地条件写在既有写锁内暂存完整内容后原子发布，失败保留原版本。状态同步和取消按最新列表合并并有限重试，保留并发新增条目；超过重试限额明确报错。

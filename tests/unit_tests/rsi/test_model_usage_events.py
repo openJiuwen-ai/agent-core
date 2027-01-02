@@ -319,3 +319,80 @@ async def test_native_openai_client_parser_and_trailing_usage_chunk(tmp_path):
             assert [chunk async for chunk in model.stream("test")]
     assert state["usage"]["call_count"] == 2
     assert state["usage"]["tokens"] == {"input": 18, "output": 8, "cache_hit": 6}
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        # Responses API nests cache hits under input_tokens_details.
+        (
+            {"input_tokens": 7, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 2}},
+            RsiUsageTokens(7, 3, 2),
+        ),
+        # An explicit zero hit count is preserved, not treated as missing.
+        (
+            {"input_tokens": 7, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 0}},
+            RsiUsageTokens(7, 3, 0),
+        ),
+        # Chat Completions keeps its existing prompt_tokens_details source.
+        (
+            {"prompt_tokens": 7, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 2}},
+            RsiUsageTokens(7, 3, 2),
+        ),
+        # prompt_tokens_details wins when both detail objects are present.
+        (
+            {
+                "input_tokens": 7,
+                "output_tokens": 3,
+                "prompt_tokens_details": {"cached_tokens": 1},
+                "input_tokens_details": {"cached_tokens": 5},
+            },
+            RsiUsageTokens(7, 3, 1),
+        ),
+        # Details without a cached_tokens counter stay unknown.
+        (
+            {"input_tokens": 7, "output_tokens": 3, "input_tokens_details": {}},
+            RsiUsageTokens(7, 3, None),
+        ),
+        # Invalid nested counters are not fabricated as hits.
+        (
+            {"input_tokens": 7, "output_tokens": 3, "input_tokens_details": {"cached_tokens": -1}},
+            RsiUsageTokens(7, 3, None),
+        ),
+        # No details at all: cache hits remain unknown.
+        ({"input_tokens": 7, "output_tokens": 3}, RsiUsageTokens(7, 3, None)),
+        # Object-style details (attribute access) are read as well.
+        (
+            SimpleNamespace(
+                input_tokens=7,
+                output_tokens=3,
+                input_tokens_details=SimpleNamespace(cached_tokens=4),
+            ),
+            RsiUsageTokens(7, 3, 4),
+        ),
+    ],
+)
+def test_responses_input_tokens_details_cached_tokens_are_recorded(raw, expected):
+    assert usage_tokens(raw) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hit", [2, 0])
+async def test_external_responses_usage_keeps_cached_tokens_in_state_and_ledger(tmp_path, hit):
+    state = {"task_id": "responses-cache"}
+    async with ModelUsageObserver(None).observe() as observer:
+        await observer.bind(state, tmp_path)
+        await record_model_usage(
+            model="external",
+            call_id="responses-1",
+            usage={"input_tokens": 7, "output_tokens": 3, "input_tokens_details": {"cached_tokens": hit}},
+        )
+        await record_model_usage(
+            model="external",
+            call_id="chat-1",
+            usage={"prompt_tokens": 7, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": hit}},
+        )
+    # Cache hits are a subset of input tokens and must not be added to input.
+    assert state["usage"]["tokens"] == {"input": 14, "output": 6, "cache_hit": 2 * hit}
+    lines = [json.loads(line) for line in (tmp_path / "model_calls.jsonl").read_text().splitlines()]
+    assert [line["model_call"]["tokens"]["cache_hit"] for line in lines] == [hit, hit]

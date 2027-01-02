@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/deep_agent.py`、`openjiuwen/harness/schema/interaction.py`、`openjiuwen/harness/schema/state.py`、`openjiuwen/harness/schema/agent_mode.py` |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-30 |
 | 关联 feature | `F_04_authoritative-terminal-stream.md`、`F_06_opt-in-stream-task-lifecycle.md` |
 
 ## 范围 / 边界
@@ -52,8 +52,13 @@ author_email: yangzequ1@huawei.com
 1. `DeepAgent` 的公开执行入口**只有** `invoke` / `stream` / `follow_up` / `steer` /
    `abort` / `start` / `stop` / `send_input` 八个（外加 `run_one_round` 供 supervisor
    内部单轮执行）。任何宿主不得直接触碰 `_run_task_loop*` 私有方法。
-2. `invoke(inputs, session)`（单轮或 task-loop 模式）在返回前**必先** `_ensure_initialized()`；
-   未初始化前的 `invoke` 抛 `build_error`（react agent 未构造）。
+2. `invoke`、`stream`（首次迭代）及 `run_one_round` 在初始化前登记独立令牌，清理后仅释放自身令牌。
+   启用 `enable_task_loop` 时，三个入口互斥，跨会话也适用。重叠请求在绑定会话前抛出
+   `DEEPAGENT_RUNTIME_ERROR`。流暂停在输出分片时，同一消费任务发起下一次 `invoke` 或迭代新流
+   会先等待旧流关闭，旧流不可恢复。其他任务和交互轮次不能接管该流。
+   关闭任务循环时允许重叠，最后一次执行退出后 `is_invoke_active` 才变为假。
+   见[故障记录](../../bugfix/harness/B_20261229_2127_deep-agent-overlap.md)。
+   通过检查后先执行 `_ensure_initialized()`，未构造 react agent 时抛出配置错误。
 3. `start(*, session)` 绑定会话并启动交互式 supervisor；`session=None` 时创建
    `create_agent_session()` （id 为 `"default"`，仅测试 / 简单嵌入用）。`start` 是**幂等的**
    ——已启动时 `_ensure_interaction_running()` 只复位运行态，不二次绑定；`stop()` 走后
@@ -97,6 +102,8 @@ author_email: yangzequ1@huawei.com
 16. `DeepAgentConfig.stream_task_lifecycle` 是可选运行时句柄，默认 None，默认构造不启用新分支。Persistent 构造在配置应用前注入独立管理器；单轮 stream 将 scope 传给 ReAct，取消 / 提前关闭必须等待登记的后台生产者及其 Session 收尾退出，abort 也只收敛此管理器的任务。仅启用的流在回调 / Session 包装器内显式传递 aclose，普通流保留旧路径。此接缝不替代外部工具进程收敛或宿主业务取消确认。
 17. 单轮和任务循环的公开 `stream_modes` 按框架 writer 的 envelope 类型选择输出。
     `None` 保留全部帧，空列表不交付帧。选择影响调用方收到的帧，回合内仍须处理完整输出、交互和最终结果。
+18. `DeepAgent.inherit_subagent_execution_environment` 默认关闭。开启后，`create_subagent` 只给新建且没有独立解析函数的子实例绑定父级当前的工具环境解析函数，保留预建实例的原配置。
+    宿主直接创建专属子实例时可调用 `parent.bind_subagent_execution_environment(child)`。子实例每次[执行工具](S_05_tools-contract.md)时独立解析环境，父级替换函数不改变已有绑定。
 
 ## 接口契约
 

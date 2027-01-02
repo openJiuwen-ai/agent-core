@@ -58,27 +58,36 @@ def service_storage_segment_is_safe(segment: str) -> bool:
     return bool(_LEGACY_SERVICE_SEGMENT.fullmatch(segment) or _HASHED_SERVICE_SEGMENT.fullmatch(segment))
 
 
-def _extended_path(path: Path) -> Path:
+def windows_extended_path_text(absolute: str) -> str:
+    """Add the long-path namespace to an absolute Windows spelling without resolving links."""
+
+    if absolute.startswith("\\\\?\\"):
+        return absolute
+    if absolute.startswith("\\\\"):
+        return ntpath.join("\\\\?\\UNC", absolute[2:])
+    drive, tail = ntpath.splitdrive(absolute)
+    namespace_root = f"\\\\?\\{drive}\\"
+    return ntpath.join(namespace_root, tail.lstrip("\\/"))
+
+
+def extended_path(path: Path) -> Path:
     """Return a Windows extended path without resolving links."""
 
     if os.name != "nt":
         return path
-    absolute = str(path.absolute())
-    if absolute.startswith("\\\\?\\"):
-        return Path(absolute)
-    if absolute.startswith("\\\\"):
-        return Path(ntpath.join("\\\\?\\UNC", absolute[2:]))
-    drive, tail = ntpath.splitdrive(absolute)
-    namespace_root = f"\\\\?\\{drive}\\"
-    return Path(ntpath.join(namespace_root, tail.lstrip("\\/")))
+    return Path(windows_extended_path_text(str(path.absolute())))
+
+
+# Retained for modules using the original package-internal spelling.
+_extended_path = extended_path
 
 
 def _path_exists(path: Path) -> bool:
-    return _extended_path(path).exists()
+    return extended_path(path).exists()
 
 
 def _path_is_link_or_reparse(path: Path) -> bool:
-    extended = _extended_path(path)
+    extended = extended_path(path)
     return path.is_symlink() or is_reparse_point(path) or extended.is_symlink() or is_reparse_point(extended)
 
 

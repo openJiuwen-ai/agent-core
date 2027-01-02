@@ -18,6 +18,11 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ValidationError, build_error, raise_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.events.bootstrap import register_builtins
+from openjiuwen.core.events.builtins.event_types.subagent_events import (
+    SUBAGENT_DISPOSE,
+    SUBAGENT_REGISTER,
+    isolate_subagent_handler,
+)
 from openjiuwen.core.events.event_next import EventNext
 from openjiuwen.core.events.ops import EventHandlerOpsBuilder
 from openjiuwen.core.events.protocol import EventHandler
@@ -53,6 +58,23 @@ _ACTIVE_HANDLER_IDS: ContextVar[frozenset[HandlerId]] = ContextVar(
     "openjiuwen_events_active_handler_ids",
     default=frozenset(),
 )
+
+# A nested Ops trigger can fail before the enclosing handler reaches
+# ``event_next``.  Keep that fact on the original exception so the enclosing
+# adapter does not mistake it for a handler-local failure and replay CORE.
+_NESTED_TRIGGER_FAILURE = "_openjiuwen_nested_trigger_failure"
+
+
+def _mark_nested_trigger_failure(failure: BaseException) -> None:
+    """Mark a failure raised while an outer event handler is active."""
+    if not _ACTIVE_HANDLER_IDS.get():
+        return
+    try:
+        setattr(failure, _NESTED_TRIGGER_FAILURE, True)
+    except (AttributeError, TypeError):
+        # Built-in exceptions normally expose an instance dict, but propagation
+        # must remain correct for exceptions that do not.
+        pass
 
 
 EventDispatcher: TypeAlias = Callable[..., Awaitable[EventOutput | None]]
@@ -307,6 +329,8 @@ class ExtensionEventBus:
         # USER handlers are outermost (higher priority), BUILTIN next; the framework
         # keeps registration order within the same priority.
         event_registration = self._events[event_type]
+        if event_type in (SUBAGENT_DISPOSE, SUBAGENT_REGISTER):
+            handler = isolate_subagent_handler(handler, handler_level)
         adapter = self._create_handler_adapter(
             handler_id,
             handler,
@@ -464,6 +488,8 @@ class ExtensionEventBus:
                         output = await _await_handler_result(handler(event, ops, event_next))
                 except Exception as handler_failure:
                     if validator_failure is None:
+                        if getattr(handler_failure, _NESTED_TRIGGER_FAILURE, False):
+                            raise handler_failure
                         return await skip_handler(handler_failure)
 
                 # A handler cannot swallow an event-definition failure or an invalid forwarded input.
@@ -532,6 +558,20 @@ class ExtensionEventBus:
         Returns:
             The event-chain result.
         """
+        try:
+            return await self._trigger(event, session, trigger_context=trigger_context)
+        except BaseException as failure:
+            _mark_nested_trigger_failure(failure)
+            raise
+
+    async def _trigger(
+        self,
+        event: Event,
+        session: Session | SessionContext | None = None,
+        *,
+        trigger_context: object | None = None,
+    ) -> EventOutput | None:
+        """Execute a validated event chain; ``trigger`` owns failure marking."""
         if (
             not isinstance(event, Event)
             or not isinstance(event.event_type, str)

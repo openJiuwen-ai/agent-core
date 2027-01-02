@@ -11,6 +11,7 @@ from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from openjiuwen.harness.personal_context._organization import diagnostic_detail_is_safe
 from openjiuwen.harness.personal_context._run_token_usage_store import valid_usage_summary
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -162,13 +163,23 @@ class PersonalContextStatus(BaseModel):
         cls,
         value: dict[str, dict[str, object]],
     ) -> dict[str, dict[str, object]]:
-        optional_fields = {"capacity_maintenance", "token_usage", "vision_processing", "collection_coverage"}
+        optional_fields = {
+            "capacity_maintenance", "token_usage", "vision_processing",
+            "collection_coverage", "phase", "collection_audit",
+        }
         for service_id, progress in value.items():
             if not service_id or set(progress) - optional_fields not in (
                 _FETCH_RUN_PROGRESS_FIELDS,
                 _FETCH_RUN_PROGRESS_FIELDS | _FETCH_RUN_RESULT_FIELDS,
             ):
                 raise ValueError("fetch run progress has an invalid shape")
+            if "phase" in progress and progress["phase"] not in {
+                "queued", "processing", "organizing", "validating", "committing", "reviewing",
+                "repairing_1", "reviewing_1", "repairing_2", "reviewing_2",
+            }:
+                raise ValueError("fetch run progress has an invalid phase")
+            if "collection_audit" in progress and progress["collection_audit"] not in {"completed", "incomplete"}:
+                raise ValueError("fetch run progress has an invalid collection audit status")
             if "capacity_maintenance" in progress:
                 _validate_capacity_maintenance(progress["capacity_maintenance"])
             if "collection_coverage" in progress:
@@ -222,13 +233,15 @@ class PersonalContextStatus(BaseModel):
             if not isinstance(item_errors, (list, tuple)) or len(item_errors) > 20:
                 raise ValueError("fetch run progress item_errors must be a bounded list")
             for item_error in item_errors:
-                if not isinstance(item_error, Mapping) or set(item_error) != {
+                if not isinstance(item_error, Mapping) or set(item_error) - {"detail"} != {
                     "item_ref",
                     "code",
                     "message",
                     "failed_at",
                 }:
                     raise ValueError("fetch run progress item_error has an invalid shape")
+                if "detail" in item_error and not diagnostic_detail_is_safe(item_error["detail"]):
+                    raise ValueError("fetch run progress item_error detail must be a bounded diagnostic")
                 code = item_error["code"]
                 if isinstance(code, bool) or not isinstance(code, int):
                     raise ValueError("fetch run progress item_error code must be an integer")

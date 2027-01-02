@@ -9,12 +9,21 @@ import ntpath
 import os
 import posixpath
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.harness.personal_context.source_markdown import normalize_source_links, rewrite_markdown_prose
+from openjiuwen.harness.personal_context.source_markdown import (
+    _DEFINITION,
+    _HTML_TAG,
+    _balanced_end,
+    _destination,
+    _html_targets,
+    _link_segments,
+    _substring,
+    normalize_source_links,
+)
 from openjiuwen.harness.personal_context.source_metadata import (
     normalize_source_locator,
     read_source_metadata,
@@ -24,6 +33,12 @@ from openjiuwen.harness.personal_context.status_codes import StatusCode, build_e
 
 _LINK = re.compile(r"\[([^\]\n]*)\]\(pcs-source-link:([0-9a-f]{32})\)")
 _TOKEN_PREFIX = "pcs-source-link:"
+_AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*)>")
+_DEFINITION_TARGET = re.compile(r" {0,3}\[[^\]\r\n]+\]:[ \t]*(?:\r?\n {1,3})?(<[^<>\r\n]*|[^\s<>\[\]]+)")
+
+
+def _malformed_source_link() -> BaseError:
+    return _error("candidate contains a malformed or unregistered source link")
 
 
 def _text(value: str) -> str:
@@ -135,6 +150,122 @@ def _registered_targets(source_root: Path) -> dict[str, Path | None]:
     return targets
 
 
+def _rewrite_active_source_links(
+    segment: str,
+    literals: Mapping[int, int],
+    replace: Callable[[re.Match[str]], str],
+) -> str:
+    result: list[str] = []
+    pending_labels: list[tuple[int, int]] = []
+    index = 0
+    length = len(segment)
+    while index < length:
+        limit = length
+        if pending_labels:
+            limit, label_finish = pending_labels[-1]
+            if index == limit:
+                result.append(segment[index:label_finish])
+                index = label_finish
+                pending_labels.pop()
+                continue
+
+        literal_end = literals.get(index)
+        if literal_end is not None:
+            result.append(segment[index:literal_end])
+            index = literal_end
+            continue
+        if not pending_labels and (index == 0 or segment[index - 1] == "\n"):
+            definition = _DEFINITION.match(segment, index)
+            if definition is not None:
+                if _TOKEN_PREFIX in _destination(definition.group(2)):
+                    raise _malformed_source_link()
+                result.append(definition.group())
+                index = definition.end()
+                continue
+            # A failed definition match is still prose. Only inspect its first
+            # possible target here; scan any later inline links normally.
+            suspect = _DEFINITION_TARGET.match(segment, index)
+            if suspect is not None and _TOKEN_PREFIX in suspect.group(1):
+                raise _malformed_source_link()
+
+        character = segment[index]
+        if character == "\\":
+            escaped_end = min(index + 2, limit)
+            result.append(segment[index:escaped_end])
+            index = escaped_end
+            continue
+        if character == "<":
+            autolink = _AUTOLINK.match(segment, index, limit)
+            if autolink is not None:
+                if _TOKEN_PREFIX in autolink.group(1):
+                    raise _malformed_source_link()
+                result.append(autolink.group())
+                index = autolink.end()
+                continue
+            tag = _HTML_TAG.match(segment, index, limit)
+            if tag is not None:
+                raw = tag.group()
+                if any(_TOKEN_PREFIX in value for value in _html_targets(raw)):
+                    raise _malformed_source_link()
+                result.append(raw)
+                index = tag.end()
+                continue
+
+        if character != "[" and not segment.startswith("![", index):
+            result.append(character)
+            index += 1
+            continue
+        bracket = index + 1 if character == "!" else index
+        label_end = _balanced_end(segment, bracket, "[", "]", literals=literals, stop=limit)
+        if label_end == bracket:
+            result.append(character)
+            index += 1
+            continue
+        end = label_end
+        if label_end < limit and segment[label_end] == "(":
+            destination_end = _balanced_end(segment, label_end, "(", ")", stop=limit)
+            if destination_end == label_end:
+                line_break = segment.find("\n", label_end, limit)
+                raw_end = limit if line_break < 0 else line_break
+                raw = _substring(segment, label_end + 1, raw_end)
+                if _TOKEN_PREFIX in raw:
+                    raise _malformed_source_link()
+            else:
+                link = _LINK.fullmatch(segment, bracket, destination_end)
+                if link is not None:
+                    result.append(segment[index:bracket])
+                    result.append(replace(link))
+                    index = destination_end
+                    continue
+                raw = _substring(segment, label_end + 1, destination_end - 1)
+                if _TOKEN_PREFIX in _destination(raw):
+                    raise _malformed_source_link()
+                end = destination_end
+        elif label_end < limit and segment[label_end] == "[":
+            end = _balanced_end(segment, label_end, "[", "]", literals=literals, stop=limit)
+        content_start = bracket + 1
+        content_end = label_end - 1
+        if segment.find(_TOKEN_PREFIX, content_start, content_end) < 0:
+            result.append(segment[index:end])
+            index = end
+            continue
+        # Walk actual links inside a label (including image descriptions), not
+        # its destination or title. A stack keeps this local and nonrecursive.
+        result.append(segment[index:content_start])
+        pending_labels.append((content_end, end))
+        index = content_start
+    return "".join(result)
+
+
+def _rewrite_source_links(text: str, replace: Callable[[re.Match[str]], str]) -> str:
+    if _TOKEN_PREFIX not in text:
+        return text
+    return "".join(
+        segment if literals is None else _rewrite_active_source_links(segment, literals, replace)
+        for segment, literals in _link_segments(text)
+    )
+
+
 def _resolve_page_source_links(
     text: str,
     *,
@@ -164,13 +295,7 @@ def _resolve_page_source_links(
             pass
         return f"{_text(record['label'])}（原文链接：{_text(original)}）"
 
-    def rewrite(prose: str) -> str:
-        rewritten = _LINK.sub(replace, prose)
-        if _TOKEN_PREFIX in rewritten:
-            raise _error("candidate contains a malformed or unregistered source link")
-        return rewritten
-
-    return rewrite_markdown_prose(text, rewrite)
+    return _rewrite_source_links(text, replace)
 
 
 def resolve_source_links(

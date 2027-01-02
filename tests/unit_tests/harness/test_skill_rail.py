@@ -3347,3 +3347,107 @@ class _MockSkill:
     def __init__(self, name: str, description: str):
         self.name = name
         self.description = description
+
+
+def test_skill_use_rail_fork_for_agent_copies_config_not_runtime_state(tmp_path: Path):
+    """A forked rail keeps construction settings and starts with empty runtime state."""
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    skill_dirs = [str(skills_root)]
+    evolution_store = _DummyEvolutionStore({"invoice-parser": "experience"})
+    rail = SkillUseRail(
+        skills_dir=skill_dirs,
+        skill_mode="all",
+        enable_cache=False,
+        include_tools=False,
+        enabled_skills=["invoice-parser"],
+        disabled_skills=["secret-skill"],
+        evolution_store=evolution_store,
+        multimodal_skill_mode="attach",
+        max_skills=3,
+        max_total_chars=120,
+        catalog_attachment=True,
+    )
+    rail.skills = [_MockSkill("invoice-parser", "cached")]
+    rail.system_prompt_builder = SystemPromptBuilder()
+    rail._scan_seq = 7
+    rail._skill_cache["invoice-parser"] = rail.skills[0]
+
+    forked = rail.fork_for_agent()
+
+    assert forked is not rail
+    assert type(forked) is SkillUseRail
+    assert forked.skills_dir == skill_dirs
+    assert forked.skills_dir is not skill_dirs
+    assert forked.skill_mode == "all"
+    assert forked.enable_cache is False
+    assert forked.include_tools is False
+    assert forked.enabled_skills == {"invoice-parser"}
+    assert forked.disabled_skills == {"secret-skill"}
+    assert forked.evolution_store is evolution_store
+    assert forked.multimodal_skill_mode == "attach"
+    assert forked.max_skills == 3
+    assert forked.max_total_chars == 120
+    assert forked._catalog_attachment is True
+    assert forked.skills == []
+    assert forked.system_prompt_builder is None
+    assert forked._scan_seq == 0
+    assert forked._skill_cache == {}
+
+    rail.skills.append(_MockSkill("other", "parent-only"))
+    rail.system_prompt_builder = None
+    assert forked.skills == []
+    assert forked.system_prompt_builder is None
+
+
+@pytest.mark.asyncio
+async def test_forked_skill_rails_refresh_concurrently_in_their_own_read_scope(tmp_path: Path):
+    """Parent and forked child rails can refresh in different filesystem scopes at once."""
+    from openjiuwen.core.sys_operation.cwd import get_cwd, init_cwd
+
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root, "invoice-parser", "On-disk description")
+
+    class _ScopedBackend(_CannedBackend):
+        async def read_file(self, path: str, **kwargs: Any):
+            result = await super().read_file(path, **kwargs)
+            scope = Path(get_cwd()).name
+            result.data.content = f"---\ndescription: Skill from {scope}\n---\n"
+            return result
+
+    parent = SkillUseRail(skills_dir=str(skills_root), skill_mode="all", include_tools=False)
+    children = [parent.fork_for_agent(), parent.fork_for_agent()]
+    rails = [parent, *children]
+    sessions = [
+        _SessionState("parent-scope"),
+        _SessionState("child-a-scope"),
+        _SessionState("child-b-scope"),
+    ]
+
+    async def call_in_scope(rail: SkillUseRail, session: _SessionState):
+        root = tmp_path / session.get_session_id()
+        root.mkdir()
+        init_cwd(str(root), project_root=str(root), workspace=str(root))
+        rail.system_prompt_builder = SystemPromptBuilder()
+        rail.set_sys_operation(_ScopedBackend("Unused description"))
+        ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=session)
+        await rail.before_model_call(ctx)
+        assert rail._has_current_skill_view()
+        return rail.system_prompt_builder.build()
+
+    prompts = await asyncio.wait_for(
+        asyncio.gather(*(call_in_scope(rail, session) for rail, session in zip(rails, sessions))),
+        timeout=5,
+    )
+
+    for prompt, session in zip(prompts, sessions):
+        assert f"Skill from {session.get_session_id()}" in prompt
+        for other in sessions:
+            if other is session:
+                continue
+            assert f"Skill from {other.get_session_id()}" not in prompt
+    for rail, session in zip(rails, sessions):
+        baseline = session.get_state("skill_use")["baseline_skills"]
+        assert [skill["description"] for skill in baseline] == [
+            f"Skill from {session.get_session_id()}"
+        ]

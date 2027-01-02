@@ -26,6 +26,16 @@ DeepAgent 内置工具实现。所有工具通过 Rails 或 `create_deep_agent()
 | `BashTool` | 执行 Bash 命令，支持超时控制 |
 | `PowerShellTool` | 执行 PowerShell 命令并返回输出 |
 
+本地 Windows 前台 PowerShell（含 BashTool 的 auto / powershell）识别显式的单条
+`Start-Process -Verb RunAs`，仅支持字面量程序及可选的单个参数字符串。
+原权限检查仍生效。即使省略 `-Wait`，工具现在也会等待提权进程退出，不再启动后立即返回。
+例如，编辑器一直打开直至超过 `timeout`，工具会返回 `unknown`。程序可能仍在运行，请只读核对，不要重复启动。
+
+工具在 `data.windows_elevation` 返回状态：
+`cancelled`、`access_denied`、`launch_failed` 是启动结果；`exited_ok`、`command_failed`
+由子进程退出码决定。后台请求为 `not_started`，丢失结果或等待超时为 `unknown`。
+不捕获提权窗口内的输出。取消后停止；其他情况请只读核对目标，不能把外层成功视作修改已生效。
+
 ### 代码工具
 
 | 工具 | 说明 |

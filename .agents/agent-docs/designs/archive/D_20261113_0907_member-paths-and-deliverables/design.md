@@ -166,13 +166,13 @@ flowchart LR
 - jiuwenswarm 的Worktree 选择和隔离的宿主语义见[Team Worktree 隔离 D](../../../../../../jiuwenswarm/.agents/agent-docs/designs/archive/team_worktree_isolation_agenttool_cn.md)。
 
 
-- 直接实施 [Team F_69 成员路径拆分](../../../features/agent_teams/F_69_cwd-workspace-project-root-separation.md)，本仓范围为配置、成员装配、DeepAgent 路径上下文和本地操作。
-- 直接实施 [Team F_89 共享 outputs](../../../features/agent_teams/F_89_team-shared-deliverables-outputs.md)，本仓范围为宿主路径消费、团队上下文和共享产物 Rail。
+- 直接实施 [Team F_69 成员路径拆分](../../../feature-impl/F_20260728_cwd-workspace-project-root-separation.md)，本仓范围为配置、成员装配、DeepAgent 路径上下文和本地操作。
+- 直接实施 [Team F_89 共享 outputs](../../../feature-impl/F_20260901_team-shared-deliverables-outputs.md)，本仓范围为宿主路径消费、团队上下文和共享产物 Rail。
 - [可演进 Team 工作区 D](../D_20260812_evolvable-team-workspace/design.md)维护目录绑定与演进。同一成员的执行目录及共享产物路由见本文。
 
-- 直接实施 [成员权限系统 F_38](../../../features/agent_teams/F_38_team-permission-system.md)。
-- 直接实施 [成员 worktree 隔离 F_38](../../../features/agent_teams/F_38_team-teammate-worktree-isolation-agenttool.md)。
-- [调度内联成员隔离 F 的「决策」](../../../features/F_20261022_2319_inline-member-worktree-isolation.md#决策)说明调度工具如何复用成员隔离入口。
+- 直接实施 [成员权限系统 F_38](../../../feature-impl/F_20260617_team-permission-system.md)。
+- 直接实施 [成员 worktree 隔离 F_38](../../../feature-impl/F_20260617_team-teammate-worktree-isolation-agenttool.md)。
+- [调度内联成员隔离 F 的「决策」](../../../feature-impl/F_20261022_2319_inline-member-worktree-isolation.md#决策)说明调度工具如何复用成员隔离入口。
 - [Team 成员权限与执行隔离](../D_20261111_1704_member-execution-boundaries/design.md)保留合并前设计和稳定标识。
 
 <a id="related-bugfix-records"></a>

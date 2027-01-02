@@ -97,6 +97,26 @@ def test_linux_procfs_ignores_zombies_and_handles_parentheses(monkeypatch):
     assert module._posix_members(45) == {10, 14}
 
 
+def test_ohos_platform_scans_procfs_not_bsd_ps(monkeypatch):
+    """Device regression: OHOS reports sys.platform "ohos", not "linux".
+
+    OHOS runs a Linux kernel with standard procfs; routing it to the macOS
+    ``ps -axo`` fallback fails on its toybox and the reaper's inspection
+    raises forever, so every guardian leaks (pids cgroup exhaustion).
+    """
+    entries = [SimpleNamespace(name="10", path="/proc/10")]
+    scan = MagicMock()
+    scan.__enter__.return_value = entries
+    ps = Mock()
+    monkeypatch.setattr(module.os, "scandir", Mock(return_value=scan))
+    monkeypatch.setattr(module.sys, "platform", "ohos")
+    monkeypatch.setattr(module.subprocess, "check_output", ps)
+    monkeypatch.setattr(module.Path, "read_bytes", Mock(
+        return_value=b"10 (live) R 1 45 10"))
+    assert module._posix_members(45) == {10}
+    ps.assert_not_called()
+
+
 def test_macos_group_enumeration_uses_only_numeric_fields(monkeypatch):
     monkeypatch.setattr(module.sys, "platform", "darwin")
     query = Mock(return_value="10 45 S\n11 45 Z\n12 46 S\n14 45 R\n")

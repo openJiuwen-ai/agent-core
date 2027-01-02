@@ -88,4 +88,4 @@ LLM 负责请求替换和发送事件，观测层负责 span，Agent Teams 负�
 
 ## 11. 参考与交接
 
-- 直接实施[模型组路由模型的全程命名与可观测 F](../../../features/F_20261103_0928_model-group-routed-model.md)。
+- 直接实施[模型组路由模型的全程命名与可观测 F](../../../feature-impl/F_20261103_0928_model-group-routed-model.md)。

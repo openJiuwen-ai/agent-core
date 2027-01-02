@@ -505,10 +505,15 @@ class MockWorkflowAgent:
         model_config = agent_config.model
         model_id = ""
         if model_config is not None:
+            model_info = model_config.model_info
+            verify_ssl = getattr(model_info, "verify_ssl", True)
+            verify_ssl = True if verify_ssl is None else verify_ssl
             model_id = generate_key(
-                model_config.model_info.api_key,
-                model_config.model_info.api_base,
-                model_config.model_provider
+                model_info.api_key,
+                model_info.api_base,
+                model_config.model_provider,
+                verify_ssl=verify_ssl,
+                ssl_cert=getattr(model_info, "ssl_cert", None),
             )
         return ControllerConfig(
             # Workflow agent is serial; one task at a time
@@ -640,10 +645,16 @@ class MockWorkflowAgent:
         if model_config is None:
             return
 
+        model_info = model_config.model_info
+        verify_ssl = getattr(model_info, "verify_ssl", True)
+        verify_ssl = True if verify_ssl is None else verify_ssl
+        ssl_cert = getattr(model_info, "ssl_cert", None)
         model_id = generate_key(
-            model_config.model_info.api_key,
-            model_config.model_info.api_base,
-            model_config.model_provider
+            model_info.api_key,
+            model_info.api_base,
+            model_config.model_provider,
+            verify_ssl=verify_ssl,
+            ssl_cert=ssl_cert,
         )
 
         from openjiuwen.core.runner import Runner
@@ -653,17 +664,17 @@ class MockWorkflowAgent:
             model_client_config = ModelClientConfig(
                 client_id=model_id,
                 client_provider=model_config.model_provider,
-                api_key=model_config.model_info.api_key,
-                api_base=model_config.model_info.api_base,
-                timeout=model_config.model_info.timeout,
-                verify_ssl=False,
-                ssl_cert=None,
+                api_key=model_info.api_key,
+                api_base=model_info.api_base,
+                timeout=model_info.timeout,
+                verify_ssl=verify_ssl,
+                ssl_cert=ssl_cert,
             )
             model_request_config = ModelRequestConfig(
-                model=model_config.model_info.model_name,
-                temperature=model_config.model_info.temperature,
-                top_p=model_config.model_info.top_p,
-                **(model_config.model_info.model_extra or {})
+                model=model_info.model_name,
+                temperature=model_info.temperature,
+                top_p=model_info.top_p,
+                **(model_info.model_extra or {})
             )
 
             def model_provider():

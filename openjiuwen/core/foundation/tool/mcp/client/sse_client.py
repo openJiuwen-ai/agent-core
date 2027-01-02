@@ -419,8 +419,8 @@ class SseClient(McpClient):
             raise RuntimeError("Not connected to SSE server")
 
         try:
-            tools_response = await asyncio.wait_for(
-                self._session.list_tools(), timeout=self._resolve_timeout(timeout)
+            tools = await asyncio.wait_for(
+                self._list_all_tools(self._session), timeout=self._resolve_timeout(timeout)
             )
             tools_list = [
                 McpToolCard(
@@ -430,7 +430,7 @@ class SseClient(McpClient):
                     input_params=getattr(tool, "inputSchema", {}),
                     annotations=mcp_tool_annotations(tool),
                 )
-                for tool in tools_response.tools
+                for tool in tools
             ]
             logger.info("[SseClient] Retrieved %d tools from SSE server", len(tools_list))
             return tools_list
@@ -453,7 +453,9 @@ class SseClient(McpClient):
                 self._session.call_tool(tool_name, arguments=arguments),
                 timeout=self._resolve_timeout(timeout),
             )
-            result_content = extract_mcp_tool_result_content(
+            # Off the event loop: reading a PDF's text takes time.
+            result_content = await asyncio.to_thread(
+                extract_mcp_tool_result_content,
                 tool_result,
                 include_image_content=self._include_image_content,
                 tool_name=tool_name,

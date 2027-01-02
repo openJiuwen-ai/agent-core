@@ -608,6 +608,24 @@ config = CheckpointerConfig(
 - 定期清理过期或无效的状态
 - 监控检查点存储的使用情况
 
+工作流执行抛异常时会保留检查点用于恢复。之后用普通输入（非 `InteractiveInput`）在同一个 `session_id` 上重跑，会抛出错误 `111121`（`workflow state exists but non-interactive input and cleanup is disabled`）。可按以下方式恢复：
+
+- 使用 `InteractiveInput` 恢复被中断的工作流。
+- 优先使用仅针对目标会话的清理方式：只在该会话上设置会话环境变量 `_force_del_workflow_state=True`（例如创建会话时传 `envs={FORCE_DEL_WORKFLOW_STATE_KEY: True}`，或仅包裹目标运行设置 `workflow_session_vars`），并在运行后立即 reset/清除该设置：
+
+  ```python
+  from openjiuwen.core.session import workflow_session_vars
+
+  token = workflow_session_vars.set({"FORCE_DEL_WORKFLOW_STATE": True})
+  try:
+      await Runner.run_workflow(workflow, inputs, session="target-session")
+  finally:
+      workflow_session_vars.reset(token)
+  ```
+
+- 调用 `await Runner.release(session_id)` 清理该会话的全部检查点（workflow、agent 和 agent team）。`Runner.release` 是异步类方法，必须使用 `await`，否则只会得到 coroutine，检查点不会被清理。
+- 不要把进程环境变量 `FORCE_DEL_WORKFLOW_STATE=true` 作为常规修复手段：`Config` 会为之后进程中创建的所有配置加载该值，其他会话以普通输入遇到已有检查点时也会强制删除其工作流状态，导致恢复现场丢失。如果必须使用，请在目标运行结束后立即清除该环境变量。
+
 ### 4. 状态清理
 
 定期清理不再需要的状态：

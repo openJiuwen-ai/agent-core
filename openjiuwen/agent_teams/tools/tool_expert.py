@@ -19,7 +19,9 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Awaitable
 
+from openjiuwen.agent_teams.context import get_session_id
 from openjiuwen.agent_teams.experts.agent_group import (
     LEADER_MEMBER,
     AgentGroupCard,
@@ -535,6 +537,16 @@ class ViewExpertsTool(TeamTool):
         return "\n".join(lines)
 
 
+_OrgGroupDiscovery = Callable[[str, dict[str, Any], str], Awaitable[ToolOutput | None]]
+_org_group_discovery: _OrgGroupDiscovery | None = None
+
+
+def set_process_org_group_discovery(provider: _OrgGroupDiscovery | None) -> None:
+    """Install host-owned group discovery for distributed organization sessions."""
+    global _org_group_discovery
+    _org_group_discovery = provider
+
+
 class ViewExpertGroupsTool(TeamTool):
     """List / inspect the AgentGroups installed on this machine, with their member rosters."""
 
@@ -576,6 +588,19 @@ class ViewExpertGroupsTool(TeamTool):
         }
 
     async def invoke(self, inputs: dict[str, Any], **kwargs) -> ToolOutput:
+        session_id = get_session_id()
+        if session_id and _org_group_discovery is not None:
+            result = await _org_group_discovery(session_id, inputs, self._language)
+            if result is not None:
+                if result.success and isinstance(result.data, dict):
+                    groups = result.data.get("groups") or [result.data.get("group")]
+                    for group in groups:
+                        if isinstance(group, dict) and "bound" in group:
+                            group["bound"] = group.get("name") == self._bound_name()
+                return result
+        return await self.browse_local(inputs)
+
+    async def browse_local(self, inputs: dict[str, Any]) -> ToolOutput:
         action = inputs.get("action") or "list"
         try:
             if action == "list":
@@ -748,12 +773,14 @@ class ExpertTemplateResolver:
         bound_group: BoundAgentGroup | None = None,
         persona_workspace: str | None = None,
         persona_language: str | None = None,
+        list_on_miss: bool = True,
     ):
         self._catalog = catalog
         self._language = language
         self._bound_group = bound_group
         self._persona_workspace = persona_workspace
         self._persona_language = persona_language
+        self._list_on_miss = list_on_miss
 
     async def resolve(self, expert: str, group: str | None) -> ExpertTemplate:
         """Resolve one expert template; ``ExpertUnavailable`` (model-facing message) when it cannot be."""
@@ -783,6 +810,8 @@ class ExpertTemplateResolver:
         try:
             location = await self._catalog.locate_expert(expert)
         except ValueError as exc:
+            if not self._list_on_miss:
+                raise ExpertUnavailable(f"Expert '{expert}' is not available") from exc
             installed = [item.name for item in await self._catalog.list_expert_packages()]
             team_logger.warning("[expert] spawn_expert cannot locate expert {!r}: {}", expert, exc)
             raise ExpertUnavailable(
@@ -801,6 +830,8 @@ class ExpertTemplateResolver:
         try:
             location = await self._catalog.locate_group(group)
         except ValueError as exc:
+            if not self._list_on_miss:
+                raise ExpertUnavailable(f"Expert group '{group}' is not available") from exc
             installed = [item.name for item in await self._catalog.list_group_packages()]
             team_logger.warning("[expert] spawn_expert cannot locate expert group {!r}: {}", group, exc)
             raise ExpertUnavailable(

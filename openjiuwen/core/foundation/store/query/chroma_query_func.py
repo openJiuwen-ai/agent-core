@@ -145,6 +145,12 @@ def chroma_logical_filter(self: LogicalExpr) -> dict[str, dict]:
         case "or":
             where_filter = combine_where_filters("$or")
             where_document_filter = combine_where_doc_filters("$or")
+        case "not":
+            raise_query_error(
+                "Chroma does not support logical negation: its metadata filters have no $not, "
+                "so negated expressions (including the expansion of ^) cannot be rendered. "
+                "Use an explicit comparison such as ne() or in_list() instead."
+            )
         case _:
             raise_query_error(f"Unsupported logical operator: {self.operator}")
 

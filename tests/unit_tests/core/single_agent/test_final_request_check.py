@@ -113,17 +113,19 @@ async def test_a_check_can_replace_context_and_rebuild_the_same_final_request_on
 
 
 class KeepAttachmentsCompressor(ContextProcessor):
-    def __init__(self):
+    def __init__(self, max_calls: int = 1):
         super().__init__(ContextEngineConfig())
         self.calls = 0
+        self.max_calls = max_calls
 
     async def trigger_get_context_window(self, context, context_window):
-        return self.calls == 0
+        return self.calls < self.max_calls
 
     async def on_get_context_window(self, context, context_window, **kwargs):
         self.calls += 1
         before = context_window.context_messages
-        after = [UserMessage(content="<memory_block_dialogue>summary</memory_block_dialogue>"), *before[1:]]
+        summary = UserMessage(content=f"<memory_block_dialogue>summary {self.calls}</memory_block_dialogue>")
+        after = [summary, *before[1:]]
         context.set_messages(after)
         return ContextEvent(event_type=self.processor_type()), context_window.model_copy(update={"context_messages": after})
 
@@ -191,6 +193,50 @@ async def test_final_request_rebuilds_attachments_even_when_compression_retains_
     assert rebuilt[0] is not None
     assert compressor.calls == 1
     assert PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY not in ctx.extra
+
+
+@pytest.mark.asyncio
+async def test_attachment_recovery_does_not_recompress_the_same_model_request():
+    agent = make_agent()
+    manager = PromptAttachmentManager(group_after_user_message=True)
+    agent.prompt_attachment_manager = manager
+    session_id = "repeat-compaction"
+    compressor = KeepAttachmentsCompressor(max_calls=2)
+    context = SessionModelContext(
+        "ctx", session_id, ContextEngineConfig(),
+        history_messages=[UserMessage(content="previous query"), UserMessage(content="query")],
+        processors=[compressor],
+    )
+    ctx = AgentCallbackContext(
+        agent=agent, session=Session(session_id=session_id), inputs=ModelCallInputs(), context=context,
+    )
+    await manager.add_section(
+        session_id=session_id, section="runtime.paths", kind=PromptAttachmentKind.RUNTIME,
+        source="test", content="current cwd",
+    )
+    await manager.add_section(
+        session_id=session_id, section="skills.catalog", kind=PromptAttachmentKind.SKILL,
+        source="test", content="current skills",
+    )
+    llm = model(create_text_response("first"), create_text_response("second"))
+    check = Check()
+    agent.set_final_request_check(check)
+
+    with patch.object(agent, "_get_llm", return_value=llm):
+        await agent._railed_model_call(ctx)
+        assert compressor.calls == 1
+        first_compaction = context.summary_compaction_id
+        await agent._railed_model_call(ctx)
+
+    assert compressor.calls == llm.call_count == 2
+    assert context.summary_compaction_id != first_compaction
+    assert len(check.seen) == 2
+    for (messages, _), compaction_id in zip(check.seen, (first_compaction, context.summary_compaction_id)):
+        attachments = [message for message in messages if message.metadata.get(PROMPT_ATTACHMENT_HISTORY_METADATA_KEY)]
+        assert len(attachments) == 2
+        assert any("current cwd" in message.content for message in attachments)
+        assert any("current skills" in message.content for message in attachments)
+        assert {message.metadata.get("summary_compaction_id") for message in attachments} == {compaction_id}
 
 
 @pytest.mark.asyncio

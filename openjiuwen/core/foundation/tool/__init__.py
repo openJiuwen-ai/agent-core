@@ -1,7 +1,12 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
-from openjiuwen.core.foundation.tool.base import Tool, ToolCard, Input, Output
+from openjiuwen.core.foundation.tool.base import Input, Output, Tool, ToolBackgroundConfig, ToolCard
+from openjiuwen.core.foundation.tool.attachments import (
+    make_tool_attachment,
+    make_tool_image,
+    tool_output_with_attachments,
+)
 from openjiuwen.core.foundation.tool.client import (
     ClientTool,
     ClientToolContext,
@@ -44,12 +49,17 @@ __all__ = [
     "MCPTool",
     # for tool info/tool call
     "ToolCard",
+    "ToolBackgroundConfig",
     "ToolExposure",
     "ToolExecution",
     "ClientToolResult",
     "ClientToolStatus",
     "default_client_output",
     "is_client_tool",
+    # for tools that return images
+    "make_tool_attachment",
+    "make_tool_image",
+    "tool_output_with_attachments",
     "RestfulApiCard",
     "ToolInfo",
     "ToolOutput",

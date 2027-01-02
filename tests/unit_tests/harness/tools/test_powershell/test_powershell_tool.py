@@ -30,7 +30,8 @@ def _mock_result(*, stdout: str = "", stderr: str = "", exit_code: int = 0) -> S
 
 
 @pytest.mark.asyncio
-async def test_invoke_forces_powershell_shell_type() -> None:
+async def test_invoke_forces_powershell_shell_type(monkeypatch) -> None:
+    monkeypatch.setenv("POWER_SHELL_TOOL_MAX_TIMEOUT_SECONDS", "3600")
     shell = MagicMock()
     shell.execute_cmd = AsyncMock(return_value=_mock_result(stdout="ok\n"))
 
@@ -39,11 +40,25 @@ async def test_invoke_forces_powershell_shell_type() -> None:
     sys_op.shell.return_value = shell
 
     tool = PowerShellTool(sys_op, language="en")
-    res = await tool.invoke({"command": "Write-Output ok"})
+    properties = tool.card.tool_info().parameters["properties"]
+    assert properties["run_in_background"]["type"] == "boolean" and "background" not in properties
+    assert tool.get_call_timeout({"run_in_background": True, "timeout": 480}, default_timeout=300) == 300
+    assert tool.get_call_timeout({"background": True}, default_timeout=300) == 300
+    flags = {"run_in_background": False, "background": True}
+    assert tool.get_call_timeout({"timeout": 480, **flags}, default_timeout=300) == 510
+    res = await tool.invoke({"command": "Write-Output ok", **flags})
 
     assert res.success is True
     shell.execute_cmd.assert_awaited_once()
     assert shell.execute_cmd.await_args.kwargs["shell_type"] == "powershell"
+
+    shell.execute_cmd_background = AsyncMock(
+        return_value=SimpleNamespace(code=StatusCode.SUCCESS.code, data=SimpleNamespace(pid=321)),
+    )
+    legacy = await tool.invoke({"command": "Write-Output ok", "background": True})
+    assert legacy.success and legacy.data == {"pid": 321, "status": "started"}
+    shell.execute_cmd_background.assert_awaited_once()
+    shell.execute_cmd.assert_awaited_once()
 
 
 @pytest.mark.asyncio

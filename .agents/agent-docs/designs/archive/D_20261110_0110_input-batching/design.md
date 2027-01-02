@@ -108,7 +108,7 @@ F_71 保留附注曾是平级块时的处理和后续补记。当前附注嵌入
 
 ## 11. 参考与交接
 
-- [F_71 输入批次钩子与看板去重](../../../features/agent_teams/F_71_input-batch-hook-and-superseded-board-drop.md)记录 follow-up 输入传递、看板分类和角色差异。
-- [F_78 steering 消费配额](../../../features/agent_teams/F_78_steering-batch-quota-hook.md)记录取队列前的配额钩子、默认配额和余量顺序。
+- [F_71 输入批次钩子与看板去重](../../../feature-impl/F_20260731_input-batch-hook-and-superseded-board-drop.md)记录 follow-up 输入传递、看板分类和角色差异。
+- [F_78 steering 消费配额](../../../feature-impl/F_20260811_steering-batch-quota-hook.md)记录取队列前的配额钩子、默认配额和余量顺序。
 
 后续调整队列策略、角色豁免或快照分类时，按第 6 节的责任与第 8 节的通过条件验证。实际执行证据留在实施记录。

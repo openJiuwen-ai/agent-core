@@ -53,9 +53,9 @@ related_sources:
 | 收件分派 | 按工具形态校验 `to` 或 `targets`，选择单播、广播或多播。 | 送入对应的写入原语，覆盖全员的多播提示改用广播。 |
 | 消息管理器 | 持久化定向或广播消息，在写入后发布通知。 | 工具反馈写入结果，多播可区分已写入目标和失败目标。 |
 
-- **单播和多播分用两个字段。** 旧数组形态通过错误提示迁移，避免用同一字段猜测不同的收件结构。当前保留一项明确兼容行为，见 §5.2。 [F_109 的取舍](../../../features/agent_teams/F_109_send-message-recipient-parameter-split.md#决策)
-- **全员多播按集合精确匹配。** 对整个名册逐人写入会增加记录和通知数量。精确匹配可引导调用方使用一条广播记录，同时保留包含未知名字的普通多播的错误反馈。 [F_12 的取舍](../../../features/agent_teams/F_12_multicast-full-roster-rejection.md#决策)
-- **正文限制放在共有入口。** 以字符数约束消息体量，所有收件路径统一处理超限。产物落共享文件后可用一条短消息交接。 [F_64 的取舍](../../../features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md#决策)
+- **单播和多播分用两个字段。** 旧数组形态通过错误提示迁移，避免用同一字段猜测不同的收件结构。当前保留一项明确兼容行为，见 §5.2。 [F_109 的取舍](../../../feature-impl/F_20260901_send-message-recipient-parameter-split.md#决策)
+- **全员多播按集合精确匹配。** 对整个名册逐人写入会增加记录和通知数量。精确匹配可引导调用方使用一条广播记录，同时保留包含未知名字的普通多播的错误反馈。 [F_12 的取舍](../../../feature-impl/F_20260515_multicast-full-roster-rejection.md#决策)
+- **正文限制放在共有入口。** 以字符数约束消息体量，所有收件路径统一处理超限。产物落共享文件后可用一条短消息交接。 [F_64 的取舍](../../../feature-impl/F_20260716_message-channel-policy-and-content-size-guard.md#决策)
 
 ## 5. 详细设计
 
@@ -95,7 +95,7 @@ related_sources:
 
 普通交互绑定 Team backend 时，字符串先解析为 payload。由解析产生或直接传入的 `OperatorMessage` 和 `HumanAgentMessage` 共用收件人解析。实际成员名按当前名册精确匹配，`None`、`all` 和 `*` 沿各消息类型及输入形式的规则分派。已知目标按原顺序保留，未知目标合并成一条默认输入，保留未知提及文本并附在已匹配项之后。`#` 通道折回 Leader，`$sender` 通道折回 sender 的 avatar 驱动路径，仍受该路径的成员能力与可用性校验。分段输入折回时取首条未知目标的正文。运行时按解析后的顺序逐项交付，首个失败会结束本批投递并返回其失败结果，前面已成功的投递保留。
 
-绕过运行时分派直接调用 `HumanAgentInbox` 定向发送时，由该入口校验名册，未知目标返回 `unknown_member:<target>`。`UserInbox.direct` 的名册校验由调用方负责，未取得消息 ID 时返回 `send_failed:<target>`。内部 `send_message` 的收件参数和群聊显式 `mentions` 沿各自规则。本节对应 [F_23「决策」](../../../features/agent_teams/F_23_strict-recipient-match-fold-unknown-mentions.md#决策)。 [Interaction Views S](../../../specs/agent_teams/S_07_interaction-views-and-hitt.md) · [字符串路由](../../../../../openjiuwen/agent_teams/interaction/router.py) · [运行时分派](../../../../../openjiuwen/agent_teams/runtime/manager.py)
+绕过运行时分派直接调用 `HumanAgentInbox` 定向发送时，由该入口校验名册，未知目标返回 `unknown_member:<target>`。`UserInbox.direct` 的名册校验由调用方负责，未取得消息 ID 时返回 `send_failed:<target>`。内部 `send_message` 的收件参数和群聊显式 `mentions` 沿各自规则。本节对应 [F_23「决策」](../../../feature-impl/F_20260526_strict-recipient-match-fold-unknown-mentions.md#决策)。 [Interaction Views S](../../../specs/agent_teams/S_07_interaction-views-and-hitt.md) · [字符串路由](../../../../../openjiuwen/agent_teams/interaction/router.py) · [运行时分派](../../../../../openjiuwen/agent_teams/runtime/manager.py)
 
 ## 6. 影响面与实施设计
 
@@ -131,11 +131,11 @@ related_sources:
 
 直接实施记录与历史验证证据
 
-- [F_109 收件参数分离](../../../features/agent_teams/F_109_send-message-recipient-parameter-split.md)
-- [F_12 全员多播限制](../../../features/agent_teams/F_12_multicast-full-roster-rejection.md)
-- [F_64 正文上限与产物交接](../../../features/agent_teams/F_64_message-channel-policy-and-content-size-guard.md)
+- [F_109 收件参数分离](../../../feature-impl/F_20260901_send-message-recipient-parameter-split.md)
+- [F_12 全员多播限制](../../../feature-impl/F_20260515_multicast-full-roster-rejection.md)
+- [F_64 正文上限与产物交接](../../../feature-impl/F_20260716_message-channel-policy-and-content-size-guard.md)
 
-章节背景仅引用 [F_126「决策」第 3、4 项](../../../features/agent_teams/F_126_scheduled-member-peer-messaging.md#决策)，用于解释工具形态装配和 `leader` 角色词解析。
+章节背景仅引用 [F_126「决策」第 3、4 项](../../../feature-impl/F_20261022_scheduled-member-peer-messaging.md#决策)，用于解释工具形态装配和 `leader` 角色词解析。
 
 后续若调整收件结构、分派或消息写入，按第 6 节的责任和第 8 节的通过条件核对，实际实施与验证记录归关联 F。
 

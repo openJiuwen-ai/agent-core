@@ -262,6 +262,25 @@ def set_member_permissions_override(
     return dump_member_options(parsed)
 
 
+def clear_member_model_ref_for_model(
+    raw_options: str | None,
+    model_name: str,
+) -> tuple[bool, str | None]:
+    """Drop the model reference of a member that was assigned ``model_name``.
+
+    The member follows the team's default model again after its next start.
+    A reference to any other model, and every other option, is left as it is.
+
+    Returns:
+        Whether the reference was dropped, and the new options JSON.
+    """
+    parsed = load_member_options(raw_options)
+    if parsed.model_ref is None or parsed.model_ref.model_name != model_name:
+        return False, raw_options
+    parsed.model_ref = None
+    return True, dump_member_options(parsed)
+
+
 def get_member_options(record: object) -> TeamMemberOptions:
     """Read options from a DB-like record."""
     return load_member_options(_record_value(record, "options"))

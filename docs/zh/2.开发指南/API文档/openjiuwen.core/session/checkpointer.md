@@ -14,7 +14,7 @@ class openjiuwen.core.session.checkpointer.Checkpointer
 staticmethod get_thread_id(session: BaseSession) -> str
 ```
 
-获取会话的线程 ID，格式为 `session_id:workflow_id`。
+获取会话的线程 ID，格式为 `session_id:workflow_id`。id 中的 `%` 编码为 `%25`、`:` 编码为 `%3A`，保证两段可以区分：会话 `tenant:42`、工作流 `wf` 得到 `tenant%3A42:wf`。不含这两个字符的 id 输出与原格式一致。
 
 **参数**：
 

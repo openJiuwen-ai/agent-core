@@ -555,3 +555,106 @@ async def test_setup_agent_builds_teammate_member_handle() -> None:
     handle = teammate._state.team_member
     assert handle is not None
     assert handle.member_name == "be-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_external_cli_teammate_gets_self_unblocked_listener() -> None:
+    """EXTERNAL_CLI members share the self-unblocked notice gate (B_20261215).
+
+    Both coordinated-member roles claim and complete tasks the same way, so
+    both live in the TASK_UNBLOCKED self-filter dead zone: an external CLI
+    member's TeamAgent runs in-process, and its runtime's ``send`` carries
+    the same follow-up semantics as a native teammate's harness. The role
+    never appears in ``TeamMemberSpec.role_type`` (spawn tools register the
+    DB row directly), so the payload is hand-built the way a recovered
+    member's would be.
+    """
+    spec = TeamAgentSpec(agents=_dummy_agents(), team_name="notice-team")
+    ctx = TeamRuntimeContext(
+        role=TeamRole.EXTERNAL_CLI,
+        member_name="cli-1",
+        display_name="CLI Member",
+        desc="external cli member",
+        team_spec=TeamSpec(team_name="notice-team", display_name="notice"),
+    )
+    payload = {"spec": spec.model_dump(mode="json"), "context": ctx.model_dump(mode="json")}
+
+    teammate = await TeamAgent.from_spawn_payload(payload)
+
+    assert teammate.role == TeamRole.EXTERNAL_CLI
+    assert teammate.task_manager is not None
+    assert teammate.task_manager._self_unblocked_listener is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_self_unblocked_listener_gate_excludes_leader_and_scheduled() -> None:
+    """Leaders never carry the notice; scheduled dispatch keeps the scheduler channel."""
+    leader = TeamAgentSpec(agents=_dummy_agents(), team_name="notice-team").build()
+    assert leader.task_manager is not None
+    assert leader.task_manager._self_unblocked_listener is None
+
+    scheduled_leader = TeamAgentSpec(
+        agents=_dummy_agents(),
+        team_name="notice-team-sched",
+        dispatch_mode="scheduled",
+    ).build()
+    ctx = scheduled_leader.build_member_context(
+        TeamMemberSpec(
+            member_name="dev-1",
+            display_name="Dev",
+            role_type=TeamRole.TEAMMATE,
+            desc="dev",
+        )
+    )
+
+    spawn_config = scheduled_leader.build_spawn_config(ctx)
+    teammate = await TeamAgent.from_spawn_payload(spawn_config.payload)
+
+    assert teammate.role == TeamRole.TEAMMATE
+    assert teammate.task_manager is not None
+    assert teammate.task_manager._self_unblocked_listener is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_self_unblocked_listener_delivers_wrapped_follow_up(monkeypatch) -> None:
+    """The injected listener delivers a task-unblocked event as a follow-up.
+
+    Guards the wiring the manager-layer tests cannot see: the closure wraps
+    the rendered body in a ``<team-event kind="task-unblocked">`` block and
+    rides ``deliver_input(use_steer=False)`` so the notice queues behind the
+    closing round instead of interrupting it. A regression in either half
+    (steer flip or unwrapped body) would not surface anywhere else.
+    """
+    from types import SimpleNamespace
+
+    spec = TeamAgentSpec(agents=_dummy_agents(), team_name="notice-team")
+    ctx = TeamRuntimeContext(
+        role=TeamRole.TEAMMATE,
+        member_name="dev-1",
+        display_name="Dev",
+        desc="dev",
+        team_spec=TeamSpec(team_name="notice-team", display_name="notice"),
+    )
+    payload = {"spec": spec.model_dump(mode="json"), "context": ctx.model_dump(mode="json")}
+    teammate = await TeamAgent.from_spawn_payload(payload)
+
+    listener = teammate.task_manager._self_unblocked_listener
+    assert listener is not None
+
+    delivered: list[tuple[Any, bool]] = []
+
+    async def record_deliver(content: Any, *, use_steer: bool = True, run_context: Any = None) -> None:
+        delivered.append((content, use_steer))
+
+    monkeypatch.setattr(teammate, "deliver_input", record_deliver)
+
+    await listener([SimpleNamespace(task_id="down", title="collect")])
+
+    assert len(delivered) == 1
+    content, use_steer = delivered[0]
+    assert use_steer is False
+    assert '<team-event kind="task-unblocked">' in content
+    assert "- down · collect" in content

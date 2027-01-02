@@ -14,6 +14,8 @@ class ExecuteCmdData(BaseModel):
     cwd: str = Field(default=".", description="Current working directory")
     exit_code: Optional[int] = Field(default=None, description="Command exit code")
     timed_out: bool = Field(default=False, description="The launched command timed out; its effects are unknown")
+    memory_limit_exceeded: bool = Field(
+        default=False, description="The OS stopped the memory-limited command or denied it memory")
     stdout: str = Field(default="", description="The command's standard output (stdout) stream")
     stderr: str = Field(default="", description="The command's standard error (stderr) stream")
 

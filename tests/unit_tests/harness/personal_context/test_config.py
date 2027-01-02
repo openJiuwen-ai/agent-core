@@ -246,15 +246,41 @@ def test_config_rejects_unknown_fields_and_duplicate_service_ids():
     with pytest.raises(JiuwenValidationError):
         PersonalContextConfig.from_dict({**_valid_config(), "unexpected": True})
 
-    with pytest.raises(JiuwenValidationError):
+    with pytest.raises(JiuwenValidationError) as caught:
         PersonalContextConfig.from_dict(_valid_config(_local_service("same"), _local_service("same")))
+
+    assert caught.value.details is None
+    assert "invalid PersonalContext configuration" in str(caught.value)
 
 
 def test_config_rejects_more_than_twenty_services_for_one_provider():
     services = [_local_service(f"local-{index:02d}") for index in range(21)]
 
-    with pytest.raises(JiuwenValidationError):
+    with pytest.raises(JiuwenValidationError) as caught:
         PersonalContextConfig.from_dict(_valid_config(*services))
+
+    error = caught.value
+    assert error.code == 154000
+    assert "local_files may define at most 20 fetch services" in str(error)
+    assert error.details == {"reason": "fetch_service_limit", "provider": "local_files", "count": 21, "limit": 20}
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_config_provider_limit_excludes_service_inputs():
+    services = [dict(_github_service(), service_id=f"repo-{i}") for i in range(23)]
+    services.append(_local_service())
+
+    with pytest.raises(JiuwenValidationError) as caught:
+        PersonalContextConfig.from_dict(_valid_config(*services))
+
+    error = caught.value
+    assert error.details == {"reason": "fetch_service_limit", "provider": "github", "count": 23, "limit": 20}
+    assert "github may define at most 20 fetch services (got 23)" in str(error)
+    assert "mock-token" not in error.to_json()
+    assert "repo-20" not in error.to_json()
+    assert error.__cause__ is None
+    assert error.__context__ is None
 
 
 def test_config_counts_each_provider_independently():

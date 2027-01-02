@@ -532,7 +532,7 @@ async with state.lock:
 
 ### 实际实现
 
-agent-core 已实现（对应 `F_81_swarmflow-session-fork.md`），落点：
+agent-core 已实现（对应 [`F_81_swarmflow-session-fork.md`](../../../feature-impl/F_20260821_swarmflow-session-fork.md)），落点：
 
 - **引擎层** `workflow/engine/primitives.py`：`AgentSession.fork()`（五种模式、eager 捕获、镜像浅拷贝继承、`_node_type="agent_session_fork"`、human 拒绝、非 full 缺省 `keep_rounds` 抛 `WorkflowError`）；`_member_name` 字段 + `_ensure_member_name`（cache-hit/miss 首轮都命名，不建 avatar/不调 LLM/不计 spawn）；`_ensure_open` 复用已命名 member_name + 透传 `fork_data`/`member_name`。
 - **接口层** `workflow/engine/backends/base.py`：`capture_fork`、`ensure_member_name`；`open_session` 加 `fork_data`/`member_name`。mock 相应实现。
@@ -564,6 +564,7 @@ agent-core 已实现（对应 `F_81_swarmflow-session-fork.md`），落点：
 
 ## 13. 参考与关联设计
 
+- [F_100_swarmflow-verify-fork-progress-events](../../../feature-impl/F_20260918_swarmflow-verify-fork-progress-events.md) 补充了 verify 与 fork 的进度事件。
 - SDD-0002（swarmflow-stateful-sessions-and-human）：有状态会话设计，`agent_session` 与 fork 的直接前身；F_37 决策 3（session checkpoint 恢复）与已知遗留（部分-hit 续跑 / fork）是本设计的直接依据。
 - SDD-0003（swarmflow-interruption-recovery-and-durable-state）：resume / 持久化相关。
 - F_43（swarmflow-pause-resume）：resume 机制（`_relaunch` 唯一显式 resume 路径）。

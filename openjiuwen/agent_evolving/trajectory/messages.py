@@ -102,18 +102,29 @@ def _normalize_message(message: Mapping[str, Any]) -> dict[str, Any]:
 _PROMPT_ATTACHMENT_HISTORY_METADATA_KEY = "_openjiuwen_prompt_attachment_history"
 
 
-def _is_prompt_attachment_user(message: Mapping[str, Any]) -> bool:
-    """Return True for PromptAttachmentManager ``UserMessage`` scaffolding.
+_INTERNAL_FOLLOWUP_USER_TAGS = (
+    "unified_evolution_self_check_followup",
+    "ttse_review_followup",
+)
 
-    Attachments are persisted as ``role=user`` with a ``<system-reminder>``
-    body (and optional history metadata). They must not be treated as the
-    invoke-local task entry when trimming prior-round prompt history.
+
+def _is_prompt_attachment_user(message: Mapping[str, Any]) -> bool:
+    """Return True for PromptAttachmentManager or internal evolution follow-up ``UserMessage`` scaffolding.
+
+    Attachments (``<system-reminder>``) and runtime-injected evolution self-check
+    follow-up prompts must not be treated as the invoke-local task entry when
+    trimming prior-round prompt history.
     """
     metadata = message.get("metadata")
     if isinstance(metadata, Mapping) and metadata.get(_PROMPT_ATTACHMENT_HISTORY_METADATA_KEY):
         return True
     content = message.get("content")
-    return isinstance(content, str) and "<system-reminder>" in content
+    if not isinstance(content, str):
+        return False
+    if "<system-reminder>" in content:
+        return True
+    lowered = content.lower()
+    return any(tag in lowered for tag in _INTERNAL_FOLLOWUP_USER_TAGS)
 
 
 def _trim_prompt_to_last_user(prompt: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:

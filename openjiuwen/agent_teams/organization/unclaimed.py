@@ -26,10 +26,13 @@ class OrgUnclaimedTaskService:
         manager: TeamOrganizationManager,
         notify: Callable[[dict[str, Any]], Awaitable[None]],
         interval_seconds: int,
+        *,
+        reconcile: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.manager = manager
         self.notify = notify
         self.interval_seconds = interval_seconds
+        self._reconcile = reconcile
         self._worker: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
 
@@ -58,23 +61,18 @@ class OrgUnclaimedTaskService:
                     await self.notify(message)
             after_id = messages[-1]["message_id"]
 
+    @staticmethod
+    def handles(message: dict[str, Any]) -> bool:
+        """Only deadline notices require phase-aware replay by this scanner."""
+        kind = (message.get("metadata") or {}).get("unclaimed_kind")
+        return message.get("from_team_id") == "__organization__" and kind in ("revision", "revised", "expired")
+
     async def is_actionable(self, message: dict[str, Any], *, now: int | None = None) -> bool:
         """Retire stale requests both before enqueueing and immediately before a turn."""
-        metadata = message["metadata"]
-        kind = metadata.get("unclaimed_kind")
-        if kind not in {"revision", "revised", "expired"}:
-            logger.warning(
-                "unclaimed message %s has unknown kind %r; acking to stop rescans",
-                message.get("message_id"),
-                kind,
-            )
-            await self.manager.message_service.ack_leader_message(
-                message_id=message["message_id"],
-                team_id=message["to_team_id"],
-                leader_id=message["to_leader_id"] or "",
-                handling_result="unknown unclaimed_kind",
-            )
+        if not self.handles(message):
             return False
+        metadata = message["metadata"]
+        kind = metadata["unclaimed_kind"]
         task = await self.manager.task_pool.get_task(metadata["task_id"])
         state = task.unclaimed if task else None
         now = get_current_time() if now is None else now
@@ -116,6 +114,13 @@ class OrgUnclaimedTaskService:
                 # Failed writes roll back; pending receipts survive transport/runner
                 # failures. Retry on the next tick without inventing another queue.
                 logger.exception("Unclaimed task scan failed organization_id=%s", self.manager.organization_id)
+            if self._reconcile is not None and not self._stopping.is_set():
+                try:
+                    await self._reconcile()
+                except Exception:
+                    logger.exception(
+                        "Organization notification scan failed organization_id=%s", self.manager.organization_id,
+                    )
             try:
                 await asyncio.wait_for(self._stopping.wait(), timeout=self.interval_seconds)
             except TimeoutError:

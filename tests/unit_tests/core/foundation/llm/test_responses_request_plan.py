@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
@@ -71,6 +72,18 @@ def test_the_options_block_refuses_a_key_it_does_not_know():
 def test_an_empty_options_block_in_yaml_sets_no_switch():
     """YAML reads ``responses:`` with nothing under it as ``None``; the config builds as with ``{}``."""
     assert _config(extensions={"responses": None}).extensions.responses == ResponsesExtensionConfig()
+
+
+@pytest.mark.parametrize(("line", "value"), [
+    pytest.param("reasoning_replay: off", "off", id="bare_off"),
+    pytest.param("reasoning_replay: on", "auto", id="bare_on"),
+    pytest.param('reasoning_replay: "off"', "off", id="quoted_off"),
+])
+def test_yaml_s_bare_on_and_off_set_the_replay_switch(line, value):
+    """YAML reads an unquoted ``on`` or ``off`` as a boolean, which the switch takes as ``"auto"`` or ``"off"``."""
+    responses = yaml.safe_load(f"responses:\n  {line}\n")["responses"]
+
+    assert _config(extensions={"responses": responses}).extensions.responses.reasoning_replay == value
 
 
 def test_each_request_passes_its_plan_to_convert_messages(monkeypatch):

@@ -32,6 +32,23 @@ def test_rits_response_with_and_without_verify(monkeypatch):
     assert out2 == "raw-output"
 
 
+def test_rits_response_normalizes_verify_ssl(monkeypatch):
+    captured = []
+
+    def fake_model_client_config(**kwargs):
+        captured.append(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(rits, "ModelClientConfig", fake_model_client_config)
+    monkeypatch.setattr(rits, "OpenAIModelClient", _FakeClient)
+
+    rits.rits_response("gpt-test", "hello", "key")
+    rits.rits_response("gpt-test", "hello", "key", verify_ssl=False)
+    rits.rits_response("gpt-test", "hello", "key", verify_ssl=None)
+
+    assert [item["verify_ssl"] for item in captured] == [True, False, True]
+
+
 def test_get_rits_response_wraps_exception(monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("x")

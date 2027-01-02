@@ -46,8 +46,15 @@ OJ_SPAN_FORCED_CLOSE_REASON = "openjiuwen.span.forced_close.reason"
 OJ_SPAN_INPUT = "openjiuwen.span.input"
 OJ_SPAN_OUTPUT = "openjiuwen.span.output"
 OJ_REQUEST_ID = "openjiuwen.request.id"
+# The host request a run/Team turn serves. Kept apart from
+# ``openjiuwen.request.id`` because an LLM call states its own call id there.
+OJ_GATEWAY_REQUEST_ID = "openjiuwen.gateway.request_id"
+# Identity of one physical model call inside the serving request.
+OJ_LLM_REQUEST_ID = "openjiuwen.llm.request.id"
 OJ_REQUEST_MESSAGE_COUNT = "openjiuwen.request.message_count"
 OJ_RUN_ID = "openjiuwen.run.id"
+# Stable end-user identity forwarded by the host request context.
+ENDUSER_ID = "enduser.id"
 OJ_TURN_ID = "openjiuwen.turn.id"
 OJ_TURN_NUMBER = "openjiuwen.turn.number"
 OJ_STEP_ID = "openjiuwen.step.id"
@@ -74,6 +81,12 @@ OJ_REQUEST_RETRY_COUNT = "openjiuwen.request.retry_count"
 # these name the group and the route that served the request.
 OJ_MODEL_GROUP_ID = "openjiuwen.model_group.id"
 OJ_MODEL_GROUP_ROUTE_ID = "openjiuwen.model_group.route_id"
+OJ_MODEL_REQUEST_BODY = "openjiuwen.model_request.body"
+OJ_MODEL_REQUEST_DISPATCH_SEQUENCE = "openjiuwen.model_request.dispatch_sequence"
+OJ_MODEL_REQUEST_INPUT_REF = "openjiuwen.model_request.input_ref"
+OJ_MODEL_REQUEST_MANAGEMENT = "openjiuwen.model_request.management"
+OJ_MODEL_REQUEST_OPERATION_STATUS = "openjiuwen.model_request.operation_status"
+OJ_MODEL_REQUEST_FAILURE_REASON = "openjiuwen.model_request.failure_reason"
 OJ_CONTEXT_OPERATION_ID = "openjiuwen.context.operation.id"
 # Which compaction this is for its subject, counting operations rather than
 # model calls: a compaction the provider throttles is retried, and all of its
@@ -228,7 +241,16 @@ DA_TASK_LOOP_EVENT = "deepagent.task.loop_event"
 # Closed set of ``OJ_TRAJECTORY_RECORD_KIND`` values. Readers generated from this
 # module (the web trajectory viewer) reject anything outside it, so a new record
 # kind is added here first.
-TRAJECTORY_RECORD_KINDS = ("turn", "step", "inference", "reasoning", "tool", "agent", "event")
+TRAJECTORY_RECORD_KINDS = (
+    "turn",
+    "step",
+    "inference",
+    "reasoning",
+    "tool",
+    "agent",
+    "event",
+    "model_request",
+)
 
 # Closed set of ``OJ_TRAJECTORY_EVENT_KIND`` values a v2 event may state.
 TRAJECTORY_EVENT_KINDS = (

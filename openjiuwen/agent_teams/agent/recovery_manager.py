@@ -224,8 +224,10 @@ class RecoveryManager:
             TEAM_CHECKPOINTS_KEY,
             TEAM_DB_STATE_KEY,
             TEAM_DB_STATE_PENDING_CREATE,
+            TEAM_PENDING_MODEL_REMAP_KEY,
             read_team_checkpoints,
             read_team_db_state,
+            read_pending_model_remap,
             write_team_namespace,
         )
 
@@ -243,6 +245,11 @@ class RecoveryManager:
             # must not drop snapshots taken in a prior round.
             TEAM_CHECKPOINTS_KEY: read_team_checkpoints(session, team_name) or {},
         }
+        # A member migration that is still pending must survive this overwrite
+        # as well: it is consumed when the leader next starts.
+        pending_model_remap = read_pending_model_remap(session, team_name)
+        if pending_model_remap is not None:
+            payload[TEAM_PENDING_MODEL_REMAP_KEY] = pending_model_remap
         allocator = self._configurator.model_allocator
         if allocator is not None:
             payload["model_allocator_state"] = allocator.state_dict()

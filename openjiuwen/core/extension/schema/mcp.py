@@ -95,7 +95,7 @@ def load_mcp_config(package_root: Path, package_id: str) -> tuple[McpServerSpec,
     if not path.is_file():
         return ()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise _invalid(f"cannot read mcp.json: {exc}", cause=exc) from exc
     return parse_mcp_config(raw, package_id)

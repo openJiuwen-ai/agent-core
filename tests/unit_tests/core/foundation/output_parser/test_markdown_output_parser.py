@@ -303,6 +303,23 @@ Here are some images:
         self.assertEqual(len(final_result.links), 1)
         self.assertEqual(final_result.links[0]["text"], "Link")
 
+    async def test_stream_parse_yields_final_snapshot_once(self):
+        """测试流式解析不会在流结束后重复产出最终结果"""
+        chunks = ["# Title\n", "hello world"]
+
+        parsed_objects = [obj async for obj in self.parser.stream_parse(iter(chunks))]
+
+        self.assertEqual(
+            [obj.raw_content for obj in parsed_objects],
+            ["# Title\n", "# Title\nhello world"]
+        )
+
+    async def test_stream_parse_single_chunk_yields_once(self):
+        """测试单块输入只产出一个解析结果"""
+        parsed_objects = [obj async for obj in self.parser.stream_parse(iter(["hello"]))]
+
+        self.assertEqual([obj.raw_content for obj in parsed_objects], ["hello"])
+
     async def test_stream_parse_fragmented_markdown(self):
         """测试流式解析分片的Markdown"""
         chunks = [

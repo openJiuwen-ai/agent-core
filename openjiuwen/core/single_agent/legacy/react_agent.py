@@ -31,6 +31,7 @@ from openjiuwen.core.workflow import Workflow
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.foundation.llm import AssistantMessage, ToolMessage, ModelConfig, ModelClientConfig, \
     ModelRequestConfig, Model
+from openjiuwen.core.foundation.llm.schema.mode_info import split_api_mode
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import Tool
 
@@ -74,6 +75,7 @@ class LegacyReActAgent(BaseAgent):
                 self.agent_config.model.model_provider
             )
 
+            api_mode, request_extras = split_api_mode(self.agent_config.model.model_info.model_extra)
             model_client_config = ModelClientConfig(
                 client_id=model_id,
                 client_provider=self.agent_config.model.model_provider,
@@ -82,12 +84,13 @@ class LegacyReActAgent(BaseAgent):
                 verify_ssl=False,
                 ssl_cert=None,
                 custom_headers=getattr(self.agent_config.model.model_info, "custom_headers", None),
+                api_mode=api_mode,
             )
             model_request_config = ModelRequestConfig(
                 model=self.agent_config.model.model_info.model_name,
                 temperature=self.agent_config.model.model_info.temperature,
                 top_p=self.agent_config.model.model_info.top_p,
-                **(self.agent_config.model.model_info.model_extra or {})
+                **request_extras
             )
             self._llm = Model(model_client_config=model_client_config, model_config=model_request_config)
 

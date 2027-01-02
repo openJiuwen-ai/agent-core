@@ -27,11 +27,12 @@ def _noop_log(message: str) -> None:
 
 @dataclass
 class AbortSignal:
-    """Cooperative abort flag that carries the control reason (pause vs stop).
+    """Cooperative abort flag that carries the control reason (pause / stop / cancel).
 
     Wraps an ``asyncio.Event`` so the engine's abort checkpoints keep their
     wait/set semantics, while the ``reason`` lets the unwind site distinguish a
-    pause (relaunch on resume) from a terminal stop (never relaunch).
+    pause (relaunch on resume), a user stop (terminal with leader feedback),
+    and an explicit ``async_task_cancel`` (terminal, silent to the caller).
     """
 
     event: asyncio.Event = field(default_factory=asyncio.Event)

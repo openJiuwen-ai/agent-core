@@ -598,12 +598,17 @@ def test_candidate_configuration_rejects_invalid_directory(tmp_path, path_kind):
 
 
 @pytest.mark.level1
-def test_candidate_is_normalized_and_rejected_for_verifier(tmp_path):
+def test_candidate_is_normalized_and_requires_opt_in_for_verifier(tmp_path):
     directory = _write_skill(tmp_path, CONSULT_SKILL_NAME)
     config = MoAConfig(persist_reference_proposals=False, reference_models=(_model(),), consultation_skill_dir=str(directory / "."))
     assert config.consultation_skill_dir == str(directory.resolve())
     with pytest.raises(BaseError, match="requires aggregator_on_demand"):
         replace(config, mode="verifier_routed", scorer=lambda *_: 0.5)
+    verifier = replace(
+        config, mode="verifier_routed", scorer=lambda *_: 0.5,
+        verifier=VerifierConfig(consultation_on_demand=True),
+    )
+    assert verifier.consultation_skill_dir == str(directory.resolve())
 
 
 @pytest.mark.asyncio

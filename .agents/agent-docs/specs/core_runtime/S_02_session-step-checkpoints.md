@@ -36,7 +36,7 @@ files:
 不覆盖 Team / 子 Agent / DeepResearch / SkillTurbo 的恢复策略，不新增对外 HTTP/前端/平台接口。
 宿主的流式事件协议（例如 todo 列表的主动重发）不属于本契约。
 同一 `(session_id, agent_id)` 只支持单写者；多进程并发续跑同一会话会写同名 seq 键并互相覆盖，框架不检测该冲突。
-验证口径：单测覆盖内存 KV 与 SQLite 单写者；真实进程被杀/容器重启、外部 engine 的持久性、多写者并发未覆盖。
+验证口径：单测覆盖内存 KV、SQLite 与 Redis（本地 fakeredis + CI 真 Redis）单写者；真实进程被杀/容器重启、外部 engine 的持久性、多写者并发未覆盖。
 
 ## 键与记录
 
@@ -93,6 +93,7 @@ files:
 
 - provider 自建与宿主传入的 SQLite 引擎均在每条连接执行 `PRAGMA synchronous=FULL`。
 - MySQL / PostgreSQL 只检测 `innodb_flush_log_at_trx_commit` / `synchronous_commit` 并告警，不修改服务端全局参数；PostgreSQL 仅 `on` / `local` 视为具备本地持久性，`remote_write` / `remote_apply` / `off` 均告警。
+- Redis：step 记录写入 `RedisStore`（`RedisCheckpointer`，develop 起）。`SET` 返回成功只表示已写入主节点内存，落盘/副本持久性由部署侧 AOF `appendfsync` / RDB 策略保证，框架不额外保证。step 键不设 TTL，靠 request 结束 `clear` 与 `release` 前缀删除兜底；「blob 过期 + step 残留」为已知边界（未实现 TTL 对齐）。
 - 写盘在进入下一轮之前同步完成；写盘失败不中断任务，基线不前进。
 
 ## 性能约束

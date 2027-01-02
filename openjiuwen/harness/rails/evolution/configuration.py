@@ -11,6 +11,9 @@ from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcess
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.harness.rails.evolution.evolution_interrupt_rail import EvolutionInterruptRail
+from openjiuwen.harness.rails.evolution.manager.manager import EvolutionManager
+from openjiuwen.harness.rails.evolution.manager.module import EvolutionModule
+from openjiuwen.harness.rails.evolution.manager.unified_rail import UnifiedEvolutionRail
 from openjiuwen.harness.rails.evolution.review.runtime import EvolutionReviewRuntime
 from openjiuwen.harness.rails.evolution.skill_evolution_rail import SkillEvolutionRail
 from openjiuwen.harness.rails.evolution.team_skill_evolution_rail import TeamSkillEvolutionRail
@@ -161,7 +164,7 @@ def _runtime_registration_order(rail) -> tuple[int, str]:
     """Order rails so runtime registration satisfies evolution dependencies."""
     if isinstance(rail, EvolutionInterruptRail):
         return (0, rail.__class__.__name__)
-    if isinstance(rail, (SkillEvolutionRail, TeamSkillEvolutionRail)):
+    if isinstance(rail, (UnifiedEvolutionRail, SkillEvolutionRail, TeamSkillEvolutionRail)):
         return (1, rail.__class__.__name__)
     return (2, rail.__class__.__name__)
 
@@ -513,6 +516,77 @@ def unconfigure_ttse_evolution(agent) -> int:
     return removed
 
 
+def _find_existing_unified_evolution_rail(agent) -> Optional[UnifiedEvolutionRail]:
+    rails = agent.find_rails_by_type((UnifiedEvolutionRail,))
+    for rail in rails:
+        if isinstance(rail, UnifiedEvolutionRail):
+            return rail
+    return None
+
+
+def configure_unified_evolution(
+    agent,
+    *,
+    manager: EvolutionManager,
+    modules: list[EvolutionModule] | tuple[EvolutionModule, ...] = (),
+    max_trajectory_spans: int | None = 200,
+) -> EvolutionManager:
+    """Mount UnifiedEvolutionRail and its managed EvolutionInterruptRail on ``agent``.
+
+    Idempotent: reuses an existing ``UnifiedEvolutionRail`` bound to the same
+    manager and registers any provided modules.
+    """
+    for module in modules:
+        manager.register_module(module)
+
+    existing_interrupt = _find_existing_interrupt_rail(agent)
+    if existing_interrupt is None:
+        agent.add_rail(manager.interrupt_rail)
+    elif existing_interrupt is not manager.interrupt_rail:
+        manager.registry.set_interrupt_rail(existing_interrupt)
+
+    existing_unified = _find_existing_unified_evolution_rail(agent)
+    if existing_unified is None:
+        unified_rail = UnifiedEvolutionRail(
+            manager=manager,
+            max_trajectory_spans=max_trajectory_spans,
+        )
+        agent.add_rail(unified_rail)
+    elif existing_unified.manager is not manager:
+        raise RuntimeError(
+            "UnifiedEvolutionRail is already mounted with a different EvolutionManager. "
+            "Use unconfigure_unified_evolution() first."
+        )
+    return manager
+
+
+async def configure_unified_evolution_runtime(
+    agent,
+    *,
+    manager: EvolutionManager,
+    modules: list[EvolutionModule] | tuple[EvolutionModule, ...] = (),
+    max_trajectory_spans: int | None = 200,
+) -> EvolutionManager:
+    """Configure unified evolution rails and immediately register newly added rails."""
+    before_pending = _pending_rail_identities(agent)
+    configure_unified_evolution(
+        agent,
+        manager=manager,
+        modules=modules,
+        max_trajectory_spans=max_trajectory_spans,
+    )
+    new_rails = [rail for rail in _pending_rails(agent) if id(rail) not in before_pending]
+    for rail in sorted(new_rails, key=_runtime_registration_order):
+        await agent.register_rail(rail)
+        _remove_pending_rail(agent, rail)
+    return manager
+
+
+def unconfigure_unified_evolution(agent) -> int:
+    """Remove UnifiedEvolutionRail and EvolutionInterruptRail from ``agent``."""
+    return agent.strip_rails_by_type((UnifiedEvolutionRail, EvolutionInterruptRail))
+
+
 __all__ = [
     "configure_skill_evolution",
     "configure_skill_evolution_runtime",
@@ -520,4 +594,7 @@ __all__ = [
     "configure_ttse_evolution",
     "configure_ttse_evolution_runtime",
     "unconfigure_ttse_evolution",
+    "configure_unified_evolution",
+    "configure_unified_evolution_runtime",
+    "unconfigure_unified_evolution",
 ]

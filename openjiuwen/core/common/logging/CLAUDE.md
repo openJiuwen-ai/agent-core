@@ -10,6 +10,9 @@
 |---|---|
 | `agent_logger` / `workflow_logger` / `llm_logger` / `tool_logger` / `memory_logger` / `team_logger` / ... | 模块级懒加载 logger。`import` 不触发初始化，首次访问方法时才绑定真实 logger |
 | `LogManager.get_logger(log_type)` | 动态按名获取 logger；缺省时用当前 backend 的默认 logger 类构造 |
+| `LogManager.create_file_handler(path, ...)` | 为标准库 logger 创建与默认 backend 相同的文件处理器，由调用方挂载并管理生命周期 |
+| `LogManager.attach_file_handler(logger, path, ...)` | 将文件处理器挂载到现有标准库 logger，同名处理器会被替换 |
+| `LogManager.resolve_file_rotation(settings, service)` | 读取应用的全局和服务轮转设置，返回大小阈值及归档份数 |
 | `set_session_id(trace_id)` / `get_session_id()` | 基于 `contextvars` 的 trace 上下文，跨 `asyncio.Task` 隔离 |
 | `set_member_id(member_id)` / `get_member_id()` | 多 Agent 场景的成员标识，同样用 contextvars |
 | `create_log_event(event_type, **fields)` | 根据 `LogEventType` 选择事件 dataclass 构造；未定义字段会被过滤并警告 |
@@ -94,7 +97,28 @@ logging/
 
 ### 7. 路径校验是安全边界
 
-日志相关的所有路径（`LogConfig._load_config` / `DefaultLogger` 创建文件）都走 `normalize_and_validate_log_path` → `is_sensitive_path`。新增 backend 的 file sink 配置同样走这条。**禁止**在 backend 里裸用 `open(path)` / `os.makedirs(path)`。
+日志相关的所有路径（`LogConfig._load_config` / `DefaultLogger` 创建文件，以及轮转锁文件所在的目录 `lock_path`）都走 `normalize_and_validate_log_path` → `is_sensitive_path`。新增 backend 的 file sink 配置同样走这条。**禁止**在 backend 里裸用 `open(path)` / `os.makedirs(path)`。轮转的锁文件是唯一例外：它所在的目录已经过校验，建这个目录时带 `mode=0o750`。
+
+### 8. 同一个日志文件可以被多个进程同时写
+
+`default` backend 的文件 handler（`SafeRotatingFileHandler`）被多个进程共用一个文件时：
+
+- **并发追加持共享锁。** Windows 用 `FILE_APPEND_DATA`，其他平台用 `O_APPEND`，由系统把每次写入接在文件末尾。日志大小按编码后的字节数和实际换行符计算。
+- **轮转先取得 `<日志文件名>.lock`。** 等待最多 1 秒，超时后继续追加，退避 1 秒再尝试轮转。轮转使用 `<日志文件名>.write.lock` 的独占锁，文件缩小时跳过这次轮转。两个锁文件默认放在日志旁，配置了 `lock_path` 时放到该目录。
+- **写入锁覆盖复制、归档就位和截断。** 复制或归档失败时保留活动文件。截断失败时回滚本次归档。文件系统不支持写入锁时继续追加，暂缓轮转。
+- **默认用轮转时的机器本地时间命名。** `gateway.log` 的归档示例为 `gateway_20261222_090000.log`。归档名已被占用时继续追加到当前文件，等到下一秒再尝试轮转。`backup_count` 统计符合该命名格式的归档，成功截断后按文件修改时间从旧到新清理超额归档。删除失败会在后续轮转时重试。已有编号归档留在原处。显式设置 `backup_file_pattern` 的 SDK 调用方仍可使用自定义归档。
+
+### 9. 每个类别可以有自己的文件
+
+`loggers:` 下每个类别除了 `level`，还可以写 `log_file`（绝对路径原样使用，相对路径接在 `log_path` 后面）、`output`、`max_bytes` 和 `backup_count`，它们优先于配置根部的同名设置。内置的四个类别同样适用。全局和类别的 `backup_count` 必须是非负整数，`0` 关闭轮转。类别的 `max_bytes` 必须是正整数，这两个字段取 `null` 时继承全局值。全局 `max_bytes` 继续接受可转换为整数的值。
+
+### 10. 默认的每行格式
+
+```
+时间.毫秒 | 级别 | 类别名 | 关联键 | 消息
+```
+
+`ContextFilter` 为每条记录补上 `log_type`、`trace_id`、`member_id` 和 `correlation`。`correlation` 是关联键一列：上下文里绑定了 trace id 时为 `session_id=<trace id>`，否则为空；占位值 `default_trace_id` 不写进日志。用户在配置里自定义的 `format` 仍然可以使用这些字段。
 
 ## 与项目其它模块的边界
 

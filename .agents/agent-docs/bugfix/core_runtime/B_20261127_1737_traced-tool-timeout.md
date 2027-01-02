@@ -64,7 +64,7 @@ anyio.fail_after，最终报 float 与 MagicMock 无法比较，ReAct 动态注�
 后台预算及注册/回退两条调用路径。
 
 截图另有 RSI planner 3 例，根因为 read_file 分页提示混入结构化正文，见
-[公共文件工具记录](../../features/F_20261126_1111_minimal-read-file.md)。
+[公共文件工具记录](../../feature-impl/F_20261126_1111_minimal-read-file.md)。
 修复前两个测试文件合跑为 6 失败、44 通过；先修复超时返回值后，ReAct 3 例通过，
 剩余 RSI 3 例暴露正文兼容问题。修复正文兼容后，这 6 项原用例全部通过；
 最终三组定向回归去重共 272 通过，6 项既有 Windows Grep 取消选择。
@@ -81,4 +81,4 @@ anyio.fail_after，最终报 float 与 MagicMock 无法比较，ReAct 动态注�
 
 真实 Bash 子进程的短时限用例在原始 develop 与候选单跑中均出现 8 项失败，失败参数有轮换，
 本机尚未验证该组稳定通过。完整环境、测试范围和 Linux CI 待验项见
-[公共文件工具记录的 develop 迁移节](../../features/F_20261126_1111_minimal-read-file.md#2026-12-01迁入-develop)。
+[公共文件工具记录的 develop 迁移节](../../feature-impl/F_20261126_1111_minimal-read-file.md#2026-12-01迁入-develop)。

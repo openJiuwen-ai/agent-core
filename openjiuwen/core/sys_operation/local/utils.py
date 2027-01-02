@@ -2,7 +2,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
-import codecs
 import os
 import tempfile
 from datetime import (
@@ -24,6 +23,7 @@ from pydantic import (
 )
 
 from openjiuwen.core.common.logging import sys_operation_logger, LogEventType
+from openjiuwen.core.sys_operation._output_decoder import create_output_decoder
 from openjiuwen.core.sys_operation.shell_process_registry import terminate_shell_process
 
 
@@ -82,10 +82,12 @@ class AsyncProcessHandler:
                  process: asyncio.subprocess.Process,
                  chunk_size: int = 1024,
                  encoding: str = "utf-8",
-                 timeout: int = 300):
+                 timeout: int = 300,
+                 fallback_encoding: str | None = None):
         self._process = process
         self._chunk_size = chunk_size
         self._encoding = encoding
+        self._fallback_encoding = fallback_encoding
         self._overall_timeout = timeout
         self._queue: asyncio.Queue[StreamEvent] = asyncio.Queue()
         self._is_executed = False
@@ -132,7 +134,7 @@ class AsyncProcessHandler:
         ]
 
         def _decode(buf: bytearray) -> str:
-            return buf.decode(self._encoding, errors='replace')
+            return create_output_decoder(self._encoding, self._fallback_encoding).decode(bytes(buf), True)
 
         async def _finish_readers(grace: float) -> None:
             try:
@@ -350,7 +352,8 @@ class AsyncProcessHandler:
             if len(chunk) > remaining:
                 truncated = True
 
-        message = retained.decode(self._encoding, errors="replace").strip()
+        decoder = create_output_decoder(self._encoding, self._fallback_encoding)
+        message = decoder.decode(bytes(retained), True).strip()
         if truncated:
             message = f"{message}\n[stderr truncated]" if message else "[stderr truncated]"
         return message
@@ -416,7 +419,7 @@ class AsyncProcessHandler:
         """
         try:
             total_num = 0
-            decoder = codecs.getincrementaldecoder(self._encoding)(errors="replace")
+            decoder = create_output_decoder(self._encoding, self._fallback_encoding)
             while True:
                 chunk = await stream.read(self._chunk_size)
                 # Terminate loop when stream has no more data
@@ -434,8 +437,8 @@ class AsyncProcessHandler:
                     break
                 data = decoder.decode(chunk)
                 if not data:
-                    # All bytes of this chunk belong to a character that is
-                    # still incomplete; carry them over to the next chunk.
+                    # Every byte of this chunk is still incomplete or ambiguous;
+                    # the decoder carries them over to the next chunk.
                     continue
                 event = StreamEvent(type=stream_type, data=data)
                 await self._queue.put(event)
@@ -533,7 +536,8 @@ class OperationUtils:
     def create_handler(process: asyncio.subprocess.Process,
                        chunk_size: int = 1024,
                        encoding: str = "utf-8",
-                       timeout: int = 300) -> AsyncProcessHandler:
+                       timeout: int = 300,
+                       fallback_encoding: str | None = None) -> AsyncProcessHandler:
         """Factory method to create an AsyncProcessHandler instance.
 
         Args:
@@ -543,8 +547,10 @@ class OperationUtils:
                 common values: utf-8, gbk, latin-1 (default: utf-8)
             timeout: Overall timeout duration (in seconds) for the entire stream processing loop,
                 prevents infinite blocking of the handler (default: 300)
+            fallback_encoding: Encoding for lines that are not valid UTF-8, used only when
+                ``encoding`` is UTF-8 (default: None, invalid bytes are replaced)
 
         Returns:
             Initialized AsyncProcessHandler instance
         """
-        return AsyncProcessHandler(process, chunk_size, encoding, timeout)
+        return AsyncProcessHandler(process, chunk_size, encoding, timeout, fallback_encoding)

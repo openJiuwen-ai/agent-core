@@ -100,6 +100,23 @@ Clear all sandbox records.
 
 **List[[SandboxRecord](#class-sandboxrecord)]**, list of all sandbox records.
 
+### async list_expired
+
+```python
+async list_expired(idle_ttl_seconds: int, now: float) -> List[tuple]
+```
+
+List sandbox records that have exceeded the idle timeout without removing them.
+
+**Parameters**:
+
+* **idle_ttl_seconds**(int): Idle timeout in seconds.
+* **now**(float): Current timestamp.
+
+**Returns**:
+
+**List[tuple]**, each item is `(isolation key, SandboxRecord)`.
+
 ### async evict_expired
 
 ```python

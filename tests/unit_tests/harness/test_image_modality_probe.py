@@ -23,8 +23,9 @@ from openjiuwen.core.foundation.llm.call_scope import (
 
 
 class _FakeClientConfig:
-    def __init__(self, api_base: str) -> None:
+    def __init__(self, api_base: str, api_mode: str | None = None) -> None:
         self.api_base = api_base
+        self.api_mode = api_mode
 
 
 class _FakeModelConfig:
@@ -49,9 +50,10 @@ def _make_llm(
     api_base: str = "http://localhost:4000/v1",
     model_name: str = "openai/GLM-5",
     invoke: Any = None,
+    api_mode: str | None = None,
 ) -> Any:
     llm = type("_FakeModel", (), {})()
-    llm.model_client_config = _FakeClientConfig(api_base)
+    llm.model_client_config = _FakeClientConfig(api_base, api_mode)
     llm.model_config = _FakeModelConfig(model_name)
     llm.invoke = invoke if invoke is not None else AsyncMock(return_value=_FakeResponse("red"))
     return llm
@@ -65,8 +67,21 @@ def _clean_cache():
 
 
 def test_probe_cache_key_needs_model_name() -> None:
-    assert probe_cache_key(_make_llm()) == ("http://localhost:4000/v1", "openai/GLM-5")
+    assert probe_cache_key(_make_llm()) == ("http://localhost:4000/v1", "openai/GLM-5", "chat")
     assert probe_cache_key(_make_llm(model_name="  ")) is None
+
+
+@pytest.mark.asyncio
+async def test_image_support_is_cached_per_api_mode() -> None:
+    chat = _make_llm(api_mode="chat_completions")
+    responses = _make_llm(api_mode="responses", invoke=AsyncMock(return_value=_FakeResponse("I can't see images")))
+
+    assert await probe_image_support(chat) is True
+    assert await probe_image_support(responses) is False
+
+    assert get_cached_image_support(_make_llm()) is True, "an unset api_mode is Chat"
+    assert get_cached_image_support(responses) is False
+    responses.invoke.assert_awaited_once()
 
 
 @pytest.mark.asyncio

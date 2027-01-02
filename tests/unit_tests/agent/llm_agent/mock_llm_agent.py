@@ -45,13 +45,14 @@ def _convert_legacy_config(legacy: ReActAgentConfig) -> _NewReActAgentConfig:
         model_name = ""
         api_key = ""
         api_base = ""
-        verify_ssl = False
+        verify_ssl = True
 
         if model_info is not None:
             model_name = getattr(model_info, "model", "") or getattr(model_info, "model_name", "") or ""
             api_key = getattr(model_info, "api_key", "") or ""
             api_base = getattr(model_info, "api_base", "") or ""
-            verify_ssl = getattr(model_info, "verify_ssl", False) or False
+            verify_ssl = getattr(model_info, "verify_ssl", True)
+            verify_ssl = True if verify_ssl is None else verify_ssl
 
         if provider and model_name:
             config.configure_model_client(

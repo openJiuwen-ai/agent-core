@@ -12,7 +12,7 @@ author_email: chengshuo5@huawei.com
 
 # S_18 Harness 交互契约（HarnessProtocol / MemberRuntime）
 
-最近一次修订日期：2026-12-01
+最近一次修订日期：2026-12-30
 
 本 spec 定义 agent_teams harness 层的对外交互契约。阶段 1（NativeHarness 接管 task
 loop）的实现细节见 [[F_27_native-harness-task-loop]]；阶段 B（NativeHarness 收编
@@ -148,7 +148,7 @@ StreamController 经 `subscribe(on_state=_map_state, on_round=_map_round)` 一�
   （消费 `runtime.outputs()`→`_tag_chunk`→stream_queue+observers）+ 经
   `subscribe(on_state=, on_round=)` 注册 phase/round 回调；不再驱动 round / 排 pending /
   自重启。transient
-  retry（181001 可重试）在 `_forward_outputs` 的 `_handle_retry`：swallow 失败轮
+  retry（181001 默认可重试，直连模型欠费除外）在 `_forward_outputs` 的 `_handle_retry`：swallow 失败轮
   + `send(_RETRY_QUERY)` 重驱；exhausted/non-retryable 转发 task_failed 给 consumer
   （不再 raise）。
 
@@ -234,7 +234,13 @@ finally:
 
 外部 Turn 包含原生内部 round/续跑；protocol follow-up 保留独立 Turn，暂停不终结 Turn，
 恢复不添加用户消息。能力为 STEER、GRACEFUL_ABORT、FORCE_ABORT、PAUSE_RESUME、CHECKPOINT、
-PERSISTENT_SESSION。checkpoint schema=1 保存父上下文/DeepAgent 状态、暂停 query、Turn/message ID
+PERSISTENT_SESSION；可选宿主能力为 USER_INPUT、CHECKPOINT_SINK、MODEL_STREAM_OBSERVATION。宿主声明
+MODEL_STREAM_OBSERVATION 时，`agent.start` 之后才打开 `stream_model_events`（`_prepare` 可能重建内部
+ReAct agent），模型流 item（仅 Responses 模式的模型产生）与 restart 处理同 `DeepAgentHarness`，见 S_19
+与 `harness_providers/AGENTS.md` 不变量 13。进入 PAUSED 前，适配器先发出剩余的参数增量，
+再以 `status=interrupted`、`reason=paused` 关闭仍打开的模型 item。暂停快照保留本 Turn 已占用的
+item ID，恢复时不重放已关闭的 item。无论热恢复还是冷恢复，重试复用 provider ID 时都分配新的信封 ID。
+checkpoint schema=1 保存父上下文/DeepAgent 状态、暂停 query、Turn/message ID
 及 queued receipt；仅在暂停/IDLE 安全边界导出。恢复时校验 scope/card/cwd，start 保持 IDLE，
 resume() 调用原生 cold resume；不能直接 send 覆盖尚未恢复的暂停 Turn。详见 F_98。
 BLOCK 背压遵循公共协议：stop 时消费者需继续排空事件。
@@ -277,6 +283,27 @@ replace 使用 expected_version 做 CAS。平台应在成员执行前初始化�
 
 冷恢复接入当前 runtime_spec.build_context 时，build_context_seed 同步深拷贝当前值（包括 None），
 避免 leader 使用新策略而进程派生成员从 checkpoint 的旧 seed 重建。见 `B_20261104_2054_recovered-context-seed-and-execution-environment`。
+
+## 替换模型（原地切换会话模型）
+
+团队原地切换会话模型时（入口见 S_06 不变量 17）使用下面两个成员运行时接口。它们都不是
+暂停：会话和已注册的 rail 都保留。
+
+- **`TeamHarness.replace_model(model, kv_cache_affinity_config=None, client=None)`**：先更新 `agent_spec`
+  （`agent_spec.model`，之后重建的 native 由此使用新模型；它也是 `team_agent.agent_model` 读取的
+  “正在使用的模型”），当前 native 存在时再调用 `NativeHarness.replace_model`。调用方保证没有轮次在执行。
+  `client` 是已经从 `model` 构建好的模型客户端，不传时由 `NativeHarness.replace_model` 构建。
+- **`NativeHarness.replace_model(model, kv_cache_affinity_config=None, client=None)`**：更新 `deep_config`
+  后调用 `_hot_reload_model`（内层 ReActAgent 配置、上下文引擎与上下文处理器的模型绑定随之更新），
+  再 `react_agent.set_llm(client)` 换掉模型客户端。**不走 `DeepAgent.configure`**：它会把
+  配置驱动的 rail（如 `ProgressiveToolRail`）再次排入待注册列表，下次初始化时重复注册；
+  而 `_hot_reload_model` 在只改模型名（服务地址、密钥、供应商不变）时会沿用旧客户端，
+  因此客户端必须显式替换。rail 列表和会话保持不变，不需要重新初始化。
+
+事件轮询由 `CoordinationKernel.pause_polls()` / `resume_polls()` 控制：`pause_polls()`
+在轮询已在暂停状态时返回 `False` 且不做任何事，只有返回 `True` 的一次才应由调用方配对
+`resume_polls()`，以免恢复由其他原因（如 STANDBY）暂停的轮询。原地切换在等待正在执行的轮次结束以及替换期间暂停轮询。主事件循环继续接收
+传输层事件，成员之间的消息和任务变更仍会叫醒 agent。
 
 ## Team 文档记忆生命周期
 

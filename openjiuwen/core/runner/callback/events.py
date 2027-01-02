@@ -167,6 +167,11 @@ class LLMCallEvents(EventBase):
         LLM_ROUTE_ATTEMPT: Fired each time a model-group router sends a
             request to a route, success or not, before any response arrives.
         LLM_INPUT: Fired before LLM request with messages/tools input data
+        LLM_REQUEST_DISPATCHED: Fired immediately before an actual provider
+            request is dispatched. Carries a compact wire-request snapshot.
+        LLM_REQUEST_COMPLETED: Fired after one tracked provider request attempt
+            completes. Carries the dispatch id and the minimal management
+            outcome needed to close its request span.
         LLM_OUTPUT: Fired after LLM response with response/usage output data
     """
     LLM_CALL_STARTED = EventBase.get_event("llm_call_started")
@@ -181,6 +186,8 @@ class LLMCallEvents(EventBase):
     LLM_ROUTE = EventBase.get_event("llm_route")
     LLM_ROUTE_ATTEMPT = EventBase.get_event("llm_route_attempt")
     LLM_INPUT = EventBase.get_event("llm_input")
+    LLM_REQUEST_DISPATCHED = EventBase.get_event("llm_request_dispatched")
+    LLM_REQUEST_COMPLETED = EventBase.get_event("llm_request_completed")
     LLM_OUTPUT = EventBase.get_event("llm_output")
 
 

@@ -182,4 +182,4 @@ class GoalStopConfig:
     不贡献执行消息重建或执行上下文的 lineage。原始 span、usage 和失败原因完整保留。
 12. task-local 观测 scope 在成功、异常、取消和兼容重试后均恢复外层上下文；评估不改变 GoalManager 的唯一状态权威。
 
-实施与验证：[F_20261112_1120_goal-assessment-isolation](../../features/F_20261112_1120_goal-assessment-isolation.md)。
+实施与验证：[F_20261112_1120_goal-assessment-isolation](../../feature-impl/F_20261112_1120_goal-assessment-isolation.md)。

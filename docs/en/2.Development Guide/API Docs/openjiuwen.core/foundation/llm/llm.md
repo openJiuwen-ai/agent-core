@@ -248,6 +248,56 @@ Asynchronously stream LLM invocation, returning assistant messages chunk by chun
 
 ---
 
+## apply_reasoning_plan(params: dict, plan: ReasoningPlan, *, override: bool = False) -> None
+
+The two builders below return a `ReasoningPlan` with SDK parameters, extra request fields and warnings. `apply_reasoning_plan` updates `params` in place. Existing values take precedence unless you pass `override=True`.
+
+---
+
+## build_anthropic_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+Select the reasoning format required by a custom Anthropic Messages endpoint. Avoid combining a template with other reasoning controls. Skip this call to use server defaults.
+
+* `anthropic` sets `thinking.type=adaptive` and `anthropic-deepseek` sets `thinking.type=enabled`. Both set `output_config.effort` and preserve `output_config.format` supplied at the top level or in `extra_body`.
+* `anthropic-zai` sets `thinking.type=enabled` and sends the effort as a top-level `reasoning_effort` field.
+* `anthropic-budget` sets `thinking.type=enabled` and converts a decimal string without leading zeros to an integer `thinking.budget_tokens`. The budget must be between 1024 and 999999999 inclusive and below the request's `max_tokens`.
+* `anthropic-qwen` only disables thinking. Pass `value="false", disabled=True` to send the top-level boolean `enable_thinking=false`.
+* `anthropic-qwen-budget` converts a positive decimal string of up to nine digits without leading zeros to a top-level integer `thinking_budget`. It cannot disable thinking and adds no `thinking` field.
+
+`anthropic`, `anthropic-deepseek`, `anthropic-zai` and `anthropic-budget` accept `value="disabled", disabled=True` to send only `thinking.type=disabled`. Effort labels accept 1–64 ASCII letters, digits, periods, hyphens or underscores. Invalid templates or values raise `MODEL_INVOKE_PARAM_ERROR`.
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_anthropic_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_anthropic_effort_plan("anthropic", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
+## build_chat_effort_plan(template: str, value: str, *, disabled: bool = False) -> ReasoningPlan
+
+Select an explicit reasoning format for a custom Chat Completions endpoint. Templates preserve the URL and the API value without model-name inference. Skip this call for server defaults. Avoid combining a template with other reasoning controls.
+
+* `openai`, `openrouter` and `string-thinking` set `reasoning_effort`, `reasoning.effort` and `thinking` respectively. Supply the endpoint's disable value to turn thinking off.
+* `deepseek`, `zai`, `qwen` and `together` send both a switch and `reasoning_effort`. With `disabled=True` they send only the switch. Pass `value="disabled"` for the first two and `value="false"` for the last two.
+* `vllm` only disables thinking. Pass `value="false", disabled=True` to send `chat_template_kwargs.enable_thinking=false` and keep other `chat_template_kwargs` options from both the top level and `extra_body`. This switch takes precedence over automatic `reasoning` settings on the model.
+* `thinking-budget` converts a positive decimal string of up to nine digits without leading zeros to numeric `thinking_budget`. It cannot disable thinking.
+* Other values accept 1–64 ASCII letters, digits, periods, hyphens or underscores. Invalid input raises `MODEL_INVOKE_PARAM_ERROR`.
+
+This example produces `{"thinking":{"type":"enabled"},"reasoning_effort":"high"}`.
+
+```python
+from openjiuwen.core.foundation.llm import ModelRequestConfig, apply_reasoning_plan, build_chat_effort_plan
+
+params = {"model": "my-model"}
+apply_reasoning_plan(params, build_chat_effort_plan("deepseek", "high"))
+config = ModelRequestConfig(**params)
+```
+
+---
+
 ## class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIModelClient
 
 ```
@@ -281,6 +331,8 @@ With `Model.stream(..., stream_events=True)` the chunks also carry typed updates
 
 Each reply keeps the model's output items in `metadata["responses_items"]` (on the message from `invoke`, and on the closing chunk of `stream`). Chat Completions requests and model logs leave the value out.
 
+Later requests send each earlier reply's reasoning back, just before the tool call or text it led to. A sealed copy (`encrypted_content`) goes only to the model that wrote it; elsewhere the readable text goes, in a form the endpoint accepts, and servers not known to take reasoning get nothing. A reasoning request to OpenAI, the ChatGPT login or OpenRouter also asks for a readable summary and the sealed copy, keeping any `reasoning.summary` the caller sets. If the provider refuses a summary the client added, or a sealed copy (one saved under another account, say), the request is sent once more without it (the copy as readable text), and the client remembers that for the model. Token counters count the reasoning sent back. `extensions.responses.reasoning_replay: "off"` stops sending reasoning back and asking for it.
+
 Settings written for Chat Completions are translated:
 
 * **Thinking switches** (`thinking`, `enable_thinking`, `reasoning_effort`, ...) become `reasoning`. The call beats the model config; within each, a `reasoning` dict beats a switch, which beats a `ReasoningConfig`.
@@ -289,6 +341,12 @@ Settings written for Chat Completions are translated:
 * **Never sent:** `n` and the thinking budgets (`thinking_budget`, `thinking.budget_tokens`, ...).
 
 Tools of a type other than `function` (`web_search`, `mcp`, ...) are sent unchanged; whether they work depends on the provider.
+
+Tool images (see "Images in tool results" in the tool API docs) go inside their call's `function_call_output` where the endpoint takes them there (OpenAI, the ChatGPT login, OpenRouter, DeepSeek, Kimi, Qwen and MiniMax), and in a user message after the tool results elsewhere. Each image is first fitted to the provider's limits (for OpenAI and the ChatGPT login, also to a 1750-pixel side): shrunk, converted to PNG, or replaced by a short note when it can't be sent. If the provider refuses images inside tool results, the request is sent once more with them in a user message, and the client remembers that for the model. `extensions.responses.tool_image_placement` (`"auto"`, the default, `"inside"` or `"separate"`) sets the layout per model.
+
+Tool files and videos (see "Files, audio and video in tool results" in the tool API docs) go inside their call's `function_call_output` where the provider documents them there: on OpenAI and the ChatGPT login the file types OpenAI lists, on OpenRouter PDFs, and on MiniMax video. In user messages, files go on OpenAI, the ChatGPT login, OpenRouter and GLM; audio on OpenRouter, `qwen3.8-omni-flash` and `gpt-6.3-astra`; and video on OpenRouter, MiniMax and `qwen3.8-omni-flash` (links only). A tool's audio, and its video elsewhere, go the same way, in a user message right after the tool results. Elsewhere, and for a file that can't be read, is empty or is over the provider's limits, the model gets the file's text or a short note. If the provider refuses a tool's audio or video as the request opens (OpenRouter for a model that takes none, OpenAI with `audio_too_large`), the request is sent once more with those clips as notes, and the client remembers that. The ChatGPT login reports `audio_too_large` in the stream, so there it is raised. On Kimi, which takes only base64 images, an image link becomes a note.
+
+`init_model(api_mode=...)` and `ReActAgentConfig.configure_model_client(api_mode=...)` choose the mode; left unset, it is Chat Completions. In Responses mode a GLM Chat Completions base (`.../paas/v4` on `open.bigmodel.cn` or `api.z.ai`) is refused when the client is built, and the error names GLM's Responses base. A 404 or 405 from `/responses` adds a hint to check `api_base`.
 
 **Parameters**:
 

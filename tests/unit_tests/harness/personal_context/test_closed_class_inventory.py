@@ -61,7 +61,8 @@ def test_embedded_core_public_surface_and_personal_context_signatures_match_cont
     assert not inspect.iscoroutinefunction(PersonalContext.__init__)
     assert str(inspect.signature(PersonalContext)) == (
         "(*, home: 'str | Path', model_factory: 'Callable[..., Model] | None' = None, "
-        "model_retry_factory: 'ModelRetryFactory | None' = None) -> 'None'"
+        "model_retry_factory: 'ModelRetryFactory | None' = None, "
+        "audio_transcriber: 'Callable[..., Awaitable[dict[str, object]]] | None' = None) -> 'None'"
     )
     public_methods = {
         name: method
@@ -69,17 +70,20 @@ def test_embedded_core_public_surface_and_personal_context_signatures_match_cont
         if not name.startswith("_")
     }
     synchronous_host_methods = {
+        "knowledge_maintenance_for_host",
         "remove_fetch_cursor",
         "restore_fetch_cursor",
         "remove_fetch_run_history",
         "shutdown",
         "restore_fetch_run_history",
+        "set_audio_transcriber",
     }
     assert all(
         inspect.iscoroutinefunction(method) == (name not in synchronous_host_methods)
         for name, method in public_methods.items()
     )
     assert {name: str(inspect.signature(method)) for name, method in public_methods.items()} == {
+        "knowledge_maintenance_for_host": "(self) -> 'SimpleNamespace'",
         "activate_runtime": "(self) -> 'None'",
         "authorize_provider": "(self, provider: 'str', *, reauthorize: 'bool' = False) -> 'dict[str, object]'",
         "deactivate_runtime": "(self, *, timeout_seconds: 'float' = 30.0) -> 'None'",
@@ -99,6 +103,9 @@ def test_embedded_core_public_surface_and_personal_context_signatures_match_cont
         "run_fetch": "(self, *, service_id: 'str | None' = None) -> 'dict[str, object]'",
         "search_graph": "(self, query: 'str') -> 'dict[str, object]'",
         "set_configuration": "(self, config: 'PersonalContextConfig') -> 'None'",
+        "set_audio_transcriber": (
+            "(self, audio_transcriber: 'Callable[..., Awaitable[dict[str, object]]] | None') -> 'None'"
+        ),
         "set_fetch_service_enabled": "(self, service_id: 'str', enabled: 'bool') -> 'None'",
         "snapshot": "(self) -> 'PersonalContextStatus'",
         "start_agent_use": "(self) -> 'None'",

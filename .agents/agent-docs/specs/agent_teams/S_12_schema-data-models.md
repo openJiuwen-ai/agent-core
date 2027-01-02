@@ -1039,7 +1039,7 @@ from published source references:
   positional construction. It is a derived projection, not a database column.
 
 Usage: [Meeting audio queue](../../../../docs/dev/meeting_audio_queue.md).
-Implementation and validation: [F_20261106_1222_meeting-audio-queue](../../features/F_20261106_1222_meeting-audio-queue.md).
+Implementation and validation: [F_20261106_1222_meeting-audio-queue](../../feature-impl/F_20261106_1222_meeting-audio-queue.md).
 ## Goal 模式配置
 
 ```python

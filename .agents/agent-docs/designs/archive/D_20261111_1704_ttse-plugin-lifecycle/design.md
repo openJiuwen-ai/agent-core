@@ -85,7 +85,7 @@ Harness 维护通用文件 Rail 构造、绑定与回滚。卸载方按插件自
 
 ## 11. 参考与交接
 
-- 直接实施 [TTSE 插件构造上下文与关闭生命周期 F](../../../features/F_20261027_1810_ttse-plugin-runtime.md)。
+- 直接实施 [TTSE 插件构造上下文与关闭生命周期 F](../../../feature-impl/F_20261027_1810_ttse-plugin-runtime.md)。
 - 经验库存储规则由 [TTSE Bank S](../../../specs/agent_evolving/S_01_ttse-bank.md)维护。
 
 ### 关联设计补充

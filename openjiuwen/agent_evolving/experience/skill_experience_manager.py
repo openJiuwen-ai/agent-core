@@ -124,6 +124,10 @@ class ExperienceManager:
     def rebuild_service(self) -> ExperienceRebuildService:
         return self._rebuild_service
 
+    def update_language(self, language: str) -> None:
+        """Update runtime prompt language for hot reload."""
+        self._language = str(language or "cn")
+
     def bind_pending_approval_snapshots(
         self,
         pending_approval_snapshots: Optional[Dict[str, PendingChange]],

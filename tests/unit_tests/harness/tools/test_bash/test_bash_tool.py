@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Integration tests for the enhanced BashTool."""
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import pytest_asyncio
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.sys_operation import SysOperationCard, OperationMode, LocalWorkConfig
 from openjiuwen.core.sys_operation.cwd import set_workspace
+from openjiuwen.core.sys_operation.shell_process_registry import SHELL_PROCESS_REGISTRY
 from openjiuwen.harness.tools import BashTool
 
 
@@ -172,9 +174,14 @@ async def test_background_pid(sys_op) -> None:
     tool = BashTool(sys_op)
     cmd = "ping -n 5 127.0.0.1 > nul" if os.name == "nt" else "sleep 5"
     res = await tool.invoke({"command": cmd, "run_in_background": True})
-    assert res.success is True
-    assert isinstance(res.data["pid"], int)
-    assert res.data["pid"] > 0
+    try:
+        assert res.success is True
+        assert isinstance(res.data["pid"], int)
+        assert res.data["pid"] > 0
+    finally:
+        if receipt := getattr(res, "ownership_receipt", None):
+            stopped, reason = await asyncio.to_thread(SHELL_PROCESS_REGISTRY.stop_background, receipt)
+            assert stopped, reason
 
 
 # ── description parameter ────────────────────────────────────
@@ -260,13 +267,48 @@ async def test_small_output_not_persisted(sys_op) -> None:
 # ── timeout surfaces collected output ─────────────────────────
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Local Windows PowerShell dispatch")
+async def test_elevated_launch_checks_original_command_and_observes_child(sys_op, monkeypatch):
+    shell = sys_op.shell()
+    command = "Start-Process -Verb RunAs -FilePath 'cmd.exe' -ArgumentList '/d /c exit 5'"
+    create_process = shell._create_subprocess
+    calls = []
+
+    async def non_elevated_launch(script, *args, **kwargs):
+        calls.append(script)
+        # Exercise a real exit code without ever asking for elevation in CI.
+        script = script.replace("$info.UseShellExecute = $true", "$info.UseShellExecute = $false")
+        script = script.replace("$info.Verb = 'RunAs'", "$info.CreateNoWindow = $true")
+        assert "RunAs" not in script and "$info.UseShellExecute = $false" in script
+        return await create_process(script, *args, **kwargs)
+
+    monkeypatch.setattr(shell, "_create_subprocess", non_elevated_launch)
+    monkeypatch.setattr(shell, "_check_allowlist", lambda raw, kind: False)
+    denied = await BashTool(sys_op).invoke({"command": command})
+    assert not denied.success and not calls
+    monkeypatch.setattr(shell, "_check_allowlist", lambda raw, kind: raw == command)
+    result = await BashTool(sys_op).invoke({"command": command})
+    assert not result.success
+    assert result.data["windows_elevation"]["child_exit_code"] == 5
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_timeout_returns_collected_output(sys_op) -> None:
     tool = BashTool(sys_op)
-    # echo runs first, then sleep blows the 1s timeout: the kill must not drop
-    # the output already collected before it.
-    res = await tool.invoke({"command": "echo partial; sleep 5", "timeout": 1})
+    if os.name == "nt":
+        # Neither cmdlet triggers automatic PowerShell detection.
+        inputs = {
+            "command": "Write-Output partial; Start-Sleep -Seconds 5",
+            "shell_type": "powershell",
+            "timeout": 2,
+        }
+    else:
+        inputs = {"command": "echo partial; sleep 5", "timeout": 1}
+    res = await tool.invoke(inputs)
     assert res.success is False
-    assert "partial" in res.data["content"]
+    assert "execution timeout" in res.error
+    assert "Stdout: partial" in res.data["content"]
 
 
 # ── empty command ─────────────────────────────────────────────

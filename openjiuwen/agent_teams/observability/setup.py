@@ -13,9 +13,15 @@ from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.sdk.trace.export import SpanExporter
 
 from openjiuwen.agent_teams.observability.monitor_handler import OtelTeamMonitorHandler
-from openjiuwen.agent_teams.observability.span_context import finalize_trace, reset_all
+from openjiuwen.agent_teams.observability.span_context import (
+    finalize_trace,
+    get_or_create_team_span,
+    get_team_span,
+    reset_all,
+)
 from openjiuwen.core.common.logging import team_logger
 from openjiuwen.extensions.observability.config import ObservabilityConfig
+from openjiuwen.extensions.observability.semconv import AT_TEAM_ID
 from openjiuwen.extensions.observability.demand import (
     acquire_observability_demand,
     release_observability_demand,
@@ -31,6 +37,7 @@ from openjiuwen.extensions.observability.setup import (
 )
 
 _MONITOR_TRACER_NAME = "openjiuwen.agent_teams.observability.monitor"
+_ROOT_TRACER_NAME = "openjiuwen.agent_teams.observability"
 
 
 _runtime = get_observability_runtime()
@@ -117,18 +124,74 @@ def release_observability() -> None:
     release_observability_demand("team", finalizer=shutdown_observability)
 
 
-def finalize_team_trace(team_name: str) -> None:
+def ensure_team_root(
+    team_name: str,
+    *,
+    session_id: str | None = None,
+    run_context: Any = None,
+    rotate: bool = False,
+    isolated: bool = False,
+) -> Any:
+    """Return the session's Team root, opening a fresh one when needed.
+
+    ``rotate`` closes the session's previous turn root before opening the new
+    one. ``isolated`` starts the new root without the ambient trace context for
+    background paths whose task context may still carry an earlier request.
+    """
+    if not team_name or not is_initialized():
+        return None
+    existing = (
+        get_team_span(session_id=session_id)
+        if session_id
+        else get_team_span()
+    )
+    if existing is not None and not rotate:
+        return existing
+    if existing is not None:
+        existing_team = existing.attributes.get(AT_TEAM_ID)
+        if existing_team and existing_team != team_name:
+            # A session-scoped root of another Team is not ours to close; keep
+            # the historical single-root-per-session behavior for that case.
+            team_logger.warning(
+                "otel: skip rotating team root for team={} while session={} owns team={}",
+                team_name,
+                session_id,
+                existing_team,
+            )
+            return existing
+        finalize_team_trace(team_name, session_id=session_id)
+    return get_or_create_team_span(
+        team_name,
+        get_tracer(_ROOT_TRACER_NAME),
+        session_id=session_id,
+        run_context=run_context,
+        isolated=isolated,
+    )
+
+
+def finalize_team_trace(
+    team_name: str,
+    *,
+    session_id: str | None = None,
+    flush: bool = True,
+) -> Any:
     """Close Team monitor spans and the Team root trace."""
     with _lifecycle_lock:
         if not team_name:
-            return
+            return None
 
         team_logger.info("otel: finalize_team_trace for team={}", team_name)
         if _monitor_handler is not None:
-            _monitor_handler.close_team_spans(team_name)
+            _monitor_handler.close_team_spans(
+                team_name,
+                session_id=session_id,
+                flush=flush,
+            )
 
-        finalize_trace(team_name)
-        force_flush_provider()
+        team_span = finalize_trace(team_name, session_id=session_id)
+        if flush:
+            force_flush_provider()
+        return team_span
 
 
 def shutdown_observability() -> None:

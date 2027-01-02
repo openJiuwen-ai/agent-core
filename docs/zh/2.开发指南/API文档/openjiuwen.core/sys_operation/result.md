@@ -63,6 +63,7 @@ Shell命令执行结果数据。
 * **command**(str)：执行的原始Shell命令。
 * **cwd**(str, 可选)：当前工作目录。默认值：`"."`。
 * **exit_code**(int, 可选)：命令退出码。默认值：`None`。
+* **memory_limit_exceeded**(bool, 可选)：设置了 `tree_memory_bytes` 的命令是否因内存不足被系统终止或拒绝分配。默认值：`False`。
 * **stdout**(str, 可选)：标准输出流。默认值：`""`。
 * **stderr**(str, 可选)：标准错误流。默认值：`""`。
 

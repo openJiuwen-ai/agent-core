@@ -5,11 +5,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from openjiuwen.core.foundation.llm import AssistantMessage, ToolCall, ToolMessage
-from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.llm import AssistantMessage, ModelClientConfig, ToolCall, ToolMessage
+from openjiuwen.core.foundation.llm.schema.message import OPENJIUWEN_TOOL_ATTACHMENTS_METADATA
+from openjiuwen.core.foundation.tool import ToolInfo, make_tool_attachment, tool_output_with_attachments
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, InvokeInputs, ModelCallInputs
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from tests.unit_tests.fixtures.tiny_pdf import tiny_pdf
 
 
 @pytest.fixture
@@ -381,6 +383,40 @@ async def test_observations_include_workflow_replay_without_duplicates(rig):
     result = await agent._finish_max_iterations(ctx, context, session)
     assert [o["tool_call_id"] for o in result["observations"]] == ["first", "replayed"]
     assert result["observations"][1]["name"] == "workflow"
+
+
+@pytest.mark.asyncio
+async def test_observations_leave_out_stored_files(rig):
+    # The tool message keeps its PDF for a model that sends it; observations keep only its text, from both sources.
+    agent, context, session, model, messages = rig
+    agent.config.on_max_iterations = "return_observations"
+    agent.config.model_client_config = ModelClientConfig(
+        client_provider="OpenAI", api_key="mock-api-key", api_base="https://api.openai.com/v1", api_mode="responses"
+    )
+    report = make_tool_attachment(tiny_pdf("The code is K7"), source="reports", source_path="q3.pdf")
+    call = ToolCall(type="function", id="fetch-1", name="fetch", arguments="{}")
+    model.invoke.side_effect = [AssistantMessage(content="", tool_calls=[call])]
+    agent.ability_manager.list_tool_info = AsyncMock(
+        return_value=[ToolInfo(name="fetch", description="fetch", parameters={})]
+    )
+    agent.ability_manager.execute = AsyncMock(
+        return_value=[
+            (
+                tool_output_with_attachments("Report fetched.", [report]),
+                ToolMessage(content="Report fetched.", tool_call_id="fetch-1"),
+            )
+        ]
+    )
+    with patch.object(agent, "_get_llm", return_value=model):
+        result = await agent.invoke({"query": "fetch the report"}, session=session)
+
+    stored = next(m for m in messages if isinstance(m, ToolMessage))
+    assert OPENJIUWEN_TOOL_ATTACHMENTS_METADATA in stored.metadata
+    recovered = ReActAgent._iteration_observations_from_context(context)
+    assert len(result["observations"]) == len(recovered) == 1
+    for observation in (result["observations"][0], recovered[0]):
+        assert observation["content"].startswith("Report fetched.\n\n[File q3.pdf (application/pdf) shown as its text")
+        assert OPENJIUWEN_TOOL_ATTACHMENTS_METADATA not in observation["metadata"]
 
 
 @pytest.mark.asyncio

@@ -44,6 +44,7 @@ from openjiuwen.core.graph.store import (
     create_serializer,
     GraphState,
     PickleSerializer,
+    RestrictedUnpicklingError,
     Serializer,
     Store,
 )
@@ -67,7 +68,10 @@ from openjiuwen.core.session.checkpointer.step_storage import (
     encode_structured_value,
     loads_typed_with_fallback,
 )
-from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
+from openjiuwen.core.session.constants import (
+    FORCE_DEL_WORKFLOW_STATE_KEY,
+    WORKFLOW_STATE_CLEANUP_DISABLED_REASON,
+)
 from openjiuwen.core.session.checkpointer.base import Checkpointer
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.internal.workflow import NodeSession
@@ -363,6 +367,14 @@ class BaseStorage(Storage, ABC):
             if loaded is None:
                 return None
             return _decode_state_from_structured(loaded)
+        except RestrictedUnpicklingError as e:
+            session_logger.error(
+                "Restricted unpickler rejected state; keeping stored blob",
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "deserialize", "fail_closed": True}
+            )
+            raise
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize state",
@@ -719,15 +731,18 @@ class WorkflowStorage(BaseStorage):
             )
             return
 
-        # Recover state
+        # Recover state and updates before mutating the session: a restricted
+        # unpickler rejection must fail closed without a half-restored session
+        # or deleting the stored blobs.
+        state = None
         state_dump_type, state_blob = results[0], results[1]
         state_dump_type_str = self._decode_dump_type(state_dump_type)
 
         if state_blob and state_dump_type_str and state_dump_type_str != "empty":
             try:
                 state = self._deserialize_state(state_dump_type_str, state_blob)
-                if state is not None:
-                    session.state().set_state(state)
+            except RestrictedUnpicklingError:
+                raise
             except Exception as e:
                 session_logger.error(
                     "Failed to deserialize workflow state",
@@ -738,19 +753,15 @@ class WorkflowStorage(BaseStorage):
                     metadata={"operation": "deserialize_state"}
                 )
 
-        # Process interactive inputs
-        if inputs is not None:
-            self._process_interactive_inputs(session, inputs)
-
-        # Recover updates
+        updates = None
         updates_dump_type, updates_blob = results[2], results[3]
         updates_dump_type_str = self._decode_dump_type(updates_dump_type)
 
         if updates_blob and updates_dump_type_str and updates_dump_type_str != "empty":
             try:
-                state_updates = self._deserialize_state(updates_dump_type_str, updates_blob)
-                if state_updates is not None:
-                    session.state().set_updates(state_updates)
+                updates = self._deserialize_state(updates_dump_type_str, updates_blob)
+            except RestrictedUnpicklingError:
+                raise
             except Exception as e:
                 session_logger.error(
                     "Failed to deserialize workflow updates",
@@ -760,6 +771,16 @@ class WorkflowStorage(BaseStorage):
                     error_message=str(e),
                     metadata={"operation": "deserialize_updates"}
                 )
+
+        if state is not None:
+            session.state().set_state(state)
+
+        # Process interactive inputs
+        if inputs is not None:
+            self._process_interactive_inputs(session, inputs)
+
+        if updates is not None:
+            session.state().set_updates(updates)
 
     async def clear(self, workflow_id: str, session_id: str):
         """Clear workflow state from KV store."""
@@ -879,6 +900,14 @@ class GraphStore(Store):
             if isinstance(loaded, dict):
                 return _decode_graph_state_dict(loaded)
             return loaded
+        except RestrictedUnpicklingError as e:
+            session_logger.error(
+                "Restricted unpickler rejected graph state; keeping stored blob",
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "deserialize", "fail_closed": True}
+            )
+            raise
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize graph state",
@@ -1215,7 +1244,7 @@ class PersistenceCheckpointer(Checkpointer):
                 raise build_error(
                     StatusCode.CHECKPOINTER_PRE_WORKFLOW_EXECUTION_ERROR,
                     workflow=workflow_id,
-                    reason="workflow state exists but non-interactive input and cleanup is disabled"
+                    reason=WORKFLOW_STATE_CLEANUP_DISABLED_REASON
                 )
 
     async def post_workflow_execute(self, session: BaseSession, result, exception):

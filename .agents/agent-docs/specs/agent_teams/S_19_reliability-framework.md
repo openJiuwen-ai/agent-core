@@ -12,7 +12,7 @@ author_email: chengshuo5@huawei.com
 
 # S_19 Reliability framework
 
-最近一次修订日期：2026-06-03
+最近一次修订日期：2026-12-15
 
 本 spec 定义 `openjiuwen/agent_teams/reliability/` 的契约。实现来龙去脉与拒绝的方案见
 [[F_29_reliability-framework]] 与 [[F_30_reliability-self-monitor-and-result-aware-repeat]]。
@@ -23,7 +23,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | openjiuwen/agent_teams/reliability/ |
-| 最近一次修订日期 | 2026-11-03 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联 feature | F_29_reliability-framework.md / F_30_reliability-self-monitor-and-result-aware-repeat.md / F_20261103_0928_model-group-routed-model.md |
 
 ## 范围 / 边界
@@ -46,7 +46,9 @@ opt-in：`TeamAgentSpec.reliability.enabled` 默认 `False`。
    发 `intensity` 次 steer，超额返回 None（停止自纠，交 leader/用户），防自愈风暴。
 3. **anomaly 路由到 leader**：teammate 经 `AnomalyDetectedEvent` 跨进程上报；leader 自身经
    `LocalAnomalyReporter` 本地直投 `ReliabilityHandler.handle_local_anomaly`（绕过 messager
-   self-filter）。两路都走 `ReliabilityHandler` 的 policy 路由；`on_anomaly_detected` /
+   self-filter）。leader 自身的 `MODEL_ERROR` 和 `MODEL_UNAVAILABLE` 只记录日志，不能经
+   `deliver_input` 或 `push_steering` 再次唤起故障模型。队员的模型异常仍按策略上报。
+   `on_anomaly_detected` /
    `on_message` / `handle_local_anomaly` 均以 `role == LEADER` 为前置门。
 4. **检测器是纯逻辑**：`Detector.observe(signal) -> Anomaly | None`，无 I/O、无副作用；窗口/
    计数状态私有，`reset()` 清空。一个 detector 抛异常被 monitor 记录并跳过，不影响其它。
@@ -56,6 +58,8 @@ opt-in：`TeamAgentSpec.reliability.enabled` 默认 `False`。
    `role.value in monitor_roles` 时挂载——leader 用 `LocalAnomalyReporter`（不需 messager），
    其余角色需 messager（`EventAnomalyReporter` 跨进程发布）。
 7. **检测分级边沿触发**：同一异常 severity 不上升时不重复产出，避免告警风暴。
+   模型调用失败时，即便框架在 finally 中调用 `after_model_call`，rail 也只发送失败信号。
+   只有成功信号才重置模型连续失败次数和已报告等级，滑动窗口保留。
 8. **路由通知双路投递（F_20261103_0928）**：模型组切换的通知按来源分两路——**成员**的切换
    （确定性错误 / 流中断）立即经 `deliver_input` 告知 leader；**leader 自己**的切换只进
    `ReliabilityHandler` 的待发队列，由 `ReliabilityRail.on_user_message` 搭在 leader 的**下一条
