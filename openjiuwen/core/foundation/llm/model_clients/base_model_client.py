@@ -470,6 +470,11 @@ class BaseModelClient(ABC):
         except ValueError:
             return None
 
+    @staticmethod
+    def _content_log_fields(**fields: Any) -> Dict[str, Any]:
+        """Return log fields that carry conversation content, or none of them in sensitive mode."""
+        return {} if UserConfig.is_sensitive() else fields
+
     def _get_client_name(self) -> str:
         """Get client name for error messages (subclasses can override)
 

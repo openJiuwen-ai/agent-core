@@ -7,6 +7,7 @@ from typing import Union, List, Optional, AsyncIterator
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import llm_logger, LogEventType
+from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.foundation.llm.call_scope import LlmCallScope
 from openjiuwen.core.foundation.llm.model_clients import create_model_client
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage, AssistantMessage, UserMessage
@@ -362,7 +363,7 @@ class Model:
                             event_type=LogEventType.LLM_CALL_ERROR,
                             model_name=effective_model_name,
                             model_provider=model_provider,
-                            tools=tools,
+                            **({} if UserConfig.is_sensitive() else {"tools": tools}),
                             temperature=temperature,
                             top_p=top_p,
                             max_tokens=max_tokens,
