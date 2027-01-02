@@ -20,6 +20,15 @@ LOOP_NUMBER_MAX_LIMIT_DEFAULT = 1000
 
 # checkpointer control
 FORCE_DEL_WORKFLOW_STATE_KEY = "_force_del_workflow_state"
+WORKFLOW_STATE_CLEANUP_DISABLED_REASON = (
+    "workflow state exists but non-interactive input and cleanup is disabled; "
+    "resume with InteractiveInput, or prefer session-scoped cleanup for only this session: "
+    "set session env _force_del_workflow_state=True (e.g. envs={FORCE_DEL_WORKFLOW_STATE_KEY: True} "
+    "or workflow_session_vars) and reset/unset it after the run, "
+    "or `await Runner.release(session_id)` to release the session's checkpoints; "
+    "avoid process env FORCE_DEL_WORKFLOW_STATE=true: it applies to all Config instances created "
+    "afterwards in the process and may delete other sessions' workflow state (losing recovery context)"
+)
 
 # 单组件直调执行标记(execute_single_component):该路径不经过 Pregel 图
 # 引擎,中断状态只存 io 侧、无图侧快照;InteractiveInput 恢复校验

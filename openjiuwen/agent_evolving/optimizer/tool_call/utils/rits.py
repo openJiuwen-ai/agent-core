@@ -28,11 +28,12 @@ def rits_response(
         model=model_id,
         temperature=1
     )
+    verify_ssl = kwargs.get("verify_ssl", True)
     model_client = ModelClientConfig(
         client_provider="OpenAI",
         api_base="https://api.openai.com/v1",
         api_key=llm_api_key,
-        verify_ssl=False
+        verify_ssl=True if verify_ssl is None else verify_ssl,
     )
     client = OpenAIModelClient(
         model_config=model_config,

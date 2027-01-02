@@ -42,6 +42,15 @@ from openjiuwen.harness.schema.deep_agent_spec import (
     ModelSpec,
     RailSpec,
 )
+from tests.unit_tests.agent.react_agent.test_react_agent_stream_updates import (
+    _RetryOnceRail,
+    _agent,
+    _frames,
+    _inputs,
+    _message,
+    _scripted_model,
+)
+from tests.unit_tests.fixtures.fake_llm_servers import StreamFault
 
 pytestmark = pytest.mark.level0
 
@@ -463,6 +472,38 @@ async def test_completed_execution_records_events_in_order(harness):
     assert harness.store.endings[-1].outcome == "completed"
     assert harness.store.endings[-1].output_refs == (output.payload.output_id,)
     assert ctx.binding.runtime.closed
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_reply_is_noted_as_progress(harness, monkeypatch):
+    """Reply deltas already recorded stay, so a restart is recorded as a progress notice between them.
+
+    The native stream replays a real ReActAgent run whose model stream breaks after "Sunny" and is retried.
+    """
+    model, _ = _scripted_model(
+        [(_message("Sunny", " in Paris."), StreamFault.cut(after=3)), (_message("Sunny", " in Paris."), None)]
+    )
+    agent = _agent(model)
+    await agent.register_rail(_RetryOnceRail())
+    frames = await _frames(agent, _inputs("weather?"))
+
+    async def replay(self, inputs, session=None, stream_modes=None):
+        for frame in frames:
+            yield frame
+
+    monkeypatch.setattr(DeepAgent, "stream", replay)
+    spec = harness.spec()
+    ctx, _ = harness.context(spec)
+    events = await collect(harness.api.execute_persistent_request(spec, ctx, request()))
+    shown = [(str(event.event_type), event.payload.text) for event in events if event.visibility == "progress"]
+    assert shown == [
+        ("reply.delta", "Sunny"),
+        ("progress.updated", "connection lost, retrying"),
+        ("reply.delta", "Sunny"),
+        ("reply.delta", " in Paris."),
+    ]
+    assert [event.payload.text for event in outputs(events)] == ["Sunny in Paris."]
+    assert events[-1].payload.status == "completed"
 
 
 @pytest.mark.asyncio

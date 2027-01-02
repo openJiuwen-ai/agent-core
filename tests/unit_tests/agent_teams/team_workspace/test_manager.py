@@ -346,3 +346,24 @@ async def test_pull_push_history_noop_when_version_control_disabled(monkeypatch,
     assert await manager.push() is True
     assert await manager.get_history("artifacts/code/a.py") == []
     assert recorder.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_relative_and_absolute_lock_paths_share_one_key(tmp_path):
+    manager = _make_manager(tmp_path)
+    relative = "artifacts/2026-09-01/chat-1/outputs/report.md"
+    absolute = os.path.join(manager.workspace_path, *relative.split("/"))
+
+    assert await manager.acquire_lock(relative, "alice", "Alice") is True
+    assert await manager.acquire_lock(absolute, "bob", "Bob") is False
+
+    lock = manager.get_lock(absolute)
+    assert lock is not None
+    assert lock.holder_id == "alice"
+    assert lock.file_path == relative
+    assert [entry.file_path for entry in await manager.list_locks()] == [relative]
+
+    assert await manager.release_lock(absolute, "bob") is False
+    assert await manager.release_lock(absolute, "alice") is True
+    assert manager.get_lock(relative) is None

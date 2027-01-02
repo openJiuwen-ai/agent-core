@@ -8,6 +8,10 @@ class DeepAgent(BaseAgent)
 
 The primary agent harness runtime. Wraps a `ReActAgent` with a task loop, workspace, sub-agents, rails, and prompt assembly to form a fully-featured autonomous agent capable of handling complex, multi-step tasks.
 
+With `enable_task_loop` enabled, each instance can run only one `invoke()`, `stream()`, or interactive round (`run_one_round()`) at a time, even across sessions. Overlapping calls raise `BaseError` (`DEEPAGENT_RUNTIME_ERROR`). Use separate instances for parallel execution.
+
+A stream claims the instance on first iteration. Call `aclose()` when you stop reading early. If a stream is paused at a yielded chunk and the same asyncio task calls `invoke()` or starts iterating another stream, the agent closes the previous stream first. You cannot resume it afterward. Other tasks cannot take over the stream.
+
 Use the [`create_deep_agent`](./factory.md#function-openjiuwenharnesscreate_deep_agent) factory for convenient construction, or instantiate directly and call `configure()`.
 
 **Attributes**:
@@ -126,6 +130,21 @@ Request the agent to abort the current task loop gracefully.
 **Parameters**:
 
 - **session** (Session): The current session.
+
+### Local shell background tasks
+
+After `await agent.start(...)`, a host can manage local Bash and PowerShell commands for the current interaction. These methods are available to the host only.
+
+| Method | Behavior |
+|---|---|
+| `set_background_task_state_callback(callback, *, allow_manual=False)` | Register a lightweight synchronous receiver for `TaskUpdate`. To enable manual handoff, provide a callback and set `allow_manual=True`. Schedule I/O separately. Pass `None` to unregister. |
+| `list_background_tasks()` | Return a `TaskSnapshot` with the background `tasks`, and foreground `candidates`. |
+| `await move_to_background(turn_id, tool_call_ids)` | Transfer the original processes for eligible calls in the current turn. Each call gets a status and a task ID when available. Manual handoff works with automatic handoff disabled. At capacity the call stays in the foreground. |
+| `await cancel_background_task(task_id)` | Stop one job and wait for cleanup. Returns `cancelled`, `already_terminal`, or `not_found`. A successful cancellation is included in the next model request for this interaction without triggering a request of its own. |
+| `remove_background_task(task_id)` | Return `True` if the specified finished record was removed from this interaction, otherwise `False`. Running processes and pending model notifications are unaffected. |
+| `has_background_work()` | Check whether a detached job or pending notification still needs this interaction. Returns `False` if only cancellation notices remain. |
+
+Handoff preserves the original execution deadline. The runtime retains bounded terminal records and output excerpts. Verify ownership and redact commands, errors, and output before displaying them.
 
 ### method add_rail
 

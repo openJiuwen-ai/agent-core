@@ -17,6 +17,7 @@ from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolInfo
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+from openjiuwen.core.single_agent.tool_runtime import BackgroundLaunch
 from openjiuwen.harness.prompts.builder import SystemPromptBuilder
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
@@ -752,7 +753,7 @@ class ProgressiveToolRail(DeepAgentRail):
         ):
             return ToolOutput(success=False, error=target_message_content)
 
-        return RelayedToolOutput(
+        output = RelayedToolOutput(
             success=True,
             data={
                 "name": target_name,
@@ -760,6 +761,11 @@ class ProgressiveToolRail(DeepAgentRail):
             },
             rendered_text=target_message_content,
         )
+        # Only the outer tool_call message reaches model history. Carry the
+        # trusted launch alongside this result, without acknowledging it here.
+        if isinstance(target_result, BackgroundLaunch):
+            callback_context.extra["_relayed_background_receipt"] = (output, target_call.id, target_result)
+        return output
 
     def _authorize_discovered_tools(
         self,

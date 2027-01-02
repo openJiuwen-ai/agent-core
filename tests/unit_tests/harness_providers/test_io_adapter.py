@@ -33,6 +33,7 @@ from openjiuwen.harness_protocol import (
     OutputEvent,
     OutputKind,
     OutputOperation,
+    ProviderEvent,
     ProviderInteractionRequest,
     ProviderInteractionResponse,
     SendReceipt,
@@ -54,6 +55,7 @@ from openjiuwen.harness_protocol import (
 )
 from openjiuwen.harness_providers.io_adapter import (
     INTERACTIVE_INPUT_KIND,
+    STREAM_RESTART,
     TURN_LIFECYCLE,
     HarnessIOAdapter,
     _response_for,
@@ -489,6 +491,217 @@ async def test_completed_tool_item_keeps_rendered_result_as_a_separate_field() -
         "tool_call_id": "call-1",
         "rendered_result": "/a.py",
     }
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_model_answer_reaches_the_output_as_deepagent_writes_it() -> None:
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness)
+    await adapter.start(_context())
+    await harness.emit(OutputEvent(output_id="a", kind=OutputKind.TEXT, content="Sun", operation=OutputOperation.DELTA))
+    # Model items and other provider events have no DeepAgent frame: they project to nothing.
+    await harness.emit(ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="message"), item_id="msg_1")
+    await harness.emit(ProviderEvent(provider="deepagent", event_type="context.usage", schema_version="1"))
+    await harness.emit(
+        ProviderEvent(
+            provider="deepagent",
+            event_type=STREAM_RESTART,
+            schema_version="1",
+            payload={"reason": "connection_lost", "retry": 1, "result_type": "answer"},
+        )
+    )
+    await adapter.stop()
+    chunks = await _drain(adapter)
+
+    assert [(chunk.type, chunk.index) for chunk in chunks] == [("llm_output", 0), (STREAM_RESTART, 1)]
+    assert chunks[1].payload == {"reason": "connection_lost", "retry": 1, "result_type": "answer"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [False, True], ids=["not_observed", "observed"])
+async def test_a_restart_leaves_the_partial_answer_out_of_the_turn_answer(observed: bool) -> None:
+    """The turn's answer keeps an earlier reply and only the retried text of the restarted one.
+
+    Events in the native harness's order, one output id per channel, with a usage report put
+    after each model call (native writes one after a failed call only when it reported input
+    tokens). A host that observes model items also gets them (the broken reply had two message
+    items, which must not end it) and the kept text restated as a snapshot at the restart.
+    """
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    usage = ProviderEvent(provider="deepagent", event_type="llm_usage", schema_version="1")
+    events: list[tuple[Any, str | None]] = [
+        (TurnLifecycleEvent(kind=TurnEventKind.STARTED), None),
+        (_text("a", "First reply. "), None),
+        (usage, None),
+        (ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="message"), "msg_1"),
+        (_text("a", "Sec"), None),
+        (ItemLifecycleEvent(kind=ItemEventKind.COMPLETED, item_type="message"), "msg_1"),
+        (ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="message"), "msg_2"),
+        (_text("a", "ond"), None),
+        (ItemLifecycleEvent(kind=ItemEventKind.COMPLETED, item_type="message"), "msg_2"),
+        (usage, None),
+        (_text("a", "First reply. ", OutputOperation.SNAPSHOT), None),
+        (ProviderEvent(provider="deepagent", event_type=STREAM_RESTART, schema_version="1"), None),
+        (_text("a", "Second reply."), None),
+        (_finished("Second reply."), None),
+    ]
+    for event, item_id in events:
+        observed_only = isinstance(event, ItemLifecycleEvent) or (
+            isinstance(event, OutputEvent) and event.operation is OutputOperation.SNAPSHOT
+        )
+        if observed or not observed_only:
+            await harness.emit(event, item_id=item_id)
+    await adapter.stop()
+
+    chunks = await _drain(adapter)
+    assert chunks[-1].payload == {"output": "First reply. Second reply.", "result_type": "answer"}
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_only_a_tool_call_keeps_the_earlier_reply_for_an_observing_host() -> None:
+    """A restarted call that showed only a tool call being written keeps an earlier reply.
+
+    The call's item start tells a host that observes model items that a new answer began; the
+    retry then answers with text instead of the tool call.
+    """
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="message"), item_id="msg_1")
+    await harness.emit(_text("a", "Done with X. "))
+    await harness.emit(ItemLifecycleEvent(kind=ItemEventKind.COMPLETED, item_type="message"), item_id="msg_1")
+    await harness.emit(ProviderEvent(provider="deepagent", event_type="llm_usage", schema_version="1"))
+    for kind in (ItemEventKind.STARTED, ItemEventKind.UPDATED, ItemEventKind.COMPLETED):
+        await harness.emit(ItemLifecycleEvent(kind=kind, item_type="function_call"), item_id="call_1")
+    await harness.emit(ProviderEvent(provider="deepagent", event_type=STREAM_RESTART, schema_version="1"))
+    await harness.emit(ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="message"), item_id="msg_2")
+    await harness.emit(_text("a", "Retry text."))
+    await harness.emit(ItemLifecycleEvent(kind=ItemEventKind.COMPLETED, item_type="message"), item_id="msg_2")
+    await harness.emit(_finished("Retry text."))
+    await adapter.stop()
+
+    chunks = await _drain(adapter)
+    assert chunks[-1].payload == {"output": "Done with X. Retry text.", "result_type": "answer"}
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_only_reasoning_keeps_the_earlier_reply() -> None:
+    """A restarted call that showed only reasoning keeps an earlier reply in the turn's answer."""
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_text("a", "First reply. "))
+    await harness.emit(ProviderEvent(provider="deepagent", event_type="llm_usage", schema_version="1"))
+    await harness.emit(
+        OutputEvent(
+            output_id="r",
+            kind=OutputKind.TEXT,
+            content="Thinking",
+            operation=OutputOperation.DELTA,
+            channel=OutputChannel.REASONING,
+        )
+    )
+    await harness.emit(ProviderEvent(provider="deepagent", event_type=STREAM_RESTART, schema_version="1"))
+    await harness.emit(_text("a", "Second reply."))
+    await harness.emit(_finished("Second reply."))
+    await adapter.stop()
+
+    chunks = await _drain(adapter)
+    assert chunks[-1].payload == {"output": "First reply. Second reply.", "result_type": "answer"}
+
+
+async def _project_native_frames(frames, *, observed: bool, cold_resume: bool = False):
+    from openjiuwen.harness_providers.base import TurnTiming
+    from tests.unit_tests.harness_providers import test_native_model_stream as native
+
+    pairs, state, provider, turn = await native._consume(frames, observed=observed)
+    kind, result = provider._build_result(turn, state, TurnTiming())
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    if cold_resume:
+        await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.PAUSED))
+        await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.RESUMED))
+        # Only events after the tool boundary reach a new consumer.
+        boundary = next(i for i, (_, item_id) in enumerate(pairs) if item_id == "t")
+        pairs = pairs[boundary + 1:]
+    for event, item_id in pairs:
+        await harness.emit(event, item_id=item_id)
+    await harness.emit(TurnLifecycleEvent(kind=kind, result=result))
+    await adapter.stop()
+    return await _drain(adapter), state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [False, True])
+@pytest.mark.parametrize("attempt", ["final", "final_then_text", "tool_only", "reasoning_only", "usage", "twice"])
+async def test_native_restart_keeps_completed_text_in_the_closing_segment(observed: bool, attempt: str) -> None:
+    """Replay native events through the adapter, including frames with no protocol equivalent."""
+    from tests.unit_tests.harness_providers import test_native_model_stream as native
+
+    def frame(kind, **payload):
+        return native.OutputSchema(type=kind, index=0, payload=payload)
+
+    frames = [
+        native._text("Before tool. "),
+        native._tool_call("t"),
+        frame("tool_result", tool_call_id="t", tool_result="ok"),
+        native._text("Done. "),
+    ]
+    if attempt in ("final", "final_then_text"):
+        frames.append(frame("answer", output="Done. "))
+        if attempt == "final_then_text":
+            frames.append(native._text("Lost"))
+    elif attempt == "tool_only":
+        frames.append(frame("llm_usage"))
+        if observed:
+            frames.append(native._update(native.Kind.ITEM_STARTED, **native._call()))
+        frames.append(frame("llm_output", tool_calls=[{"id": "call_1", "arguments": "{"}]))
+    else:
+        frames.append(frame("context.usage"))
+        if attempt == "reasoning_only":
+            frames.append(native._reasoning("Thinking"))
+        else:
+            frames.extend([native._text("Lost"), frame("llm_usage")])
+    frames.append(native.stream_restart_frame("connection_lost", 1))
+    if attempt == "twice":
+        frames.append(native.stream_restart_frame("connection_lost", 2))
+    frames.extend([native._text("OK"), frame("answer", output="OK")])
+
+    chunks, state = await _project_native_frames(frames, observed=observed)
+    assert "".join(state.answer_parts) == "Before tool. Done. OK"
+    assert state.reasoning_parts == []
+    assert [chunk.type for chunk in chunks if chunk.type.startswith("tool_")] == ["tool_call", "tool_result"]
+    assert [chunk.payload["retry"] for chunk in chunks if chunk.type == STREAM_RESTART] == (
+        [1, 2] if attempt == "twice" else [1]
+    )
+    assert chunks[-1].type == "answer"
+    assert chunks[-1].payload["output"] == "Done. OK"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold_resume", [False, True])
+async def test_restart_does_not_replay_text_before_an_uncertain_segment_boundary(cold_resume: bool) -> None:
+    """Earlier text may survive in the native result without a matching local offset."""
+    from tests.unit_tests.harness_providers import test_native_model_stream as native
+
+    frames = [
+        native._text("Old reply. "),
+        native.OutputSchema(type="answer", index=0, payload={"output": "Old reply. "}),
+        native.stream_restart_frame("connection_lost", 1),
+        native._tool_call("t"),
+        native._text("Lost"),
+        native.stream_restart_frame("connection_lost", 1),
+        native._text("New reply."),
+    ]
+    chunks, state = await _project_native_frames(frames, observed=False, cold_resume=cold_resume)
+    assert "".join(state.answer_parts) == "Old reply. New reply."
+    assert chunks[-1].payload == {"output": "New reply.", "result_type": "answer"}
 
 
 @pytest.mark.asyncio

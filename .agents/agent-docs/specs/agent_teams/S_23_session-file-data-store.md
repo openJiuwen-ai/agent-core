@@ -21,7 +21,7 @@ author_email: xiajing22@huawei.com
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/team_workspace/session_file_store.py`、`openjiuwen/agent_teams/paths.py`（`team_session_dir`）、`openjiuwen/agent_teams/tools/database/message_dao.py`、`openjiuwen/agent_teams/tools/database/task_dao.py`、`openjiuwen/agent_teams/runtime/manager.py` |
 | 最近一次修订日期 | 2026-08-19 |
-| 关联 feature | `features/F_81_session-file-data-store.md` |
+| 关联 feature | [F_81_session-file-data-store](../../feature-impl/F_20260813_session-file-data-store.md) |
 
 ## 范围 / 边界
 

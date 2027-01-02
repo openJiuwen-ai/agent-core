@@ -19,10 +19,22 @@ if TYPE_CHECKING:
     from openjiuwen.core.session.checkpointer.step_storage import StepResume
 
 
+def _escape_id_part(part: str) -> str:
+    """Percent-encode ':' so one id can never be read as two parts."""
+    return part.replace("%", "%25").replace(":", "%3A")
+
+
 class Checkpointer(ABC):
     @staticmethod
     def get_thread_id(session: BaseSession) -> str:
-        return ":".join([session.session_id(), session.workflow_id()])
+        """Return ``session_id:workflow_id`` with ``:`` and ``%`` encoded per part.
+
+        Without the encoding, a session id such as ``tenant:42`` combined with
+        workflow ``wf`` yields the same string as session ``tenant`` with
+        workflow ``42:wf``. Ids that contain neither character keep the plain
+        format.
+        """
+        return f"{_escape_id_part(session.session_id())}:{_escape_id_part(session.workflow_id())}"
 
     async def validate_interactive_resume(
         self,

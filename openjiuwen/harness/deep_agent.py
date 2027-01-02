@@ -9,7 +9,9 @@ import os
 import uuid
 import warnings
 from collections.abc import Iterator, Mapping
-from contextlib import AbstractAsyncContextManager, ExitStack, aclosing, contextmanager, suppress
+from contextlib import (
+    AbstractAsyncContextManager, AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager, suppress,
+)
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -127,7 +129,9 @@ from openjiuwen.harness.schema.config import (
     DeepAgentConfig,
     resolve_inner_react_max_iterations,
 )
-from openjiuwen.core.single_agent.tool_runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.single_agent.tool_runtime import (
+    CancelResult, TaskSnapshot, TaskStateCallback, ToolRuntime, ToolTaskCompleted,
+)
 from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
@@ -153,6 +157,7 @@ from openjiuwen.harness.schema.stop_condition import (
 )
 from openjiuwen.harness.security.factory import build_permission_interrupt_rail
 from openjiuwen.harness.security.permission_key import DEFAULT_KEY
+from openjiuwen.harness.stream_restart import AnswerStart
 from openjiuwen.harness.subagent_type import (
     canonical_subagent_key,
     normalize_subagent_type,
@@ -383,6 +388,7 @@ class DeepAgent(BaseAgent):
         extension_bus: "ExtensionEventBusProtocol | None" = None,
     ):
         self._deep_config: Optional[DeepAgentConfig] = None
+        self.inherit_subagent_execution_environment = False
         self._react_agent: Optional[ReActAgent] = None
         self._pending_rails: List[AgentRail] = []
         self._pending_tool_registrations: List[Tool] = []
@@ -397,6 +403,8 @@ class DeepAgent(BaseAgent):
         self._initialized = False
         self.system_prompt_builder: Optional[SystemPromptBuilder] = None
         self._invoke_active: bool = False
+        self._invocations: set[object] = set()
+        self._paused_stream: tuple[asyncio.Task, AsyncExitStack] | None = None
         self._stream_process_task: Optional[asyncio.Task] = None
         self._auto_invoke_scheduled: bool = False
         self._bound_session_id: Optional[str] = None
@@ -410,6 +418,9 @@ class DeepAgent(BaseAgent):
         self._extension_bus = extension_bus
         self._defer_event_tool_registration = False
         self._event_initialized_rails: set[int] = set()
+        self._rail_registration_ever_applied: bool = False
+        self._rail_registration_applied: bool = False
+        self._extension_rail_ids: set[int] = set()
         self.prompt_attachment_manager: PromptAttachmentManager = PromptAttachmentManager(
             event_bus=extension_bus,
         )
@@ -530,6 +541,7 @@ class DeepAgent(BaseAgent):
         finally:
             self._defer_event_tool_registration = False
 
+        self._rail_registration_applied = False
         self._initialized = False
         return self
 
@@ -873,6 +885,8 @@ class DeepAgent(BaseAgent):
         _bind_inner_react_max_iterations(new_react_config, config.max_iterations)
         new_react_config.on_max_iterations = config.on_max_iterations
         new_react_config.max_iterations_hard_limit = config.max_iterations_hard_limit
+        new_react_config.stream_model_events = config.stream_model_events
+        new_react_config.interrupt_stream_on_steer = config.interrupt_stream_on_steer
         if config.context_engine_config is not None:
             new_react_config.context_engine_config = config.context_engine_config
         if config.kv_cache_affinity_config is not None:
@@ -1434,6 +1448,8 @@ class DeepAgent(BaseAgent):
 
     def _build_online_training_rail_from_env(self) -> AgentRail | None:
         """Build the env-selected online training Rail without duplicating existing rails."""
+        if os.getenv("USE_RL_ONLINE_RAIL", "").strip().lower() not in {"1", "true", "yes", "on"}:
+            return None
 
         try:
             from openjiuwen.agent_evolving.agent_rl.online.core.rail_factory import (
@@ -1756,6 +1772,8 @@ class DeepAgent(BaseAgent):
         _bind_inner_react_max_iterations(react_config, cfg.max_iterations)
         react_config.on_max_iterations = cfg.on_max_iterations
         react_config.max_iterations_hard_limit = cfg.max_iterations_hard_limit
+        react_config.stream_model_events = cfg.stream_model_events
+        react_config.interrupt_stream_on_steer = cfg.interrupt_stream_on_steer
         if cfg.context_engine_config is not None:
             react_config.context_engine_config = cfg.context_engine_config
         if cfg.kv_cache_affinity_config is not None:
@@ -1969,6 +1987,8 @@ class DeepAgent(BaseAgent):
                 await self.unregister_rail(stale_rail)
         self._stale_rails.clear()
 
+        extension_rail_ids = await self._apply_rail_registration_event()
+
         moa_integration = None
         if self._deep_config.moa is not None:
             from openjiuwen.harness.moa.integration import MoAIntegration
@@ -1993,31 +2013,43 @@ class DeepAgent(BaseAgent):
             )
             for rail_inst in initialized_rails:
                 initializing_rail = rail_inst
-                if isinstance(rail_inst, TaskCompletionRail):
-                    self._task_completion_rail = rail_inst
-                    self._bind_live_goal_manager(rail_inst)
-                if isinstance(rail_inst, DeepAgentRail):
-                    rail_inst.set_sys_operation(self._deep_config.sys_operation)
-                    rail_inst.set_workspace(self._deep_config.workspace)
-                if id(rail_inst) in self._event_initialized_rails:
-                    rail_init_timings.append((type(rail_inst).__name__, 0.0))
-                else:
-                    queue_size = len(self._pending_tool_registrations)
-                    rail_init_timings.append(
-                        (type(rail_inst).__name__, init_rail(rail_inst, self))
+                is_extension_rail = id(rail_inst) in extension_rail_ids
+                try:
+                    if isinstance(rail_inst, TaskCompletionRail):
+                        self._task_completion_rail = rail_inst
+                        self._bind_live_goal_manager(rail_inst)
+                    if isinstance(rail_inst, DeepAgentRail):
+                        rail_inst.set_sys_operation(self._deep_config.sys_operation)
+                        rail_inst.set_workspace(self._deep_config.workspace)
+                    if id(rail_inst) in self._event_initialized_rails:
+                        rail_init_timings.append((type(rail_inst).__name__, 0.0))
+                    else:
+                        queue_size = len(self._pending_tool_registrations)
+                        rail_init_timings.append(
+                            (type(rail_inst).__name__, init_rail(rail_inst, self))
+                        )
+                        if len(self._pending_tool_registrations) > queue_size:
+                            self._event_initialized_rails.add(id(rail_inst))
+                    # A higher-priority rail may contribute tools needed by later
+                    # rails. Keep event-mode ordering identical to legacy init order.
+                    await self._flush_tool_registrations()
+                    already_mounted = (
+                        isinstance(rail_inst, TaskCompletionRail)
+                        and any(active is rail_inst for active in self._registered_rails)
                     )
-                    if len(self._pending_tool_registrations) > queue_size:
-                        self._event_initialized_rails.add(id(rail_inst))
-                # A higher-priority rail may contribute tools needed by later
-                # rails. Keep event-mode ordering identical to legacy init order.
-                await self._flush_tool_registrations()
-                already_mounted = (
-                    isinstance(rail_inst, TaskCompletionRail)
-                    and any(active is rail_inst for active in self._registered_rails)
-                )
-                if not already_mounted:
-                    await self._register_rail_selective(rail_inst)
-                initializing_rail = None
+                    if not already_mounted:
+                        await self._register_rail_selective(rail_inst)
+                except Exception as exc:
+                    if not is_extension_rail:
+                        raise
+                    logger.error(
+                        "[rail.register] extension rail %s init failed; isolating and cleaning up: %s",
+                        type(rail_inst).__name__,
+                        exc,
+                    )
+                    await self._cleanup_failed_extension_rail(rail_inst)
+                finally:
+                    initializing_rail = None
             if moa_integration is not None:
                 await moa_integration.finalize(initialized_rails)
         except BaseException:
@@ -2043,6 +2075,8 @@ class DeepAgent(BaseAgent):
                 await rail_inst.finalize_startup_async(self)
         log_rail_init_breakdown(rail_init_timings)
         self._pending_rails.clear()
+        self._rail_registration_applied = False
+        self._extension_rail_ids.clear()
         self._sync_prompt_builder_references()
         self._initialized = True
 
@@ -2068,6 +2102,182 @@ class DeepAgent(BaseAgent):
                     and config.auto_create_workspace
             )
         return False
+
+    def _should_apply_rail_registration_event(self) -> bool:
+        """Return whether ``rail.register`` should run for the current pending batch."""
+        if self._deep_config is None or self._extension_bus is None:
+            return False
+        return (
+            self._deep_config.rail_registration_mode == "event"
+            and bool(self._pending_rails)
+        )
+
+    async def _apply_rail_registration_event(
+        self,
+        *,
+        phase: Literal["init", "reload"] | None = None,
+    ) -> set[int]:
+        """Trigger ``rail.register`` once per pending batch and enforce fail-open invariants."""
+        if not self._should_apply_rail_registration_event():
+            return set()
+        if self._rail_registration_applied:
+            return set(self._extension_rail_ids)
+
+        from openjiuwen.core.events.builtins.event_types.rail_register import (
+            RAIL_REGISTER,
+            RailRegisterInput,
+            RailRegisterOutput,
+            RailRegisterTriggerContext,
+            build_rail_entries,
+            capture_rail_backup,
+            restore_rail_backup,
+            unwrap_protected_rail_entries,
+            validate_rail_entries,
+            wrap_protected_rail_entries,
+        )
+
+        original = build_rail_entries(self._pending_rails, protected=True)
+        backups = tuple(capture_rail_backup(entry.rail) for entry in original if entry.protected)
+        exposed_rails, proxy_map = wrap_protected_rail_entries(original)
+        original_ids = {id(entry.rail) for entry in original}
+        meta = dict(self._deep_config.rail_registration_meta or {})
+        profile = str(meta.get("profile") or "work")
+        mode = str(meta.get("mode") or profile)
+        role = str(meta.get("role") or "")
+        effective_phase: Literal["init", "reload"] = (
+            phase
+            if phase is not None
+            else ("init" if not self._rail_registration_ever_applied else "reload")
+        )
+
+        self._rail_registration_ever_applied = True
+        self._rail_registration_applied = True
+
+        event = Event(
+            RAIL_REGISTER,
+            RailRegisterInput(
+                rails=exposed_rails,
+                phase=effective_phase,
+                profile=profile,
+                mode=mode,
+                role=role,
+            ),
+        )
+        trigger_context = RailRegisterTriggerContext(
+            agent=self,
+            original_rails=original,
+            session_id=self._bound_session_id,
+            protected_proxy_map=proxy_map,
+        )
+
+        try:
+            result = await self._extension_bus.trigger(
+                event,
+                trigger_context=trigger_context,
+            )
+        except asyncio.CancelledError:
+            for backup in backups:
+                restore_rail_backup(backup)
+            raise
+        except Exception as exc:
+            for backup in backups:
+                restore_rail_backup(backup)
+            logger.warning(
+                "[rail.register] trigger failed; falling back to original rails: %s",
+                exc,
+            )
+            return set()
+
+        if not isinstance(result, RailRegisterOutput):
+            for backup in backups:
+                restore_rail_backup(backup)
+            logger.warning(
+                "[rail.register] invalid output type %s; falling back to original rails",
+                type(result).__name__,
+            )
+            return set()
+
+        unwrapped_rails = unwrap_protected_rail_entries(result.rails, proxy_map)
+        ok, validated, reason = validate_rail_entries(original, unwrapped_rails)
+        if not ok:
+            for backup in backups:
+                restore_rail_backup(backup)
+            logger.warning(
+                "[rail.register] post-validation failed (%s); falling back to original rails",
+                reason,
+            )
+            return set()
+
+        self._pending_rails = [entry.rail for entry in validated]
+        added_ids = {id(entry.rail) for entry in validated if id(entry.rail) not in original_ids}
+        self._extension_rail_ids.update(added_ids)
+        return added_ids
+
+    async def _cleanup_failed_extension_rail(self, rail_inst: AgentRail) -> None:
+        """Best-effort cleanup for an extension-contributed rail whose init failed."""
+        try:
+            await self.unregister_rail(rail_inst)
+        except Exception as cleanup_exc:
+            logger.warning(
+                "[rail.register] cleanup via unregister_rail failed for %s: %s",
+                type(rail_inst).__name__,
+                cleanup_exc,
+            )
+            try:
+                rail_inst.uninit(self)
+            except Exception as uninit_exc:
+                logger.warning(
+                    "[rail.register] fallback uninit failed for %s: %s",
+                    type(rail_inst).__name__,
+                    uninit_exc,
+                )
+        finally:
+            self._extension_rail_ids.discard(id(rail_inst))
+
+    async def apply_pending_rails_for_reload(self) -> set[int]:
+        """Trigger ``rail.register`` for reload and initialize newly added extension rails.
+
+        Existing host rails queued by ``configure()`` stay in ``_pending_rails``
+        so callers that live-mount only selected rails (for example persistent
+        interaction loops that do not re-run ``ensure_initialized()``) keep
+        their existing lifecycle untouched while extension rails still activate
+        immediately and ``ensure_initialized()`` will not trigger a second event
+        for the same batch.
+        """
+        added_ids = await self._apply_rail_registration_event(phase="reload")
+        if not added_ids:
+            return set()
+
+        added_rails = sorted(
+            [rail for rail in self._pending_rails if id(rail) in added_ids],
+            key=lambda r: r.priority,
+            reverse=True,
+        )
+        for rail_inst in added_rails:
+            try:
+                if isinstance(rail_inst, DeepAgentRail) and self._deep_config is not None:
+                    rail_inst.set_sys_operation(self._deep_config.sys_operation)
+                    rail_inst.set_workspace(self._deep_config.workspace)
+                if id(rail_inst) not in self._event_initialized_rails:
+                    queue_size = len(self._pending_tool_registrations)
+                    init_rail(rail_inst, self)
+                    if len(self._pending_tool_registrations) > queue_size:
+                        self._event_initialized_rails.add(id(rail_inst))
+                await self._flush_tool_registrations()
+                await self._register_rail_selective(rail_inst)
+            except Exception as exc:
+                logger.error(
+                    "[rail.register] extension rail %s init failed on reload; isolating and cleaning up: %s",
+                    type(rail_inst).__name__,
+                    exc,
+                )
+                await self._cleanup_failed_extension_rail(rail_inst)
+            finally:
+                self._pending_rails = [
+                    queued for queued in self._pending_rails if queued is not rail_inst
+                ]
+                self._extension_rail_ids.discard(id(rail_inst))
+        return added_ids
 
     async def ensure_initialized(self) -> None:
         """Perform lazy initialization. For testing only."""
@@ -2130,6 +2340,18 @@ class DeepAgent(BaseAgent):
             # Test mocks may return bare object(); real DeepAgent always accepts it.
             pass
         return subagent
+
+    def bind_subagent_execution_environment(self, child: "DeepAgent") -> None:
+        """Share the live tool environment resolver with a newly created, dedicated child."""
+        if not self.inherit_subagent_execution_environment:
+            return
+        resolver = self.ability_manager.execution_environment_resolver
+        if resolver is not None and child.ability_manager.execution_environment_resolver is None:
+            child.ability_manager.execution_environment_resolver = resolver
+
+    def _finalize_new_subagent(self, child: "DeepAgent") -> "DeepAgent":
+        self.bind_subagent_execution_environment(child)
+        return self._bind_inherited_artifact_root(child)
 
     def create_subagent(
         self,
@@ -2312,7 +2534,7 @@ class DeepAgent(BaseAgent):
                     )
                 if browser_capabilities is not None:
                     factory_kwargs["browser_capabilities"] = list(browser_capabilities)
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_browser_agent(
                         **browser_create_kwargs,
                         **factory_kwargs,
@@ -2323,7 +2545,7 @@ class DeepAgent(BaseAgent):
                     create_code_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_code_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2334,7 +2556,7 @@ class DeepAgent(BaseAgent):
                     create_research_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_research_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2345,7 +2567,7 @@ class DeepAgent(BaseAgent):
                     create_mobile_gui_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_mobile_gui_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2356,7 +2578,7 @@ class DeepAgent(BaseAgent):
                     create_cua_agent,
                 )
 
-                return self._bind_inherited_artifact_root(
+                return self._finalize_new_subagent(
                     create_cua_agent(
                         **create_kwargs,
                         **dict(spec.factory_kwargs or {}),
@@ -2370,7 +2592,7 @@ class DeepAgent(BaseAgent):
 
         from openjiuwen.harness.factory import create_deep_agent
 
-        return self._bind_inherited_artifact_root(
+        return self._finalize_new_subagent(
             create_deep_agent(**create_kwargs, **dict(spec.factory_kwargs or {}))
         )
 
@@ -2576,13 +2798,19 @@ class DeepAgent(BaseAgent):
         return isinstance(invoke_inputs.query, InteractiveInput)
 
     @staticmethod
-    def _result_from_stream_chunk(chunk: Any, output_parts: List[str]) -> Optional[Dict[str, Any]]:
-        """Build an invoke-style result from emitted stream chunks."""
+    def _result_from_stream_chunk(
+        chunk: Any, output_parts: List[str], answer_start: AnswerStart,
+    ) -> Optional[Dict[str, Any]]:
+        """Build an invoke-style result from emitted stream chunks.
+
+        ``answer_start`` drops the text of a model answer that restarts from ``output_parts``.
+        """
         chunk_type = getattr(chunk, "type", None)
         payload = getattr(chunk, "payload", None)
         if isinstance(chunk, dict):
             chunk_type = chunk.get("type", chunk_type)
             payload = chunk.get("payload", payload)
+        answer_start.see(chunk_type, output_parts)
 
         if not isinstance(payload, dict):
             return None
@@ -4350,12 +4578,40 @@ class DeepAgent(BaseAgent):
                     logger.warning("Invocation log capture unavailable: %s", type(exc).__name__)
             yield scope
 
+    @asynccontextmanager
+    async def _invocation_guard(self, *, resume_consumer: bool = False) -> AsyncIterator[None]:
+        exclusive = self._deep_config is not None and self._deep_config.enable_task_loop
+        paused = self._paused_stream
+        can_resume = exclusive and resume_consumer
+        if can_resume and paused is not None and paused[0] is asyncio.current_task():
+            # A break leaves the generator suspended. Transfer its cleanup before
+            # awaiting so a late async-generator finalizer cannot release us.
+            self._paused_stream = None
+            await paused[1].pop_all().aclose()
+        if exclusive and self._invoke_active:
+            raise build_error(
+                StatusCode.DEEPAGENT_RUNTIME_ERROR,
+                error_msg="A DeepAgent invocation is already active. Wait for it to finish or use another instance.",
+            )
+        token = object()
+        self._invocations.add(token)
+        self._invoke_active = True
+        try:
+            yield
+        finally:
+            self._invocations.remove(token)
+            self._invoke_active = bool(self._invocations)
+
     async def invoke(
         self,
         inputs: Any,
         session: Optional[Session] = None,
     ) -> Dict[str, Any]:
         """Execute DeepAgent in single-round or task-loop mode."""
+        async with self._invocation_guard(resume_consumer=True):
+            return await self._invoke_with_context(inputs, session)
+
+    async def _invoke_with_context(self, inputs: Any, session: Session | None) -> dict[str, Any]:
         await self._ensure_initialized()
 
         if self._react_agent is None:
@@ -4389,7 +4645,6 @@ class DeepAgent(BaseAgent):
             )
             proposal_succeeded = False
 
-            self._invoke_active = True
             try:
                 result: Dict[str, Any]
                 async with ctx.lifecycle(
@@ -4425,7 +4680,6 @@ class DeepAgent(BaseAgent):
                         proposal_binding.identity, result=invoke_inputs.result, succeeded=proposal_succeeded,
                     )
                     proposal_owner.reset(proposal_tokens)
-                self._invoke_active = False
                 if owns_session and session is not None:
                     await session.post_run()
 
@@ -4436,10 +4690,26 @@ class DeepAgent(BaseAgent):
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
         """Yield subscribed channels while the turn lifecycle consumes the complete stream."""
-        async with aclosing(self._stream_with_context(inputs, session)) as chunks:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(self._invocation_guard(resume_consumer=True))
+            chunks = await stack.enter_async_context(aclosing(self._stream_with_context(inputs, session)))
             async for mode, chunk in chunks:
-                if stream_modes is None or mode in stream_modes:
+                if stream_modes is not None and mode not in stream_modes:
+                    continue
+                consumer = asyncio.current_task()
+                if consumer is None or self._deep_config is None or not self._deep_config.enable_task_loop:
                     yield chunk
+                    continue
+                paused = (consumer, stack)
+                self._paused_stream = paused
+                try:
+                    yield chunk
+                    if self._paused_stream is not paused:
+                        # The consumer already closed this stream by starting another call.
+                        return
+                finally:
+                    if self._paused_stream is paused:
+                        self._paused_stream = None
 
     async def _stream_with_context(
         self,
@@ -4481,10 +4751,10 @@ class DeepAgent(BaseAgent):
             )
             proposal_succeeded = False
 
-            self._invoke_active = True
             try:
                 stream_result: Optional[Dict[str, Any]] = None
                 stream_output_parts: List[str] = []
+                stream_answer_start = AnswerStart()
                 terminal_chunk = None
                 interrupted = False
                 async with ctx.lifecycle(
@@ -4513,7 +4783,9 @@ class DeepAgent(BaseAgent):
                             if mode in (BaseStreamMode.TRACE, BaseStreamMode.CUSTOM):
                                 yield mode, chunk
                                 continue
-                            chunk_result = self._result_from_stream_chunk(chunk, stream_output_parts)
+                            chunk_result = self._result_from_stream_chunk(
+                                chunk, stream_output_parts, stream_answer_start,
+                            )
                             if chunk_result is not None:
                                 stream_result = chunk_result
                                 terminal_chunk = chunk
@@ -4560,7 +4832,6 @@ class DeepAgent(BaseAgent):
                         proposal_binding.identity, result=proposal_result, succeeded=proposal_succeeded,
                     )
                     proposal_owner.reset(proposal_tokens)
-                self._invoke_active = False
                 if owns_session and session is not None:
                     await session.post_run()
 
@@ -4790,6 +5061,15 @@ class DeepAgent(BaseAgent):
         session: Session,
     ) -> RoundOutcome:
         """Execute one interaction work item and optionally propose follow-up work."""
+        async with self._invocation_guard():
+            return await self._run_interaction_round(work, task_id, session)
+
+    async def _run_interaction_round(
+        self,
+        work: RoundWorkItem,
+        task_id: str,
+        session: Session,
+    ) -> RoundOutcome:
         # Passive work bypasses invoke()/stream(), so materialize pending rails
         # before its first BEFORE_INVOKE callback, too.
         await self._ensure_initialized()
@@ -4804,7 +5084,6 @@ class DeepAgent(BaseAgent):
         next_work = None
         waiting_for_input: bool | None = None
         binding_new_turn = False
-        self._invoke_active = True
         try:
             coordinator, controller = await self.prepare_interaction_task_loop(session)
             if work.reset_loop:
@@ -4897,6 +5176,15 @@ class DeepAgent(BaseAgent):
                     )
                 )
 
+            if is_resume_input and result.get("result_type") != "interrupt":
+                next_work = self._build_resume_follow_up_work(
+                    work=work,
+                    result=result,
+                    session=session,
+                    coordinator=coordinator,
+                    controller=controller,
+                )
+
             self.save_state(session)
             self.clear_state(session)
             proposal_succeeded = True
@@ -4915,7 +5203,6 @@ class DeepAgent(BaseAgent):
                     succeeded=proposal_succeeded, continuing=next_work is not None,
                 )
                 proposal_owner.reset(proposal_tokens)
-            self._invoke_active = False
 
     def _build_interaction_next_work(
         self,
@@ -4964,6 +5251,48 @@ class DeepAgent(BaseAgent):
                 self._moa_scope_owner.inherit_work(work, next_work)
             return next_work
         return None
+
+    def _build_resume_follow_up_work(
+        self,
+        *,
+        work: RoundWorkItem,
+        result: Dict[str, Any],
+        session: Session,
+        coordinator: Any,
+        controller: Any,
+    ) -> Optional[RoundWorkItem]:
+        """Consume follow-ups (e.g. evolution self-check) enqueued after a resumed round completes."""
+        pending_follow_ups = controller.drain_follow_up()
+        if not pending_follow_ups:
+            return None
+        coordinator.increment_iteration()
+        coordinator.set_last_result(result)
+        state = self.load_state(session)
+        state.stop_condition_state = coordinator.get_state()
+        state.pending_follow_ups.extend(pending_follow_ups)
+        self.save_state(session, state)
+
+        if result.get("result_type") == "interrupt" or work.kind == "goal":
+            return None
+        if coordinator.is_aborted or not coordinator.should_continue():
+            return None
+
+        state = self.load_state(session)
+        if not state.pending_follow_ups:
+            return None
+        query = state.pending_follow_ups.pop(0)
+        self.save_state(session, state)
+        inputs = copy.deepcopy(work.inputs)
+        inputs["query"] = query
+        next_work = RoundWorkItem.user(
+            request_id=work.request_id,
+            inputs=inputs,
+            is_follow_up=True,
+            reset_loop=False,
+        )
+        if self._moa_scope_owner is not None:
+            self._moa_scope_owner.inherit_work(work, next_work)
+        return next_work
 
     @property
     def phase(self) -> InteractionPhase:
@@ -5090,6 +5419,45 @@ class DeepAgent(BaseAgent):
                 get_agent_runtime().unbind(sid, self)
                 raise
 
+    def set_background_task_state_callback(
+        self, callback: TaskStateCallback | None, *, allow_manual: bool = False,
+    ) -> None:
+        """Observe shell state separately from model notices on a started interaction."""
+        if self._background_notices is not None:
+            self._background_notices.runtime.set_task_state_callback(callback, allow_manual=allow_manual)
+
+    def has_background_work(self) -> bool:
+        """Keep an idle host alive while a detached command or its notification is pending."""
+        notices = self._background_notices
+        return notices is not None and (notices.has_pending() or notices.runtime.has_detached_work(notices.session_id))
+
+    def list_background_tasks(self) -> TaskSnapshot:
+        """Read this interaction without opening an output stream or starting a turn."""
+        notices = self._background_notices
+        return notices.runtime.list_tasks(notices.session_id) if notices else TaskSnapshot((), ())
+
+    async def move_to_background(
+        self, turn_id: str, tool_call_ids: list[str],
+    ) -> dict[str, tuple[str, str | None]]:
+        """Offer a manual handoff to the current turn's running shell commands."""
+        notices = self._background_notices
+        if notices is None or notices.turn is None or notices.turn.turn_id != turn_id:
+            return {key: ("unavailable", None) for key in tool_call_ids}
+        return await notices.runtime.request_background(notices.session_id, turn_id, tool_call_ids)
+
+    async def cancel_background_task(self, task_id: str) -> CancelResult:
+        """Stop one owned task, without interrupting its originating conversation."""
+        notices = self._background_notices
+        job = notices.runtime.get_task(task_id) if notices else None
+        if notices is None or job is None or job.session_id != notices.session_id:
+            return "not_found"
+        return await notices.runtime.cancel_task(task_id)
+
+    def remove_background_task(self, task_id: str) -> bool:
+        """Remove a finished record from this interaction without consuming its notice."""
+        notices = self._background_notices
+        return notices is not None and notices.runtime.remove_finished_task(notices.session_id, task_id)
+
     def set_background_turn_wakeup_callback(self, callback: Callable[[str], None] | None) -> None:
         """For single-request hosts, request a fresh reader rather than reusing an old one."""
         self._background_turn_wakeup = callback
@@ -5215,6 +5583,7 @@ class DeepAgent(BaseAgent):
         if notices is not None:
             notices.close()
             notices.runtime.set_task_completed_callback(None)
+            notices.runtime.set_task_state_callback(None)
             self._react_agent.background_notices = None
             self._react_agent.ability_manager.attach_tool_runtime(None)
         execution = self._interaction_trajectory_execution

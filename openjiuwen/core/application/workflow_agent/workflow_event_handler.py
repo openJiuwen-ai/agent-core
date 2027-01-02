@@ -40,6 +40,7 @@ from openjiuwen.core.common.utils.message_utils import (
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.foundation.llm import AssistantMessage, SystemMessage, UserMessage, BaseMessage, ModelConfig, \
     ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.schema.mode_info import split_api_mode
 from openjiuwen.core.controller.modules.event_handler import (
     EventHandler,
     EventHandlerInput,
@@ -1480,10 +1481,18 @@ class IntentDetector:
         """Get model instance by config."""
         from openjiuwen.core.runner import Runner
 
+        model_info = model_config.model_info
+        verify_ssl = getattr(model_info, "verify_ssl", True)
+        verify_ssl = True if verify_ssl is None else verify_ssl
+        ssl_cert = getattr(model_info, "ssl_cert", None)
+        api_mode, request_extras = split_api_mode(model_info.model_extra)
         model_id = generate_key(
-            model_config.model_info.api_key,
-            model_config.model_info.api_base,
+            model_info.api_key,
+            model_info.api_base,
             model_config.model_provider,
+            verify_ssl=verify_ssl,
+            ssl_cert=ssl_cert,
+            api_mode=api_mode,
         )
         model = await Runner.resource_mgr.get_model(
             model_id=model_id, session=session,
@@ -1493,20 +1502,21 @@ class IntentDetector:
             client_cfg = ModelClientConfig(
                 client_id=model_id,
                 client_provider=model_config.model_provider,
-                api_key=model_config.model_info.api_key,
-                api_base=model_config.model_info.api_base,
-                timeout=model_config.model_info.timeout,
-                verify_ssl=False,
-                ssl_cert=None,
-                custom_headers=getattr(model_config.model_info, "custom_headers", None),
+                api_key=model_info.api_key,
+                api_base=model_info.api_base,
+                timeout=model_info.timeout,
+                verify_ssl=verify_ssl,
+                ssl_cert=ssl_cert,
+                custom_headers=getattr(model_info, "custom_headers", None),
+                api_mode=api_mode,
             )
             request_cfg = ModelRequestConfig(
-                model=model_config.model_info.model_name,
+                model=model_info.model_name,
                 temperature=(
-                    model_config.model_info.temperature
+                    model_info.temperature
                 ),
-                top_p=model_config.model_info.top_p,
-                **(model_config.model_info.model_extra or {}),
+                top_p=model_info.top_p,
+                **request_extras,
             )
 
             from openjiuwen.core.foundation.llm import Model

@@ -46,10 +46,58 @@ class SpawnedProcessHandle:
     on_unhealthy: Optional[Callable[[], Any]] = field(default=None, repr=False)
     max_health_failures: int = field(default=2, repr=False)
     _health_check_task: Optional[BackgroundTask] = field(default=None, repr=False)
+    _stderr_drain_task: Optional[asyncio.Task] = field(default=None, repr=False)
     _is_healthy: bool = field(default=True, repr=False)
     _shutdown_requested: bool = field(default=False, repr=False)
     _consecutive_failures: int = field(default=0, repr=False)
     _unhealthy_fired: bool = field(default=False, repr=False)
+
+    def start_stderr_drain(self) -> None:
+        """Start draining the child stderr pipe (must run inside an event loop)."""
+        # The child redirects sys.stdout to sys.stderr in pipe mode, so console
+        # logging writes to this pipe. If nobody drains it, ~64KB of logs blocks
+        # the child's event loop on write and freezes stdin/health checks.
+        if self.process.stderr is not None and self._stderr_drain_task is None:
+            self._stderr_drain_task = asyncio.create_task(
+                self._drain_stderr(),
+                name=f"spawn_stderr_drain:{self.process_id}",
+            )
+
+    async def _drain_stderr(self) -> None:
+        """Continuously consume the child stderr pipe so it cannot fill up."""
+        stderr = self.process.stderr
+        if stderr is None:
+            return
+        try:
+            while True:
+                chunk = await stderr.read(4096)
+                if not chunk:
+                    break
+                logger.debug(
+                    f"Spawned process {self.process_id} stderr: {chunk.decode('utf-8', 'replace').rstrip()}"
+                )
+        except asyncio.CancelledError:
+            return
+        except (OSError, ValueError, RuntimeError) as e:
+            logger.warning(
+                "Stopped draining stderr for process %s: %s",
+                self.process_id,
+                e,
+                process_id=self.process_id,
+                exception=e,
+            )
+
+    async def stop_stderr_drain(self) -> None:
+        task = self._stderr_drain_task
+        if task is None:
+            return
+        self._stderr_drain_task = None
+        if not task.done():
+            task.cancel()
+            # gather(..., return_exceptions=True) keeps the drain's own
+            # CancelledError as a result while still propagating cancellation
+            # of the caller (e.g. an anyio cancel scope).
+            await asyncio.gather(task, return_exceptions=True)
 
     @property
     def is_alive(self) -> bool:
@@ -224,6 +272,7 @@ class SpawnedProcessHandle:
 
                     with anyio.fail_after(2.0):
                         await self.process.wait()
+                    await self.stop_stderr_drain()
                     return True
             except TimeoutError:
                 logger.warning(
@@ -253,6 +302,7 @@ class SpawnedProcessHandle:
         try:
             self.process.kill()
             await self.process.wait()
+            await self.stop_stderr_drain()
             logger.info(
                 f"Force killed process {self.process_id}",
                 process_id=self.process_id,
@@ -279,6 +329,7 @@ class SpawnedProcessHandle:
             self.process.stdin.close()
 
         exit_code = await self.process.wait()
+        await self.stop_stderr_drain()
 
         logger.info(
             f"Process {self.process_id} completed",
@@ -443,6 +494,7 @@ class SpawnedProcessHandle:
                 )
                 self.process.kill()
                 await self.process.wait()
+            await self.stop_stderr_drain()
 
             logger.info(
                 f"Force terminated process {self.process_id}",
@@ -509,6 +561,7 @@ async def spawn_process(
         process=process,
         config=config,
     )
+    handle.start_stderr_drain()
 
     init_message = Message(
         type=MessageType.INPUT,
@@ -519,7 +572,13 @@ async def spawn_process(
         message_id=str(uuid.uuid4()),
     )
 
-    await handle.send_message(init_message)
+    try:
+        await handle.send_message(init_message)
+    except (Exception, asyncio.CancelledError):
+        with anyio.CancelScope(shield=True):
+            await handle.stop_stderr_drain()
+            await handle.force_kill()
+        raise
 
     logger.info(
         f"Successfully spawned process {process_id}",

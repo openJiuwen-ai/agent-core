@@ -23,6 +23,7 @@ from openjiuwen.agent_teams.workflow.engine import (
     run_workflow,
 )
 from openjiuwen.agent_teams.workflow.engine.backends.base import AgentBackend, AgentResult
+from openjiuwen.agent_teams.workflow.engine.errors import WorkflowAborted
 
 
 class _RecordingBackend(AgentBackend):
@@ -777,3 +778,112 @@ def test_session_backend_opts_carry_node_agent_id_and_journal_stays_raw(tmp_path
     assert call_recs
     assert "agent_id" not in json.dumps(call_recs)
     assert all(r["label"] == "chat" for r in call_recs)
+
+
+_UNIT_SESSION_TEMPLATE = """
+from swarmflow import agent, agent_session
+
+META = {"name": "units", "description": "instructions resume cache test", "phases": []}
+
+async def run(args):
+    worker = agent_session(label="convert", instructions="UNIT")
+    answer = await worker.send("1 metre")
+    await agent("finish")
+    return answer
+"""
+
+
+class _InstructionAwareBackend(_RecordingBackend):
+    """Returns answers determined by session instructions and can pause at finish."""
+
+    def __init__(self, *, pause_on_finish: bool = False) -> None:
+        super().__init__()
+        self._pause = pause_on_finish
+        self._instructions_by_sid: dict[str, str | None] = {}
+
+    async def open_session(self, **kwargs) -> str:
+        """Record session instructions alongside the opened session id."""
+        sid = await super().open_session(
+            kind=kwargs["kind"],
+            instructions=kwargs["instructions"],
+            opts=kwargs["opts"],
+            fork_data=kwargs.get("fork_data"),
+            member_name=kwargs.get("member_name"),
+        )
+        self._instructions_by_sid[sid] = kwargs.get("instructions")
+        return sid
+
+    async def send_turn(self, *args, **kwargs) -> AgentResult:
+        """Produce unit-dependent output from the session's instructions."""
+        await super().send_turn(*args, **kwargs)
+        session_id = args[0] if args else kwargs["session_id"]
+        unit = self._instructions_by_sid.get(session_id)
+        answers = {"use cm": "100 cm", "use mm": "1000 mm"}
+        return AgentResult(text=answers.get(unit or "", f"raw:{unit}"))
+
+    async def run(
+        self, prompt: str, opts: dict, schema_json: dict | None, *, call_key: str | None = None
+    ) -> AgentResult:
+        """Optionally pause on the trailing agent() call to simulate a mid-run resume."""
+        if self._pause:
+            raise WorkflowAborted(reason="pause")
+        return AgentResult(text="done")
+
+
+def test_agent_session_resume_reruns_when_instructions_change(tmp_path):
+    """Changing only agent_session instructions must invalidate the cached turn on resume."""
+    journal = str(tmp_path / "run.jsonl")
+    first_script = _write(tmp_path, "first.py", _UNIT_SESSION_TEMPLATE.replace("UNIT", "use cm"))
+    with pytest.raises(WorkflowAborted):
+        asyncio.run(
+            run_workflow(
+                first_script,
+                backend=_InstructionAwareBackend(pause_on_finish=True),
+                run_id="r-inst-change",
+                journal_path=journal,
+            )
+        )
+
+    resumed_backend = _InstructionAwareBackend(pause_on_finish=False)
+    resume_script = _write(tmp_path, "resume.py", _UNIT_SESSION_TEMPLATE.replace("UNIT", "use mm"))
+    output = asyncio.run(
+        run_workflow(
+            resume_script,
+            backend=resumed_backend,
+            run_id="r-inst-change",
+            resume=journal,
+            journal_path=journal,
+        )
+    )
+    assert output == "1000 mm"
+    assert len(resumed_backend.turns) == 1
+
+
+def test_agent_session_resume_reuses_cache_when_instructions_unchanged(tmp_path):
+    """Resuming with identical agent_session instructions must hit cache without calling backend."""
+    journal = str(tmp_path / "run_same.jsonl")
+    first_script = _write(tmp_path, "first_same.py", _UNIT_SESSION_TEMPLATE.replace("UNIT", "use cm"))
+    with pytest.raises(WorkflowAborted):
+        asyncio.run(
+            run_workflow(
+                first_script,
+                backend=_InstructionAwareBackend(pause_on_finish=True),
+                run_id="r-inst-same",
+                journal_path=journal,
+            )
+        )
+
+    resumed_backend = _InstructionAwareBackend(pause_on_finish=False)
+    resume_script = _write(tmp_path, "resume_same.py", _UNIT_SESSION_TEMPLATE.replace("UNIT", "use cm"))
+    output = asyncio.run(
+        run_workflow(
+            resume_script,
+            backend=resumed_backend,
+            run_id="r-inst-same",
+            resume=journal,
+            journal_path=journal,
+        )
+    )
+    assert output == "100 cm"
+    assert not resumed_backend.turns
+    assert not resumed_backend.opened

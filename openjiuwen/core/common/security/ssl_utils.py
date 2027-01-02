@@ -125,13 +125,18 @@ class SslUtils:
                 raise build_error(
                     StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED, error_msg="file size is invalid")
 
+            # os.fdopen takes ownership of fd on success. Mark it transferred
+            # before reading so an error inside the with block never closes
+            # the descriptor a second time.
             with os.fdopen(fd, "rb") as f:
+                fd = -1
                 ca_pem = f.read()
             if not ca_pem:
                 raise build_error(
                     StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED, error_msg="file content is empty")
         except Exception as e:
-            os.close(fd)
+            if fd != -1:
+                os.close(fd)
             raise build_error(
                 StatusCode.COMMON_SSL_CONTEXT_INIT_FAILED,
                 error_msg="failed to read certificate file"

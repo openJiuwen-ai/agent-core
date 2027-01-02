@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
@@ -60,6 +62,7 @@ from openjiuwen.harness.schema.config import (
     SubAgentConfig,
     VisionModelConfig,
 )
+from openjiuwen.harness.schema.interaction import RoundWorkItem
 from openjiuwen.harness.subagents import (
     build_code_agent_config,
     build_research_agent_config,
@@ -416,6 +419,29 @@ def test_base_prompt_sections_are_registered_at_startup_and_hot_reload() -> None
     assert agent.react_agent.config.prompt_template == [{"role": "system", "content": ""}]
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_stream_update_options_reach_the_inner_react_agent(enabled: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(
+        DeepAgentConfig(enable_task_loop=False, stream_model_events=enabled, interrupt_stream_on_steer=enabled)
+    )
+
+    assert agent.react_agent.config.stream_model_events is enabled
+    assert agent.react_agent.config.interrupt_stream_on_steer is enabled
+
+    # A hot reload with a new model copies them again.
+    agent.configure(
+        DeepAgentConfig(
+            model=_create_dummy_model(),
+            enable_task_loop=False,
+            stream_model_events=not enabled,
+            interrupt_stream_on_steer=not enabled,
+        )
+    )
+
+    assert agent.react_agent.config.stream_model_events is not enabled
+    assert agent.react_agent.config.interrupt_stream_on_steer is not enabled
+
+
 @pytest.mark.asyncio
 async def test_add_rail_lazy_register_on_first_invoke() -> None:
     agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=False))
@@ -533,6 +559,156 @@ async def test_invoke_task_loop_requires_session() -> None:
 
     with pytest.raises(Exception, match="session is required"):
         await agent.invoke("no_session")
+
+
+async def _assert_overlap_rejected(agent: DeepAgent, session: Session, stream: bool) -> None:
+    with pytest.raises(BaseError, match="already active") as error:
+        if stream:
+            await asyncio.wait_for(anext(agent.stream("second", session)), timeout=2)
+        else:
+            await asyncio.wait_for(agent.invoke("second", session), timeout=2)
+    assert error.value.status is StatusCode.DEEPAGENT_RUNTIME_ERROR
+    assert agent.is_invoke_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_session", [True, False])
+@pytest.mark.parametrize("second_stream", [False, True])
+async def test_task_loop_rejects_overlap_without_disturbing_owner(same_session: bool, second_stream: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    inner = FakeReactAgent()
+    agent.set_react_agent(inner, initialized=True)
+    session = Session(session_id="owner")
+    other = session if same_session else Session(session_id="other")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_invoke(inputs: dict, session: Session, **kwargs: Any) -> dict:
+        started.set()
+        await release.wait()
+        return await FakeReactAgent.invoke(inner, inputs, session)
+
+    with patch.object(inner, "invoke", blocked_invoke):
+        first = asyncio.create_task(agent.invoke("first", session))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await _assert_overlap_rejected(agent, other, second_stream)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(first, timeout=5)
+
+    assert result["output"] == "echo:first"
+    assert not agent.is_invoke_active
+    assert (await agent.invoke("retry", other))["output"] == "echo:retry"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_stream", [False, True])
+async def test_stream_blocks_overlap_during_initialization_and_releases_on_cancel(second_stream: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    agent.set_react_agent(FakeReactAgent(), initialized=True)
+    session = Session(session_id="stream-owner")
+    started = asyncio.Event()
+
+    async def initialize() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch.object(agent, "_ensure_initialized", initialize):
+        first = asyncio.create_task(anext(agent.stream("first", session)))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await _assert_overlap_rejected(agent, session, second_stream)
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+    assert not agent.is_invoke_active
+    assert (await agent.invoke("retry", session))["output"] == "echo:retry"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("round_first", [True, False])
+async def test_interaction_round_and_invoke_reject_overlap(round_first: bool) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    agent.set_react_agent(FakeReactAgent(), initialized=True)
+    session = Session(session_id="interaction-overlap")
+    work = RoundWorkItem.user(request_id="user", inputs={"query": "round"})
+    started = asyncio.Event()
+
+    async def initialize() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch.object(agent, "_ensure_initialized", initialize):
+        direct = agent.invoke("direct", session)
+        interaction = agent.run_one_round(work, "task", session)
+        owner, contender = (interaction, direct) if round_first else (direct, interaction)
+        first = asyncio.create_task(owner)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(BaseError, match="already active"):
+                await asyncio.wait_for(contender, timeout=2)
+            await _assert_overlap_rejected(agent, session, stream=True)
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+    assert not agent.is_invoke_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_mode", ["break", "temporary", "aclose"])
+async def test_paused_stream_cleanup_before_reuse(close_mode: str) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=True))
+    inner = FakeReactAgent()
+    agent.set_react_agent(inner, initialized=True)
+    session = Session(session_id="paused")
+    closed = asyncio.Event()
+
+    async def produce(inputs: dict, session: Session, **kwargs: Any) -> dict:
+        from openjiuwen.core.session.stream.base import OutputSchema
+
+        if inputs["query"] == "first":
+            try:
+                await session.write_stream(OutputSchema(type="llm_output", index=0, payload={"content": "draft"}))
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        assert closed.is_set()
+        return await FakeReactAgent.invoke(inner, inputs, session)
+
+    with patch.object(inner, "invoke", produce):
+        stream = agent.stream("first", session)
+        async with asyncio.timeout(5):
+            async for chunk in stream:
+                assert chunk.type == "llm_output"
+                break
+            if close_mode == "temporary":
+                del stream
+            if close_mode == "aclose":
+                await _assert_overlap_rejected(agent, session, stream=False)
+                await stream.aclose()
+                assert not agent.is_invoke_active
+            assert (await agent.invoke("retry", Session(session_id="retry")))["output"] == "echo:retry"
+            assert closed.is_set()
+            if close_mode == "break":
+                assert await anext(stream, None) is None
+            assert not agent.is_invoke_active
+
+
+@pytest.mark.asyncio
+async def test_single_round_allows_overlap_while_stream_is_paused() -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(enable_task_loop=False))
+    agent.set_react_agent(FakeReactAgent(), initialized=True)
+    stream = agent.stream("first")
+    assert (await anext(stream))["chunk"] == 1
+    assert (await agent.invoke("second"))["output"] == "echo:second"
+    assert agent.is_invoke_active
+    assert (await anext(stream))["chunk"] == 2
+    await stream.aclose()
+    assert not agent.is_invoke_active
 
 
 @pytest.mark.asyncio
@@ -1471,6 +1647,97 @@ def test_resolve_deep_agent_parts_adds_rl_online_rail_from_env(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("env_value", [None, "", "0", "false", "off", "no"])
+async def test_deep_agent_skips_online_rail_import_and_warning_when_disabled(
+    monkeypatch,
+    env_value: Optional[str],
+) -> None:
+    """When USE_RL_ONLINE_RAIL is disabled, DeepAgent must not import agent_rl or warn."""
+    from openjiuwen.harness import deep_agent as deep_agent_mod
+
+    if env_value is None:
+        monkeypatch.delenv("USE_RL_ONLINE_RAIL", raising=False)
+    else:
+        monkeypatch.setenv("USE_RL_ONLINE_RAIL", env_value)
+
+    for mod_name in list(sys.modules):
+        if mod_name == "openjiuwen.agent_evolving.agent_rl.online" or mod_name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    real_import = builtins.__import__
+    blocked_attempts: List[str] = []
+
+    def _blocking_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+        if name == "openjiuwen.agent_evolving.agent_rl.online" or name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            blocked_attempts.append(name)
+            raise ModuleNotFoundError("No module named 'redis'", name="redis")
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+    deep_warning = MagicMock()
+    monkeypatch.setattr(deep_agent_mod.logger, "warning", deep_warning)
+
+    agent = create_deep_agent(
+        model=_create_dummy_model(),
+        enable_sys_operation=False,
+        enable_security_rail=False,
+        enable_model_anomaly_detection_rail=False,
+        enable_tool_resilience_rail=False,
+        enable_read_image_multimodal=False,
+        enable_task_loop=False,
+        auto_create_workspace=False,
+    )
+    await agent.ensure_initialized()
+    await agent.ensure_initialized()
+
+    assert blocked_attempts == []
+    deep_warning.assert_not_called()
+
+
+def test_deep_agent_warns_when_online_training_enabled_but_factory_unavailable(
+    monkeypatch,
+) -> None:
+    """When USE_RL_ONLINE_RAIL is enabled and optional deps are missing, DeepAgent warns."""
+    from openjiuwen.harness import deep_agent as deep_agent_mod
+
+    monkeypatch.setenv("USE_RL_ONLINE_RAIL", "1")
+    for mod_name in list(sys.modules):
+        if mod_name == "openjiuwen.agent_evolving.agent_rl.online" or mod_name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    real_import = builtins.__import__
+
+    def _blocking_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+        if name == "openjiuwen.agent_evolving.agent_rl.online" or name.startswith(
+            "openjiuwen.agent_evolving.agent_rl.online."
+        ):
+            raise ModuleNotFoundError("No module named 'redis'", name="redis")
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+    deep_warning = MagicMock()
+    monkeypatch.setattr(deep_agent_mod.logger, "warning", deep_warning)
+
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    agent.configure(
+        DeepAgentConfig(
+            enable_task_loop=False,
+            enable_read_image_multimodal=False,
+            auto_create_workspace=False,
+        )
+    )
+
+    deep_warning.assert_called_once()
+    assert "online training rail factory unavailable" in deep_warning.call_args[0][0]
+
+
+@pytest.mark.asyncio
 async def test_hot_reconfigure_preserves_task_tool_from_subagent_rail() -> None:
     tool = _build_tool_card("factory_tool")
     subagent = SubAgentConfig(
@@ -1692,6 +1959,29 @@ def test_build_research_agent_config_uses_research_factory() -> None:
     assert spec.factory_name == RESEARCH_AGENT_FACTORY_NAME
     assert spec.tools is None
     assert spec.rails is None
+
+
+def test_create_subagent_inherits_environment_only_for_new_unconfigured_children(tmp_path) -> None:
+    shared = DeepAgent(AgentCard(name="shared"))
+    parent = create_deep_agent(
+        model=_create_dummy_model(), card=AgentCard(name="parent"), workspace=str(tmp_path),
+        subagents=[shared, build_code_agent_config(_create_dummy_model(), language="en")],
+    )
+    resolver = AsyncMock()
+    parent.ability_manager.execution_environment_resolver = resolver
+    children = [DeepAgent(AgentCard(name="code_agent")) for _ in range(3)]
+    own = AsyncMock()
+    children[2].ability_manager.execution_environment_resolver = own
+    with patch("openjiuwen.harness.subagents.code_agent.create_code_agent", side_effect=children):
+        default = parent.create_subagent("code_agent", "default")
+        parent.inherit_subagent_execution_environment = True
+        inherited = parent.create_subagent("code_agent", "enabled")
+        independent = parent.create_subagent("code_agent", "independent")
+    assert default.ability_manager.execution_environment_resolver is None
+    assert inherited.ability_manager.execution_environment_resolver is resolver
+    assert independent.ability_manager.execution_environment_resolver is own
+    assert parent.create_subagent("shared", "reuse") is shared
+    assert shared.ability_manager.execution_environment_resolver is None
 
 
 def test_create_subagent_uses_code_agent_factory(tmp_path) -> None:

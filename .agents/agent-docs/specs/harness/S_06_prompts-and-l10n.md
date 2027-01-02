@@ -19,7 +19,7 @@ author_email: yangzequ1@huawei.com
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/prompts/`（67 文件） |
 | 最近一次修订日期 | 2026-12-05 |
-| 关联 feature | [F_26 Prompt Attachment Agent Loop 事件接入](../../features/harness/F_26_prompt-attachment-event-agent-loop.md) |
+| 关联 feature | [F_26 Prompt Attachment Agent Loop 事件接入](../../feature-impl/F_20261107_prompt-attachment-event-agent-loop.md) |
 
 ## 范围 / 边界
 

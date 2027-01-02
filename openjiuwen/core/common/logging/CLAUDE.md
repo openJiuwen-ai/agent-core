@@ -10,6 +10,9 @@
 |---|---|
 | `agent_logger` / `workflow_logger` / `llm_logger` / `tool_logger` / `memory_logger` / `team_logger` / ... | 模块级懒加载 logger。`import` 不触发初始化，首次访问方法时才绑定真实 logger |
 | `LogManager.get_logger(log_type)` | 动态按名获取 logger；缺省时用当前 backend 的默认 logger 类构造 |
+| `LogManager.create_file_handler(path, ...)` | 为标准库 logger 创建与默认 backend 相同的文件处理器，由调用方挂载并管理生命周期 |
+| `LogManager.attach_file_handler(logger, path, ...)` | 将文件处理器挂载到现有标准库 logger，同名处理器会被替换 |
+| `LogManager.resolve_file_rotation(settings, service)` | 读取应用的全局和服务轮转设置，返回大小阈值及归档份数 |
 | `set_session_id(trace_id)` / `get_session_id()` | 基于 `contextvars` 的 trace 上下文，跨 `asyncio.Task` 隔离 |
 | `set_member_id(member_id)` / `get_member_id()` | 多 Agent 场景的成员标识，同样用 contextvars |
 | `create_log_event(event_type, **fields)` | 根据 `LogEventType` 选择事件 dataclass 构造；未定义字段会被过滤并警告 |
@@ -100,14 +103,14 @@ logging/
 
 `default` backend 的文件 handler（`SafeRotatingFileHandler`）被多个进程共用一个文件时：
 
-- **平时写入不加锁。** Windows 上以追加方式打开的文件用 `FILE_APPEND_DATA` 打开，由系统保证每次写入都接在文件末尾；其他平台沿用 `O_APPEND`。
-- **只在轮转时加锁。** 锁文件是 `<日志文件名>.lock`，默认放在日志文件旁边；配置了根键 `lock_path` 时统一放到该目录。等锁最多 1 秒，等不到就先不轮转，过 1 秒再试，这期间写出的日志不再等锁。锁库把“锁被别的进程占用”有时报成普通的 `LockException`，按错误号认出来后同样等待；只有文件系统不支持文件锁的错误才按没有锁的方式轮转。拿到锁后发现文件已经变小（比发现它写满的时候小，或者比拿锁前小），说明别的进程刚轮转过，本次不再轮转。
-- **复制期间别的进程写入的行会补进新归档**，再清空当前文件。从补完末尾到清空之间不做别的事，重新打开文件和设置文件权限都放在清空之后；这段时间越短，别的进程恰好在这时追加的行越不容易丢。
-- 当前文件系统不支持文件锁时，按没有锁的方式轮转。
+- **并发追加持共享锁。** Windows 用 `FILE_APPEND_DATA`，其他平台用 `O_APPEND`，由系统把每次写入接在文件末尾。日志大小按编码后的字节数和实际换行符计算。
+- **轮转先取得 `<日志文件名>.lock`。** 等待最多 1 秒，超时后继续追加，退避 1 秒再尝试轮转。轮转使用 `<日志文件名>.write.lock` 的独占锁，文件缩小时跳过这次轮转。两个锁文件默认放在日志旁，配置了 `lock_path` 时放到该目录。
+- **写入锁覆盖复制、归档就位和截断。** 复制或归档失败时保留活动文件。截断失败时回滚本次归档。文件系统不支持写入锁时继续追加，暂缓轮转。
+- **默认用轮转时的机器本地时间命名。** `gateway.log` 的归档示例为 `gateway_20261222_090000.log`。归档名已被占用时继续追加到当前文件，等到下一秒再尝试轮转。`backup_count` 统计符合该命名格式的归档，成功截断后按文件修改时间从旧到新清理超额归档。删除失败会在后续轮转时重试。已有编号归档留在原处。显式设置 `backup_file_pattern` 的 SDK 调用方仍可使用自定义归档。
 
 ### 9. 每个类别可以有自己的文件
 
-`loggers:` 下每个类别除了 `level`，还可以写 `log_file`（绝对路径原样使用，相对路径接在 `log_path` 后面）和 `output`，它们优先于配置根部的同名设置。内置的四个类别同样适用。
+`loggers:` 下每个类别除了 `level`，还可以写 `log_file`（绝对路径原样使用，相对路径接在 `log_path` 后面）、`output`、`max_bytes` 和 `backup_count`，它们优先于配置根部的同名设置。内置的四个类别同样适用。全局和类别的 `backup_count` 必须是非负整数，`0` 关闭轮转。类别的 `max_bytes` 必须是正整数，这两个字段取 `null` 时继承全局值。全局 `max_bytes` 继续接受可转换为整数的值。
 
 ### 10. 默认的每行格式
 

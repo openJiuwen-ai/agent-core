@@ -459,7 +459,7 @@ config = ReActAgentConfig(max_iterations=3, on_max_iterations="final_answer")
 
 `invoke` 的每个返回结果、以及流式路径写出的每个终结帧，还携带 `termination_reason`，
 取值为 `text_termination`、`max_iterations`、`force_finish`、`tool_interrupt`、`model_error`、
-`error`、`cancelled` 之一。取值集合是可扩展的线协议，调用方必须忽略未知取值，结果类别仍看
+`error`、`cancelled`、`stream_stopped` 之一。取值集合是可扩展的线协议，调用方必须忽略未知取值，结果类别仍看
 `result_type`。取消的运行以 `result_type="cancelled"` 与 `termination_reason="cancelled"` 交付。
 例外一处：流式路径下，不属于模型错误族的框架错误仍以无终结帧的方式结束，原因由抛出的异常携带。
 
@@ -467,3 +467,31 @@ config = ReActAgentConfig(max_iterations=3, on_max_iterations="final_answer")
 已被上下文压缩或保留策略删除的证据无法重建。`iterations_used` 沿用现有 ReAct 循环计数，
 Harness continuation 的预算语义保持不变。取消仍向外传播，rail 显式结束或中断的结果优先。
 这些配置针对 ReActAgent，不改变 DeepAgent 外层任务循环配置。
+
+## 模型流式更新、停止与重新开始
+
+以下配置作用于流式运行，默认关闭。`DeepAgentConfig` 有同名的两个字段，在创建内层 ReActAgent 时
+以及模型热重载重新配置它时复制过去。不更换模型的热重配置保留内层智能体原有的值，与 `max_iterations_hard_limit`
+相同。子代理不继承这两个配置。
+
+| 配置 | 行为 |
+|---|---|
+| `stream_model_events=True` | 向模型请求类型化流式更新，每条更新写成一个 `llm_stream_event` 帧。`payload["event"]` 是 JSON 形式的 [ModelStreamEvent](../API文档/openjiuwen.core/foundation/llm/llm.md#class-openjiuwencorefoundationllmschemastream_eventmodelstreamevent)，可用 `ModelStreamEvent.model_validate` 还原。更新先于含相同文本的 `llm_output` 或 `llm_reasoning` 帧到达。仅 OpenAI Responses API 模式提供更新。 |
+| `interrupt_stream_on_steer=True` | 模型调用期间（回答流式输出之前或期间）到达的引导（steering）指令会按下文方式停止该回答，随后本轮接收这条指令。rail 可以让每次模型调用只取部分等待中的指令；它留在队列中、交给后续调用的指令不会停止回答。 |
+
+rail 可在模型调用的回调上下文上调用 `ctx.request_model_stream_stop(reason)`，停止正在流式输出的回答。
+流在下一个块处关闭。已输出的文本保留在对话中；该回答的工具调用全部丢弃、不会执行，参数仍在写入的调用也一样。
+随后本轮接收等待中的引导指令，或执行 rail 的强制结束，否则以 `termination_reason="stream_stopped"` 结束，
+`output` 为已输出的文本。没有回答在流式输出时请求的停止，会在下一次模型调用开始时丢弃。
+
+流中断时，流读取器自己写出 `stream_interrupted` 更新收尾，其 `reason` 为 `connection_lost`、
+`missing_closing_event` 或 `garbled_event`。更新已经开始、但流因其他原因在收尾更新之前结束时，由智能体写出
+这条更新：流超时后 `reason` 为 `timeout`，其他模型错误后为 `model_error`，停止后为 `stream_stopped`。
+两种情况下 `open_item_ids` 都列出尚未完成的条目。
+
+模型调用在流中途失败后重新发起时，无论上述配置是否开启，每个调用方都会先收到一个 `llm_stream_restart` 帧，
+`payload` 为 `{"reason": ..., "retry": n}`，`n` 从 `1` 开始计算本次调用的重试次数。
+调用方应丢弃已显示的回答，下一次尝试会重新输出。
+不完整的回答不会写入保存的对话。
+Harness 的 `ModelAnomalyDetectionRail` 对中断的 Responses 流最多重试 `stream_interrupt_max_retries` 次（默认 `2`），
+无论已输出什么，使用独立的计数（按会话）和退避；被取消的流不会重试。

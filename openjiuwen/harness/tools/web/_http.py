@@ -67,14 +67,33 @@ async def _read_capped(resp: aiohttp.ClientResponse, max_bytes: int | None) -> t
         max_bytes: Byte ceiling; ``None`` reads the whole body.
 
     Returns:
-        A tuple of (body bytes, truncated flag).
+        A tuple of (body bytes, truncated flag). When the body ends exactly at
+        max_bytes, the next chunk (or EOF) is awaited once before deciding
+        whether the response was truncated.
     """
     buf = bytearray()
     truncated = False
-    async for chunk in resp.content.iter_chunked(_READ_CHUNK_SIZE):
+    iterator = resp.content.iter_chunked(_READ_CHUNK_SIZE)
+    while True:
+        try:
+            chunk = await iterator.__anext__()
+        except StopAsyncIteration:
+            break
         buf.extend(chunk)
         if max_bytes is not None and len(buf) >= max_bytes:
-            truncated = True
+            if len(buf) == max_bytes:
+                # Body ended exactly at the ceiling: it is complete unless more
+                # bytes follow, so peek the remaining stream before flagging it.
+                while True:
+                    try:
+                        more = await iterator.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    if more:
+                        truncated = True
+                        break
+            else:
+                truncated = True
             break
     return bytes(buf), truncated
 

@@ -31,10 +31,17 @@ from openjiuwen.core.session.checkpointer import (
     CheckpointerFactory,
     CheckpointerProvider,
 )
-from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
+from openjiuwen.core.session.checkpointer.step_storage import (
+    AgentStepStorage,
+    StepResume,
+)
+from openjiuwen.core.session.constants import (
+    FORCE_DEL_WORKFLOW_STATE_KEY,
+    WORKFLOW_STATE_CLEANUP_DISABLED_REASON,
+)
 from openjiuwen.extensions.checkpointer.redis.storage import (
-    AgentStorage,
     AgentGroupStorage,
+    AgentStorage,
     GraphStore,
     WorkflowStorage,
 )
@@ -361,12 +368,16 @@ class RedisCheckpointer(Checkpointer):
         self._agent_group_storage = AgentGroupStorage(redis_store, ttl)
         self._workflow_storage = WorkflowStorage(redis_store, ttl)
         self._graph_state = GraphStore(redis_store, ttl)
+        self._step_storage = AgentStepStorage(redis_store, serializer="pickle")
 
     async def pre_agent_execute(self, session: BaseSession, inputs):
         agent_id = session.agent_id()  # type: ignore[attr-defined]
         logger.info(
             f"agent: {agent_id} create or restore checkpoint from session: {session.session_id()}")
         await self._agent_storage.recover(session)
+        # Step increments carry the whole state, so they must be applied after
+        # the older blob and before the interaction inputs.
+        await self._step_storage.recover(session)
         if inputs is not None:
             session.state().update({INTERACTIVE_INPUT: [inputs]})
 
@@ -381,12 +392,30 @@ class RedisCheckpointer(Checkpointer):
     async def interrupt_agent_execute(self, session: BaseSession):
         logger.info(f"interaction required, save checkpoint for "
                     f"agent: {session.agent_id()} in session: {session.session_id()}")  # type: ignore[attr-defined]
-        await self._agent_storage.save(session)
+        await self._step_storage.end(session, interrupted=True)
 
     async def post_agent_execute(self, session: BaseSession):
+        agent_id = session.agent_id()  # type: ignore[attr-defined]
         logger.info(f"agent finished, save checkpoint for "
-                    f"agent: {session.agent_id()} in session: {session.session_id()}")  # type: ignore[attr-defined]
+                    f"agent: {agent_id} in session: {session.session_id()}")
+        if not self._step_storage.has_records(session):
+            await self._agent_storage.save(session)
+            return
+        status = self._step_storage.status(session)
+        if status in ("active", "resume_pending"):
+            await self._step_storage.flush_state(session)
+            return
+        if status == "interrupted":
+            # Keep the post-interrupt memory state on disk for a crash that
+            # lands before the blob is written below.
+            await self._step_storage.append(session, kind="interrupt")
         await self._agent_storage.save(session)
+        try:
+            await self._step_storage.clear(session.session_id(), agent_id)
+        except Exception as exc:
+            # The blob is already durable, so a cleanup failure must not turn a
+            # finished task into an error. Leftover keys are retried later.
+            logger.warning("Agent steps could not be cleared after completion: %s", exc)
 
     async def post_agent_team_execute(self, session: BaseSession):
         logger.info(
@@ -443,7 +472,7 @@ class RedisCheckpointer(Checkpointer):
                 raise build_error(
                     StatusCode.CHECKPOINTER_PRE_WORKFLOW_EXECUTION_ERROR,
                     workflow=workflow_id,
-                    reason="workflow state exists but non-interactive input and cleanup is disabled"
+                    reason=WORKFLOW_STATE_CLEANUP_DISABLED_REASON
                 )
 
     async def post_workflow_execute(self, session: BaseSession, result, exception):
@@ -504,12 +533,43 @@ class RedisCheckpointer(Checkpointer):
         if agent_id is not None:
             logger.info(f"clear checkpoint for agent: {agent_id} in session: {session_id}")
             await self._agent_storage.clear(agent_id, session_id)  # type: ignore[arg-type]
+            await self._step_storage.clear(session_id, agent_id)
         else:
             logger.info(f"clear session: {session_id}")
             # Delete all keys matching the session prefix in batches using RedisStore
             prefix = f"{session_id}:"
             await self._redis_store.delete_by_prefix(prefix, batch_size=500)
+            self._step_storage.forget_session(session_id)
             logger.debug(f"Released all resources for session {session_id}")
 
     def graph_store(self):
         return self._graph_state
+
+    async def save_agent_step(
+        self,
+        session: BaseSession,
+        iteration: int,
+        query: str = "",
+        final: bool = False,
+    ) -> None:
+        await self._step_storage.append(
+            session,
+            kind="final" if final else "step",
+            iteration=iteration,
+            query=query,
+        )
+
+    def begin_agent_steps(self, session: BaseSession) -> StepResume | None:
+        return self._step_storage.begin(session)
+
+    def peek_agent_step_resume(self, session: BaseSession) -> StepResume | None:
+        return self._step_storage.peek_resume(session)
+
+    async def end_agent_steps(self, session: BaseSession, interrupted: bool) -> None:
+        await self._step_storage.end(session, interrupted=interrupted)
+
+    def settle_agent_steps(self, session: BaseSession) -> None:
+        self._step_storage.settle(session)
+
+    def forget_agent_steps(self, session_id: str) -> None:
+        self._step_storage.forget_session(session_id, force=False)

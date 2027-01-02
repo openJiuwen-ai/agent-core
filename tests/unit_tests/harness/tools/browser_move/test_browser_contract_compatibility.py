@@ -44,6 +44,51 @@ def test_real_core_output_limit_contract_survives_wrappers(finish, wrapped):
     assert unrelated['code'] == 'model_error' and not unrelated['retryable']
 
 
+def _localized_repeat_error(language: str):
+    user_reason = (
+        '检测到模型重复输出，已停止重试。'
+        if language == 'cn'
+        else 'Detected repeated model output; retries have stopped.'
+    )
+    user_message = (
+        f'模型调用失败，原因: {user_reason}'
+        if language == 'cn'
+        else f'model call failed, reason: {user_reason}'
+    )
+    return build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        msg=user_message,
+        error_msg='LLM repeated stream output detected: field=content, unit=abc, repeat_count=6',
+    )
+
+
+@pytest.mark.parametrize('language', ['cn', 'en'])
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_localized_repeat_error_still_classifies_as_repeated_output(language, wrapped):
+    exception = _localized_repeat_error(language)
+    assert 'llm repeated stream output detected' not in str(exception).lower()
+    if wrapped:
+        exception = RuntimeError('browser model wrapper')
+        exception.__cause__ = _localized_repeat_error(language)
+    failure = Rail.model_failure_details(exception)
+    assert failure == {
+        'code': 'model_repeated_output',
+        'source': 'model',
+        'stage': 'stream',
+        'retryable': False,
+    }
+
+
+def test_localized_model_failure_without_repeat_marker_stays_generic():
+    exception = build_error(
+        StatusCode.MODEL_CALL_FAILED,
+        msg='模型调用失败，原因: 检测到模型重复输出，已停止重试。',
+        error_msg='upstream busy',
+    )
+    failure = Rail.model_failure_details(exception)
+    assert failure['code'] == 'model_error' and not failure['retryable']
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('remaining,resumes,can_resume', [(120, 0, True), (10, 0, False), (-1, 0, False), (120, 1, False)])
 async def test_real_rail_output_limit_retains_facts_and_original_resume_boundary(remaining, resumes, can_resume):

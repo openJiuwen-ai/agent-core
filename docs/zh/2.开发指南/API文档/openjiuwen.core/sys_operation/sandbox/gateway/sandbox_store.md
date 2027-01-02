@@ -100,6 +100,23 @@ async flushdb() -> List[SandboxRecord]
 
 **List[[SandboxRecord](#class-sandboxrecord)]**，所有沙箱记录列表。
 
+### async list_expired
+
+```python
+async list_expired(idle_ttl_seconds: int, now: float) -> List[tuple]
+```
+
+列出已超过空闲超时的沙箱记录，不从存储中删除。
+
+**参数**：
+
+* **idle_ttl_seconds**(int)：空闲超时时间（秒）。
+* **now**(float)：当前时间戳。
+
+**返回**：
+
+**List[tuple]**，每项为 `(隔离键, SandboxRecord)`。
+
 ### async evict_expired
 
 ```python

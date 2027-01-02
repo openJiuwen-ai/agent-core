@@ -444,7 +444,9 @@ class TaskManager:
             ...     # results contains Exception objects for failed tasks
 
         Args:
-            timeout: Optional timeout in seconds for all tasks
+            timeout: Optional deadline in seconds shared by all tasks. When it
+                     expires TimeoutError is raised; unlike a task failure it
+                     does not cancel the tasks that are still running
             return_exceptions: If False (default), raise first exception and cancel
                               other tasks. If True, return exception objects instead
                               of raising them.
@@ -459,6 +461,11 @@ class TaskManager:
         results = []
         first_exception = None
 
+        # One deadline covers the whole call instead of restarting the timeout
+        # for every task; anyio.fail_after() disables the deadline when timeout
+        # is None, so a timeout of 0 means "expired immediately", not "never".
+        deadline = anyio.current_time() + timeout if timeout is not None else None
+
         for task_id in task_ids:
             task = self.registry.get(task_id)
             if not task:
@@ -472,24 +479,39 @@ class TaskManager:
                 results.append(None)
                 continue
 
-            try:
-                if timeout:
-                    with anyio.fail_after(timeout):
-                        result = await task.wait()
-                else:
+            task_error: Optional[Exception] = None
+            result: Any = None
+
+            if deadline is None:
+                try:
                     result = await task.wait()
+                except Exception as e:
+                    task_error = e
+            else:
+                remaining = deadline - anyio.current_time()
+                if remaining <= 0:
+                    raise TimeoutError(f"wait_all() timed out after {timeout} second(s)")
+                # The task's own failure (including a TimeoutError raised by the
+                # task itself) is captured by the inner try, so it can never be
+                # confused with this call's deadline expiring outside it.
+                with anyio.fail_after(remaining):
+                    try:
+                        result = await task.wait()
+                    except Exception as e:
+                        task_error = e
+
+            if task_error is None:
                 results.append(result)
-            except Exception as e:
-                if return_exceptions:
-                    results.append(e)
-                else:
-                    first_exception = e
-                    results.append(None)
-                    # Cancel remaining tasks
-                    for remaining_id in task_ids[task_ids.index(task_id) + 1:]:
-                        remaining_task = self.registry.get(remaining_id)
-                        if remaining_task:
-                            await remaining_task.cancel(reason="other_task_failed")
+            elif return_exceptions:
+                results.append(task_error)
+            else:
+                first_exception = task_error
+                results.append(None)
+                # Cancel remaining tasks
+                for remaining_id in task_ids[task_ids.index(task_id) + 1:]:
+                    remaining_task = self.registry.get(remaining_id)
+                    if remaining_task:
+                        await remaining_task.cancel(reason="other_task_failed")
 
         # If we have a first exception and return_exceptions=False, raise it
         if first_exception and not return_exceptions:

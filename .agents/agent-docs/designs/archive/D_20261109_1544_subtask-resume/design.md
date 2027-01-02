@@ -136,12 +136,12 @@ flowchart LR
 
 ### 直接实施记录
 
-- [F_128 调度成员拆分子任务（F_20261107_1732_agent-teams-scheduled-member-subtasks）](../../../features/agent_teams/F_128_scheduled-member-subtasks.md) 记录父任务挂起、恢复交接与取消行为。
+- [F_128 调度成员拆分子任务（F_20261107_1732_agent-teams-scheduled-member-subtasks）](../../../feature-impl/F_20261023_scheduled-member-subtasks.md) 记录父任务挂起、恢复交接与取消行为。
 
 ### 按章节引用
 
-- [F_129 D3 修改送达](../../../features/agent_teams/F_129_task-revision-and-staleness.md#d3修改如何送达两种模式分工) 仅引用调度模式向挂起父任务发送复核通知的部分。
-- [F_129 D5 过期判定](../../../features/agent_teams/F_129_task-revision-and-staleness.md#d5子任务版本跟着父任务走过期逐层复核) 与 [D6 成员复核工具](../../../features/agent_teams/F_129_task-revision-and-staleness.md#d6成员版-update_task只管自己任务下的子任务) 提供父版本关联与成员复核的依据。
+- [F_129 D3 修改送达](../../../feature-impl/F_20261025_task-revision-and-staleness.md#d3修改如何送达两种模式分工) 仅引用调度模式向挂起父任务发送复核通知的部分。
+- [F_129 D5 过期判定](../../../feature-impl/F_20261025_task-revision-and-staleness.md#d5子任务版本跟着父任务走过期逐层复核) 与 [D6 成员复核工具](../../../feature-impl/F_20261025_task-revision-and-staleness.md#d6成员版-update_task只管自己任务下的子任务) 提供父版本关联与成员复核的依据。
 
 ### 关联设计补充
 

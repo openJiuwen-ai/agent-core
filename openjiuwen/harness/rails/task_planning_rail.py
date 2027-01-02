@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Dict, Optional, List
+from typing import Any, Dict, Optional, List
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.model import Model
@@ -34,6 +34,9 @@ from openjiuwen.harness.workspace.workspace import WorkspaceNode
 # iteration. It rides in the step increment; a resumed run uses it to pull
 # the file back to the last persisted step.
 STEP_TODO_SNAPSHOT_KEY = "__step_todo_snapshot__"
+
+_TODO_SNAPSHOT_STATE_KEY = "task_planning_todo_snapshot"
+_UNSET = object()
 
 
 class TaskPlanningRail(DeepAgentRail):
@@ -76,6 +79,8 @@ class TaskPlanningRail(DeepAgentRail):
         self.inject_prompt = inject_prompt
         self._tool_call_counts = {}
         self._todos_cache: Dict[str, List[TodoItem]] = {}
+        self._todo_snapshots: Dict[str, dict[str, Any] | None] = {}
+        self._todo_snapshot_dirty: set[str] = set()
         self.system_prompt_builder = None
         self._model_selection: Dict[Model, str] = model_selection or {}
         self._model_id_to_model: Dict[str, Model] = {}
@@ -127,6 +132,8 @@ class TaskPlanningRail(DeepAgentRail):
 
     def uninit(self, agent) -> None:
         """Remove todo tools from the agent."""
+        self._todo_snapshots.clear()
+        self._todo_snapshot_dirty.clear()
         try:
             if self.system_prompt_builder:
                 self.system_prompt_builder.remove_section("todo")
@@ -185,11 +192,26 @@ class TaskPlanningRail(DeepAgentRail):
         if manager is None or ctx.session is None or tool is None:
             return
         session_id = ctx.session.get_session_id()
-        try:
-            snapshot = await tool.load_snapshot(session_id)
-        except (OSError, ValueError, TypeError) as exc:
-            logger.warning("TaskPlanningRail: failed to read todo snapshot: %s", exc)
-            return
+        snapshot = self._todo_snapshots.get(session_id, _UNSET)
+        if snapshot is _UNSET:
+            persisted = self._read_persisted_snapshot(ctx.session)
+            if persisted is not _UNSET and session_id not in self._todo_snapshot_dirty:
+                snapshot = persisted
+                self._todo_snapshots[session_id] = snapshot
+            elif (
+                session_id in self._todo_snapshot_dirty
+                or await self._todo_file_exists(tool, session_id)
+                or self._has_prior_assistant_message(ctx)
+            ):
+                try:
+                    snapshot = await tool.load_snapshot(session_id)
+                except (OSError, ValueError, TypeError) as exc:
+                    logger.warning("TaskPlanningRail: failed to read todo snapshot: %s", exc)
+                    return
+                self._store_todo_snapshot(ctx.session, session_id, snapshot)
+            else:
+                snapshot = None
+                self._store_todo_snapshot(ctx.session, session_id, snapshot)
         if snapshot is None:
             await manager.clear_section(session_id=session_id, section="todo_snapshot")
             return
@@ -228,6 +250,11 @@ class TaskPlanningRail(DeepAgentRail):
                     self._todos_cache[session_id] = todos
                 except Exception:
                     logger.debug("TaskPlanningRail: after tool call refresh cache failed")
+                result_snapshot = self._snapshot_from_tool_result(ctx.inputs.tool_result)
+                if result_snapshot is not None:
+                    self._store_todo_snapshot(ctx.session, session_id, result_snapshot)
+                else:
+                    self._mark_todo_snapshot_dirty(ctx.session, session_id)
 
         if not self.enable_progress_repeat or not ctx.session or not ctx.context:
             return
@@ -372,6 +399,7 @@ class TaskPlanningRail(DeepAgentRail):
             )
             return
         self._todos_cache.pop(session_id, None)
+        self._mark_todo_snapshot_dirty(ctx.session, session_id)
 
     @staticmethod
     def _iteration_checkpoint_enabled(ctx: AgentCallbackContext) -> bool:
@@ -474,12 +502,106 @@ class TaskPlanningRail(DeepAgentRail):
         try:
             await tool.sync_statuses(session_id, statuses)
             self._todos_cache.pop(session_id, None)
+            self._mark_todo_snapshot_dirty(ctx.session, session_id)
         except (OSError, ValueError) as exc:
             logger.warning("TaskPlanningRail: failed to sync todo statuses: %s", exc)
 
     def _find_todo_tool(self) -> TodoWriteTool | None:
         """Return the registered todo writer."""
         return self.tools[0] if self.tools else None
+
+    @staticmethod
+    def _read_persisted_snapshot(session: Any) -> Any:
+        getter = getattr(session, "get_state", None)
+        if not callable(getter):
+            return _UNSET
+        try:
+            state = getter(_TODO_SNAPSHOT_STATE_KEY)
+        except Exception:  # noqa: BLE001 - session state is best effort
+            return _UNSET
+        if isinstance(state, dict) and state.get("cached") is True:
+            snapshot = state.get("snapshot")
+            return snapshot if isinstance(snapshot, dict) else None
+        return _UNSET
+
+    @staticmethod
+    async def _todo_file_exists(tool: Any, session_id: str) -> bool:
+        """Probe the session's todo file through the tool's FS backend; unknown counts as present."""
+        getter = getattr(tool, "get_file_path", None)
+        if not callable(getter):
+            return False
+        try:
+            path = getter(session_id)
+        except Exception:  # noqa: BLE001 - optional storage hint
+            return False
+        if not isinstance(path, str) or not path:
+            return False
+        listed = await TaskPlanningRail._probe_todo_file(tool, path)
+        return listed is not False
+
+    @staticmethod
+    def _has_prior_assistant_message(ctx: Any) -> bool:
+        context = getattr(ctx, "context", None)
+        getter = getattr(context, "get_messages", None)
+        messages = getter() if callable(getter) else None
+        if not isinstance(messages, list):
+            inputs = getattr(ctx, "inputs", None)
+            messages = getattr(inputs, "messages", None)
+        if not isinstance(messages, list):
+            return False
+        for message in messages:
+            role = getattr(message, "role", None)
+            if role is None and isinstance(message, dict):
+                role = message.get("role")
+            if isinstance(role, str) and role.lower() == "assistant":
+                return True
+        return False
+
+    @staticmethod
+    def _write_snapshot_state(session: Any, payload: dict[str, Any]) -> None:
+        update = getattr(session, "update_state", None)
+        if not callable(update):
+            return
+        try:
+            update({_TODO_SNAPSHOT_STATE_KEY: payload})
+        except Exception:  # noqa: BLE001 - session state is best effort
+            logger.debug("TaskPlanningRail: failed to persist todo snapshot state")
+
+    def _store_todo_snapshot(self, session: Any, session_id: str, snapshot: dict[str, Any] | None) -> None:
+        self._todo_snapshots[session_id] = snapshot
+        self._todo_snapshot_dirty.discard(session_id)
+        self._write_snapshot_state(session, {"cached": True, "snapshot": snapshot})
+
+    def _mark_todo_snapshot_dirty(self, session: Any, session_id: str) -> None:
+        self._todo_snapshots.pop(session_id, None)
+        self._todo_snapshot_dirty.add(session_id)
+        self._write_snapshot_state(session, {"cached": False})
+
+    @staticmethod
+    def _snapshot_from_tool_result(result: Any) -> dict[str, Any] | None:
+        if result is not None and not isinstance(result, dict):
+            result = getattr(result, "data", None)
+        if not isinstance(result, dict):
+            return None
+        raw_todos = result.get("todos")
+        revision = result.get("revision")
+        if not isinstance(raw_todos, list) or not isinstance(revision, str) or not revision:
+            return None
+        todos: list[dict[str, str]] = []
+        for item in raw_todos:
+            if isinstance(item, dict):
+                todo_id = item.get("id")
+                content = item.get("content")
+                status = item.get("status")
+            else:
+                todo_id = getattr(item, "id", None)
+                content = getattr(item, "content", None)
+                status = getattr(item, "status", None)
+            status_value = getattr(status, "value", status)
+            if not isinstance(todo_id, str) or not isinstance(content, str) or not isinstance(status_value, str):
+                return None
+            todos.append({"id": todo_id, "content": content, "status": status_value})
+        return {"revision": revision, "todos": todos}
 
     def _format_task_content(self, todos: List[TodoItem]):
         """Format todos into a readable task content string.

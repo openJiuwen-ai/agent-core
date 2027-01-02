@@ -30,7 +30,8 @@ import urllib.error
 import uuid
 import urllib.parse
 import urllib.request
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, ClassVar, Dict, List, Literal, Optional, Tuple, TypeVar
 
@@ -96,6 +97,15 @@ _ADX_ENVIRONMENTS = "/api/environment/v1/environments"
 _ADX_INSTANCES = "/api/instances"
 _ADX_INVOKE = "/direct"
 _ADX_RESUME_TIMEOUT_SECONDS = 330.0
+_ADX_TRACER_NAME = "openjiuwen.adx"
+_ADX_SPAN_ACTIONS = frozenset({
+    "process.exec",
+    "environment.create",
+    "environment.state",
+    "environment.resume",
+    "environment.delete",
+})
+ADX_CREATE_FAILURE_TTL_SECONDS = 60.0
 _PROCESS_IDENTITY = uuid.uuid4().hex
 
 _T = TypeVar("_T")
@@ -331,9 +341,43 @@ def _normalize_exec_result(result: Any) -> Dict[str, Any]:
 class AdxHttpError(RuntimeError):
     """ADX HTTP error. ``status == 404`` means the environment is gone."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        code: Optional[str] = None,
+        retry: Optional[str] = None,
+        outcome: Optional[str] = None,
+    ):
         super().__init__(message)
         self.status = status
+        self.code = code
+        self.retry = retry
+        self.outcome = outcome
+
+
+class AdxTerminalError(AdxHttpError):
+    """ADX confirmed a terminal failure; retrying cannot succeed."""
+
+
+@dataclass(frozen=True)
+class _TerminalFailure:
+    expires_at: float
+    status: int
+    message: str
+    code: Optional[str] = None
+    retry: Optional[str] = None
+    outcome: Optional[str] = None
+
+    def error(self) -> AdxTerminalError:
+        return AdxTerminalError(
+            self.status,
+            self.message,
+            code=self.code,
+            retry=self.retry,
+            outcome=self.outcome,
+        )
 
 
 def _local_rootfs(extra: dict[str, Any]) -> dict[str, str] | None:
@@ -661,6 +705,24 @@ def _definitive_restore_rejection(status: int, body: Any) -> bool:
     return detail.get("retry") == "never" and detail.get("outcome") == "not_started"
 
 
+def _is_terminal_create_error(status: int, body: Any) -> bool:
+    if status not in (400, 409, 412):
+        return False
+    detail = _error_detail(body)
+    return detail.get("retry") == "never" and detail.get("outcome") == "terminal"
+
+
+def _terminal_create_error(status: int, body: Any) -> AdxTerminalError:
+    detail = _error_detail(body)
+    return AdxTerminalError(
+        status,
+        _http_error_message(body),
+        code=detail.get("code") if isinstance(detail.get("code"), str) else None,
+        retry=detail.get("retry") if isinstance(detail.get("retry"), str) else None,
+        outcome=detail.get("outcome") if isinstance(detail.get("outcome"), str) else None,
+    )
+
+
 def _decode_mgmt_data(body: Any) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise RuntimeError("ADX management response is not an object")
@@ -676,16 +738,130 @@ def _decode_mgmt_data(body: Any) -> dict[str, Any]:
 
 _TRACE_HEADER_KEYS = ("traceparent", "tracestate", "X-Trace-Id")
 _TRACEPARENT_MAX_LEN = 512
+_HEADER_SESSION_ID = "X-AgentOS-Session-Id"
+_HEADER_PARENT_REQUEST_ID = "X-AgentOS-Parent-Request-Id"
+_HEADER_REQUEST_ID = "X-Request-Id"
+_HEADER_ADX_REQUEST_ID = "X-ADX-Request-ID"
+_ATTR_ENVIRONMENT_ID = "environment.id"
+_ATTR_ENVIRONMENT_NAME = "environment.name"
+_ATTR_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
+_ATTR_PARENT_REQUEST_ID = "parent_request_id"
+_ATTR_ADX_REQUEST_ID = "adx.request_id"
+_ATTR_GATEWAY_REQUEST_ID = "openjiuwen.gateway.request_id"
+_ATTR_OJ_REQUEST_ID = "openjiuwen.request.id"
+
+
+def _lower_hex(value: str, length: int) -> bool:
+    return len(value) == length and all(char in "0123456789abcdef" for char in value)
+
+
+def _normalize_traceparent(value: str) -> Optional[str]:
+    if not value or len(value) > _TRACEPARENT_MAX_LEN:
+        return None
+    parts = value.split("-")
+    if parts[0] != "00":
+        return value
+    if len(parts) != 4 or not _lower_hex(parts[1], 32):
+        return None
+    if not _lower_hex(parts[2], 16) or not _lower_hex(parts[3], 2):
+        return None
+    flags = int(parts[3], 16) & 0x01
+    return f"00-{parts[1]}-{parts[2]}-{flags:02x}"
+
+
+def _plain_text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _attribute_text(attributes: Any, key: str) -> str:
+    try:
+        value = attributes.get(key)
+    except Exception:  # noqa: BLE001 - span stubs may not expose attributes
+        return ""
+    return _plain_text(value)
+
+
+def _header_text(value: Any) -> str:
+    """Return a value safe to place in an HTTP header, or "" when unusable."""
+    text = _plain_text(value)
+    if not text or any(ord(char) < 32 or ord(char) > 126 for char in text):
+        return ""
+    return text
+
+
+def _span_identity(span: Any) -> Tuple[str, str]:
+    """Read ``(session_id, external_request_id)`` from one recording span."""
+    if span is None:
+        return "", ""
+    is_recording = getattr(span, "is_recording", None)
+    if callable(is_recording):
+        try:
+            if not is_recording():
+                return "", ""
+        except Exception:  # noqa: BLE001 - span stubs may not expose state
+            return "", ""
+    attributes = getattr(span, "attributes", None)
+    if attributes is None:
+        return "", ""
+    session_id = _attribute_text(attributes, _ATTR_GEN_AI_CONVERSATION_ID)
+    request_id = _attribute_text(attributes, _ATTR_GATEWAY_REQUEST_ID)
+    operation = _attribute_text(attributes, "gen_ai.operation.name")
+    if not request_id and operation != "chat":
+        # An LLM span's openjiuwen.request.id is its internal call id, not the
+        # host request serving the run.
+        request_id = _attribute_text(attributes, _ATTR_OJ_REQUEST_ID)
+    if not request_id:
+        request_id = _attribute_text(attributes, _ATTR_PARENT_REQUEST_ID)
+    return session_id, request_id
+
+
+def _current_trace_identity() -> Tuple[str, str]:
+    """Resolve the serving session and external request id for an ADX call."""
+    session_id = ""
+    parent_request_id = ""
+
+    def consider(span: Any) -> None:
+        nonlocal session_id, parent_request_id
+        sid, rid = _span_identity(span)
+        if sid and not session_id:
+            session_id = sid
+        if rid and not parent_request_id:
+            parent_request_id = rid
+
+    try:
+        from opentelemetry import trace
+
+        consider(trace.get_current_span())
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        pass
+    try:
+        from openjiuwen.extensions.observability.span_context import (
+            get_current_agent_span,
+            get_current_session_id,
+            get_current_tool_span,
+            get_root_span,
+        )
+
+        consider(get_current_tool_span())
+        consider(get_current_agent_span())
+        if not session_id:
+            session_id = _plain_text(get_current_session_id())
+        root = get_root_span(session_id=session_id) if session_id else get_root_span()
+        consider(root)
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        pass
+    return session_id, parent_request_id
 
 
 def _trace_headers() -> dict[str, str]:
-    """Propagate the current W3C trace context to ADX control-plane calls.
+    """Propagate the current W3C trace context and identity to ADX calls.
 
     ADX starts a new root span when neither ``traceparent`` nor a correlation
     id is supplied, which hides tool traffic from the caller trace. The active
     OpenTelemetry context wins; the process ``TRACEPARENT`` written by the
     Gateway sandbox launch is the fallback. A missing capability or a failed
-    injection must never affect the business request.
+    injection must never affect the business request. Identity headers travel
+    independently so a bad traceparent never drops them.
     """
     try:
         from opentelemetry import propagate
@@ -694,22 +870,313 @@ def _trace_headers() -> dict[str, str]:
         propagate.inject(carrier)
     except Exception:  # noqa: BLE001 - tracing must not break the caller
         carrier = {}
-    traceparent = str(carrier.get("traceparent") or "").strip()
-    if not traceparent:
-        traceparent = os.environ.get("TRACEPARENT", "").strip()
-        tracestate = os.environ.get("TRACESTATE", "").strip()
-        if not traceparent:
-            return {}
-        carrier = {"traceparent": traceparent}
-        if tracestate:
-            carrier["tracestate"] = tracestate
-    if len(traceparent) > _TRACEPARENT_MAX_LEN:
+    headers: dict[str, str] = {}
+    raw_traceparent = str(carrier.get("traceparent") or "").strip()
+    traceparent = None
+    if raw_traceparent:
+        traceparent = _normalize_traceparent(raw_traceparent)
+        if traceparent is not None:
+            carrier["traceparent"] = traceparent
+        else:
+            carrier = {}
+    else:
+        traceparent = _normalize_traceparent(os.environ.get("TRACEPARENT", "").strip())
+        if traceparent is not None:
+            tracestate = os.environ.get("TRACESTATE", "").strip()
+            carrier = {"traceparent": traceparent}
+            if tracestate:
+                carrier["tracestate"] = tracestate
+    if traceparent is not None:
+        parts = traceparent.split("-")
+        # ADX only derives the same trace id from a 32-hex correlation value.
+        if len(parts) == 4 and _lower_hex(parts[1], 32):
+            carrier["X-Trace-Id"] = parts[1]
+        headers.update(
+            {key: value for key, value in carrier.items() if key in _TRACE_HEADER_KEYS}
+        )
+    session_id, parent_request_id = _current_trace_identity()
+    session_header = _header_text(session_id)
+    if session_header:
+        headers[_HEADER_SESSION_ID] = session_header
+    parent_header = _header_text(parent_request_id)
+    if parent_header:
+        headers[_HEADER_PARENT_REQUEST_ID] = parent_header
+    return headers
+
+
+def _adx_tracer() -> Any:
+    try:
+        from openjiuwen.extensions.observability.setup import get_tracer
+
+        tracer = get_tracer(_ADX_TRACER_NAME)
+        if tracer is not None:
+            return tracer
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        pass
+    try:
+        from opentelemetry import trace
+
+        return trace.get_tracer(_ADX_TRACER_NAME)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _valid_span_context(span: Any) -> bool:
+    try:
+        context = span.get_span_context()
+        return bool(context is not None and context.trace_id and context.span_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _current_tool_span() -> Any:
+    try:
+        from openjiuwen.extensions.observability.span_context import get_current_tool_span
+
+        tool_span = get_current_tool_span()
+        if tool_span is not None and _valid_span_context(tool_span):
+            return tool_span
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _span_parent_context() -> Any:
+    try:
+        from opentelemetry import context as otel_context
+        from opentelemetry.trace import set_span_in_context
+
+        current = otel_context.get_current()
+        tool_span = _current_tool_span()
+        if tool_span is not None:
+            return set_span_in_context(tool_span, current)
+        return current
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _start_client_span(
+    *,
+    name: str,
+    method: str,
+    url: str,
+    action: str = "",
+    environment_id: Optional[str] = None,
+    environment_name: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> Any:
+    span = None
+    try:
+        from opentelemetry.trace import SpanKind
+
+        tracer = _adx_tracer()
+        if tracer is None:
+            return None
+        session_id, parent_request_id = _current_trace_identity()
+        span = tracer.start_span(name, kind=SpanKind.CLIENT, context=_span_parent_context())
+        if not _valid_span_context(span):
+            return None
+        parts = urllib.parse.urlsplit(url)
+        span.set_attribute("http.request.method", method)
+        if parts.hostname:
+            span.set_attribute("server.address", parts.hostname)
+        if parts.path:
+            span.set_attribute("url.path", parts.path)
+        if action:
+            span.set_attribute("adx.action", action)
+        if environment_id:
+            span.set_attribute("adx.environment_id", environment_id)
+            span.set_attribute(_ATTR_ENVIRONMENT_ID, environment_id)
+        if environment_name:
+            span.set_attribute(_ATTR_ENVIRONMENT_NAME, environment_name)
+        if session_id:
+            span.set_attribute(_ATTR_GEN_AI_CONVERSATION_ID, session_id)
+        if parent_request_id:
+            span.set_attribute(_ATTR_PARENT_REQUEST_ID, parent_request_id)
+        if request_id:
+            span.set_attribute(_ATTR_ADX_REQUEST_ID, request_id)
+        return span
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        if span is not None:
+            try:
+                span.end()
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
+
+def _end_client_span(span: Any) -> None:
+    if span is None:
+        return
+    try:
+        span.end()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _set_client_status(span: Any, status: int) -> None:
+    if span is None:
+        return
+    try:
+        span.set_attribute("http.response.status_code", status)
+        if status >= 400:
+            from opentelemetry.trace import Status, StatusCode as OtelStatusCode
+
+            span.set_status(Status(OtelStatusCode.ERROR, f"HTTP {status}"))
+            span.set_attribute("error.type", f"HTTP_{status}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_client_error(span: Any, error: BaseException) -> None:
+    if span is None:
+        return
+    try:
+        from opentelemetry.trace import Status, StatusCode as OtelStatusCode
+
+        span.set_attribute("error.type", type(error).__name__)
+        span.set_status(Status(OtelStatusCode.ERROR, type(error).__name__))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@contextmanager
+def _client_span(
+    *,
+    name: str,
+    method: str,
+    url: str,
+    action: str = "",
+    environment_id: Optional[str] = None,
+    environment_name: Optional[str] = None,
+    request_id: Optional[str] = None,
+):
+    span = _start_client_span(
+        name=name,
+        method=method,
+        url=url,
+        action=action,
+        environment_id=environment_id,
+        environment_name=environment_name,
+        request_id=request_id,
+    )
+    if span is None:
+        yield None
+        return
+    try:
+        from opentelemetry import context as otel_context
+        from opentelemetry.trace import set_span_in_context
+
+        token = otel_context.attach(set_span_in_context(span, otel_context.get_current()))
+    except Exception:  # noqa: BLE001
+        _end_client_span(span)
+        yield None
+        return
+    try:
+        yield span
+    except Exception as exc:  # noqa: BLE001
+        _record_client_error(span, exc)
+        raise
+    finally:
+        _end_client_span(span)
+        try:
+            otel_context.detach(token)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _trace_headers_for_call(span: Any = None) -> dict[str, str]:
+    if span is None:
+        span = _current_tool_span()
+    if span is None:
+        return _trace_headers()
+    try:
+        from opentelemetry import trace
+
+        with trace.use_span(
+            span,
+            end_on_exit=False,
+            record_exception=False,
+            set_status_on_exception=False,
+        ):
+            return _trace_headers()
+    except Exception:  # noqa: BLE001
+        return _trace_headers()
+
+
+def _explicit_header(headers: Optional[dict[str, str]], name: str) -> str:
+    for key, value in (headers or {}).items():
+        if str(key).lower() == name.lower():
+            return _header_text(value)
+    return ""
+
+
+def _operation_request_id(headers: Optional[dict[str, str]], request_id: Optional[str]) -> str:
+    """Resolve the ADX operation request id, reusing explicit retry keys."""
+    if request_id:
+        return _header_text(request_id)
+    for name in (_HEADER_ADX_REQUEST_ID, _HEADER_REQUEST_ID):
+        value = _explicit_header(headers, name)
+        if value:
+            return value
+    return uuid.uuid4().hex
+
+
+def _response_headers(headers: Any) -> dict[str, str]:
+    if headers is None:
         return {}
-    parts = traceparent.split("-")
-    # ADX only derives the same trace id from a 32-hex correlation value.
-    if len(parts) == 4 and len(parts[1]) == 32:
-        carrier["X-Trace-Id"] = parts[1]
-    return {key: value for key, value in carrier.items() if key in _TRACE_HEADER_KEYS}
+    try:
+        items = headers.items()
+    except Exception:  # noqa: BLE001 - tolerate test doubles
+        return {}
+    return {str(key).lower(): str(value) for key, value in items}
+
+
+def _response_request_id(body: Any, headers: dict[str, str]) -> str:
+    for key in ("x-request-id", "x-adx-request-id"):
+        value = _header_text(headers.get(key))
+        if value:
+            return value
+    if isinstance(body, dict):
+        direct = _header_text(body.get("requestId"))
+        if direct:
+            return direct
+        detail = _error_detail(body)
+        nested = _header_text(detail.get("requestId"))
+        if nested:
+            return nested
+        data = body.get("data")
+        if isinstance(data, dict):
+            nested = _header_text(data.get("requestId"))
+            if nested:
+                return nested
+    return ""
+
+
+def _record_response_identity(
+    span: Any,
+    *,
+    action: str,
+    status: int,
+    headers: dict[str, str],
+    body: Any,
+) -> None:
+    if span is None:
+        return
+    try:
+        request_id = _response_request_id(body, headers)
+        if request_id:
+            span.set_attribute(_ATTR_ADX_REQUEST_ID, request_id)
+        if action == "environment.create" and status == 200:
+            try:
+                environment_id = _decode_mgmt_data(body).get("environmentId")
+            except Exception:  # noqa: BLE001 - identity is best effort
+                environment_id = None
+            if isinstance(environment_id, str) and environment_id:
+                span.set_attribute("adx.environment_id", environment_id)
+                span.set_attribute(_ATTR_ENVIRONMENT_ID, environment_id)
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        pass
 
 
 def _adx_request(
@@ -719,39 +1186,92 @@ def _adx_request(
     payload: Optional[dict[str, Any]] = None,
     headers: Optional[dict[str, str]] = None,
     timeout: float = 30,
+    action: str = "",
+    environment_id: Optional[str] = None,
+    environment_name: Optional[str] = None,
+    span_name: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> tuple[int, Any]:
-    req_headers = {"Accept": "application/json"}
-    data = None
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        req_headers["Content-Type"] = "application/json"
-    # Caller-supplied headers are applied last and keep precedence.
-    req_headers.update(_trace_headers())
-    logger.info(
-        "[adx] request method=%s url=%s timeout=%s action=%s",
-        method,
-        url,
-        timeout,
-        payload.get("action") if payload else None,
-    )
-    request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    for key, value in (headers or {}).items():
-        request.add_unredirected_header(key, value)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            status = response.status
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        raw = exc.read()
-    if not raw:
-        return status, {}
-    try:
-        return status, json.loads(raw)
-    except ValueError:
-        if status >= 400:
-            return status, {"message": raw.decode("utf-8", errors="replace")}
-        raise
+    operation_id = _operation_request_id(headers, request_id)
+    if action in _ADX_SPAN_ACTIONS:
+        name = span_name or (f"adx.{action}" if action else f"adx.http.{method.lower()}")
+        span_context = _client_span(
+            name=name,
+            method=method,
+            url=url,
+            action=action,
+            environment_id=environment_id,
+            environment_name=environment_name,
+            request_id=operation_id,
+        )
+    else:
+        span_context = nullcontext(None)
+    with span_context as span:
+        req_headers = {"Accept": "application/json"}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            req_headers["Content-Type"] = "application/json"
+        # Caller-supplied headers are applied last and keep precedence.
+        req_headers.update(_trace_headers_for_call(span))
+        if operation_id:
+            if not _explicit_header(headers, _HEADER_REQUEST_ID):
+                req_headers[_HEADER_REQUEST_ID] = operation_id
+            if not _explicit_header(headers, _HEADER_ADX_REQUEST_ID):
+                req_headers[_HEADER_ADX_REQUEST_ID] = operation_id
+        logger.info(
+            "[adx] request method=%s url=%s timeout=%s action=%s",
+            method,
+            url,
+            timeout,
+            payload.get("action") if payload else None,
+        )
+        request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        for key, value in (headers or {}).items():
+            request.add_unredirected_header(key, value)
+        response_headers: dict[str, str] = {}
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                status = response.status
+                response_headers = _response_headers(getattr(response, "headers", None))
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            response_headers = _response_headers(getattr(exc, "headers", None))
+            raw = exc.read()
+        _set_client_status(span, status)
+        if not raw:
+            body: Any = {}
+            _record_response_identity(
+                span,
+                action=action,
+                status=status,
+                headers=response_headers,
+                body=body,
+            )
+            return status, body
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            if status >= 400:
+                body = {"message": raw.decode("utf-8", errors="replace")}
+                _record_response_identity(
+                    span,
+                    action=action,
+                    status=status,
+                    headers=response_headers,
+                    body=body,
+                )
+                return status, body
+            raise
+        _record_response_identity(
+            span,
+            action=action,
+            status=status,
+            headers=response_headers,
+            body=body,
+        )
+        return status, body
 
 
 def _invoke_url(base_url: str, environment_id: str) -> str:
@@ -851,6 +1371,8 @@ class _AdxProviderMixin:
     _lifecycle_locks: ClassVar[Dict[str, threading.RLock]] = {}
     # shared_key -> (environment_id, runtime)
     _shared_instances: ClassVar[Dict[str, Tuple[str, str, Dict[str, str]]]] = {}
+    # shared_key -> bounded cache of confirmed terminal create failures
+    _shared_failures: ClassVar[Dict[str, _TerminalFailure]] = {}
 
     _instance: Optional[str]
     _executor: str
@@ -940,7 +1462,11 @@ class _AdxProviderMixin:
             payload=body,
             headers=self._auth_headers,
             timeout=self._request_timeout(body.get("createTimeoutSeconds")),
+            action="environment.create",
+            environment_name=body["name"],
         )
+        if _is_terminal_create_error(status, response):
+            raise _terminal_create_error(status, response)
         if status == 409:
             environment_id = _error_detail(response).get("environmentId")
             if isinstance(environment_id, str) and environment_id and environment_id != "unknown":
@@ -951,6 +1477,8 @@ class _AdxProviderMixin:
                     return recovered, executor
                 if retry_conflict:
                     # The paused record disappeared between create and attach.
+                    # This is a new create operation: ADX caches the rejected
+                    # attempt by request id, so it must carry a fresh one.
                     return self._create_instance(retry_conflict=False)
             raise AdxHttpError(status, _http_error_message(response))
         if status != 200:
@@ -969,6 +1497,8 @@ class _AdxProviderMixin:
             f"{self._base_url()}{_ADX_INSTANCES}?instance_id={quoted}",
             headers=self._auth_headers,
             timeout=self._request_timeout(),
+            action="environment.state",
+            environment_id=environment_id,
         )
         if status != 200 or not isinstance(body, list):
             return None
@@ -1007,6 +1537,8 @@ class _AdxProviderMixin:
             payload={},
             headers={**self._auth_headers, "X-ADX-Request-ID": f"resume-{uuid.uuid4()}"},
             timeout=max(self._request_timeout(), _ADX_RESUME_TIMEOUT_SECONDS),
+            action="environment.resume",
+            environment_id=environment_id,
         )
         if status == 200:
             logger.info("[adx] resumed paused environment %s", environment_id)
@@ -1031,6 +1563,7 @@ class _AdxProviderMixin:
         processing_ms = int(max(0.0, timeout - ADX_PROCESSING_TIMEOUT_MARGIN_SECONDS) * 1000)
         if processing_ms > 0:
             headers[ADX_PROCESSING_TIMEOUT_HEADER] = str(processing_ms)
+        request_id = uuid.uuid4().hex
         for attempt in range(ADX_RESUME_RETRIES):
             status, body = _adx_request(
                 "POST",
@@ -1038,6 +1571,10 @@ class _AdxProviderMixin:
                 payload={"action": action, "args": args},
                 headers=headers,
                 timeout=timeout,
+                action=action,
+                environment_id=environment_id,
+                span_name="adx.environment.invoke",
+                request_id=request_id,
             )
             if status == 429:
                 message = "file search max_results exceeded; narrow the search"
@@ -1071,13 +1608,30 @@ class _AdxProviderMixin:
                 cached = self._shared_instances.get(shared_key)
                 if cached is not None:
                     return self._bind_instance(cached[0], cached[1])
+                failure = self._shared_failures.get(shared_key)
+                if failure is not None:
+                    if time.monotonic() < failure.expires_at:
+                        raise failure.error()
+                    self._shared_failures.pop(shared_key, None)
             if sleep_before_create:
                 time.sleep(ADX_RECREATE_SLEEP_SECONDS)
                 with self._shared_lock:
                     cached = self._shared_instances.get(shared_key)
                     if cached is not None:
                         return self._bind_instance(cached[0], cached[1])
-            environment_id, executor = self._create_instance()
+            try:
+                environment_id, executor = self._create_instance()
+            except AdxTerminalError as exc:
+                with self._shared_lock:
+                    self._shared_failures[shared_key] = _TerminalFailure(
+                        expires_at=time.monotonic() + ADX_CREATE_FAILURE_TTL_SECONDS,
+                        status=exc.status,
+                        message=str(exc),
+                        code=exc.code,
+                        retry=exc.retry,
+                        outcome=exc.outcome,
+                    )
+                raise
             duplicate: Optional[str] = None
             with self._shared_lock:
                 cached = self._shared_instances.get(shared_key)
@@ -1086,6 +1640,7 @@ class _AdxProviderMixin:
                     environment_id, executor, _ = cached
                 else:
                     self._shared_instances[shared_key] = (environment_id, executor, self._auth_headers)
+                    self._shared_failures.pop(shared_key, None)
                     logger.info(
                         "[adx] created environment executor=%s shared_key=%s",
                         executor,
@@ -1142,12 +1697,16 @@ class _AdxProviderMixin:
     def clear_shared_for_scope(cls, scope: str, *, suffix_prefix: str = "|") -> List[Tuple[str, str, Dict[str, str]]]:
         prefix = scope + suffix_prefix
         with cls._shared_lock:
-            keys = [k for k in cls._shared_instances if k == scope or k.startswith(prefix)]
+            keys = {
+                k for k in (*cls._shared_instances, *cls._shared_failures)
+                if k == scope or k.startswith(prefix)
+            }
         removed: List[Tuple[str, str, Dict[str, str]]] = []
         for key in sorted(keys):
             with cls._lifecycle_lock_for(key):
                 with cls._shared_lock:
                     cached = cls._shared_instances.pop(key, None)
+                    cls._shared_failures.pop(key, None)
                 if cached is not None:
                     removed.append((key, cached[0], cached[2]))
         return removed
@@ -1289,7 +1848,10 @@ class _AdxProviderMixin:
         query = urllib.parse.urlencode({"path": path, "type": "file"}, quote_via=urllib.parse.quote)
         quoted = urllib.parse.quote(environment_id, safe="")
         url = URL(f"{self._base_url()}{_ADX_INVOKE}/{quoted}/{action}?{query}", encoded=True)
-        headers = {"Accept-Encoding": "identity", **_trace_headers(), **self._auth_headers}
+        operation_id = uuid.uuid4().hex
+        headers = {"Accept-Encoding": "identity", **_trace_headers_for_call(), **self._auth_headers}
+        headers[_HEADER_REQUEST_ID] = operation_id
+        headers[_HEADER_ADX_REQUEST_ID] = operation_id
         if size is not None:
             headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(size)})
         timeout = self._request_timeout()
@@ -1310,6 +1872,8 @@ def _delete_environment(base_url: str, environment_id: str, headers: Dict[str, s
             _environment_url(base_url, environment_id),
             headers=headers,
             timeout=30,
+            action="environment.delete",
+            environment_id=environment_id,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("[adx] delete environment failed: %s", exc)

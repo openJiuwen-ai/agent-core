@@ -15,7 +15,9 @@ from openjiuwen.core.context_engine.schema.messages import (
     OffloadToolMessage,
     OffloadUserMessage,
 )
-from openjiuwen.core.controller.legacy.task.task import DependencyType, TaskStatus as LegacyTaskStatus
+from openjiuwen.core.controller.legacy.task.task import DependencyType
+from openjiuwen.core.controller.legacy.task.task import TaskStatus as LegacyTaskStatus
+from openjiuwen.core.controller.schema.event import EventType as SchemaEventType
 from openjiuwen.core.controller.schema.task import TaskStatus
 from openjiuwen.core.foundation.llm.schema.message import (
     AssistantMessage,
@@ -29,16 +31,12 @@ from openjiuwen.core.session.checkpointer import (
     SESSION_NAMESPACE_WORKFLOW,
     build_key_with_namespace,
 )
-from openjiuwen.core.session.checkpointer.inmemory import (
-    AgentStorage as InMemoryAgentStorage,
-    InMemoryCheckpointer,
-    WorkflowStorage as InMemoryWorkflowStorage,
-)
-from openjiuwen.core.session.checkpointer.persistence import (
-    AgentStorage as PersistenceAgentStorage,
-    PersistenceCheckpointer,
-    WorkflowStorage as PersistenceWorkflowStorage,
-)
+from openjiuwen.core.session.checkpointer.inmemory import AgentStorage as InMemoryAgentStorage
+from openjiuwen.core.session.checkpointer.inmemory import InMemoryCheckpointer
+from openjiuwen.core.session.checkpointer.inmemory import WorkflowStorage as InMemoryWorkflowStorage
+from openjiuwen.core.session.checkpointer.persistence import AgentStorage as PersistenceAgentStorage
+from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
+from openjiuwen.core.session.checkpointer.persistence import WorkflowStorage as PersistenceWorkflowStorage
 from openjiuwen.core.session.checkpointer.step_storage import (
     SESSION_NAMESPACE_AGENT_STEP,
     AgentStepStorage,
@@ -61,11 +59,9 @@ from openjiuwen.core.single_agent.interrupt.state import (
 )
 from openjiuwen.core.workflow.base import WorkflowExecutionState, WorkflowOutput
 from openjiuwen.core.workflow.components.llm.questioner_comp import ExecutionStatus
-from openjiuwen.extensions.checkpointer.redis.storage import (
-    AgentStorage as RedisAgentStorage,
-    GraphStore as RedisGraphStore,
-    WorkflowStorage as RedisWorkflowStorage,
-)
+from openjiuwen.extensions.checkpointer.redis.storage import AgentStorage as RedisAgentStorage
+from openjiuwen.extensions.checkpointer.redis.storage import GraphStore as RedisGraphStore
+from openjiuwen.extensions.checkpointer.redis.storage import WorkflowStorage as RedisWorkflowStorage
 from openjiuwen.harness.rails.interrupt.ask_user_rail import AskUserRequest
 from tests.unit_tests.core.session.checkpointer.test_persistence_storage import MockKVStore
 
@@ -184,6 +180,7 @@ def _rich_state() -> dict:
             "schema_task_status": TaskStatus.INPUT_REQUIRED,
             "task_type": TaskType.PLUGIN,
             "execution_status": ExecutionStatus.USER_INTERACT,
+            "event_type": SchemaEventType.TASK_INTERACTION,
         },
     }
 
@@ -193,18 +190,20 @@ async def test_step_storage_restricted_record_fails_closed_and_preserves_history
     kv = MockKVStore()
     writer = AgentStepStorage(kv)
     session = _make_agent_session()
-    session.state().update_global({
-        "context": {"cid": {"messages": [UserMessage(content="q")], "offload_messages": {}}}
-    })
+    session.state().update_global(
+        {"context": {"cid": {"messages": [UserMessage(content="q")], "offload_messages": {}}}}
+    )
     await writer.append(session, kind="step", iteration=0, query="q")
-    session.state().update_global({
-        "context": {
-            "cid": {
-                "messages": [UserMessage(content="q"), UserMessage(content="a")],
-                "offload_messages": {},
+    session.state().update_global(
+        {
+            "context": {
+                "cid": {
+                    "messages": [UserMessage(content="q"), UserMessage(content="a")],
+                    "offload_messages": {},
+                }
             }
         }
-    })
+    )
     await writer.append(session, kind="step", iteration=1, query="q")
 
     prefix = f"s1:{SESSION_NAMESPACE_AGENT_STEP}:agent-1:"
@@ -270,9 +269,7 @@ async def test_persistence_workflow_restricted_updates_do_not_partially_restore(
     session.state().update({"pending": "u"})
     await storage.save(session)
 
-    updates_blob_key = build_key_with_namespace(
-        "s1", SESSION_NAMESPACE_WORKFLOW, "wf-1", storage._UPDATE_BLOBS
-    )
+    updates_blob_key = build_key_with_namespace("s1", SESSION_NAMESPACE_WORKFLOW, "wf-1", storage._UPDATE_BLOBS)
     assert updates_blob_key in kv._store
     kv._store[updates_blob_key] = _forbidden_payload()
     before = dict(kv._store)
@@ -349,12 +346,14 @@ async def test_redis_workflow_recovery_fails_closed_on_restricted_blob():
     storage._serde = create_serializer("pickle")
     storage._ttl_seconds = None
     storage._refresh_on_read = False
-    storage._redis_store = _FakeRedisStore([
-        b"pickle",
-        pickle.dumps({"k": "v"}),
-        b"pickle",
-        _forbidden_payload(),
-    ])
+    storage._redis_store = _FakeRedisStore(
+        [
+            b"pickle",
+            pickle.dumps({"k": "v"}),
+            b"pickle",
+            _forbidden_payload(),
+        ]
+    )
 
     reader = _make_workflow_session()
     with pytest.raises(RestrictedUnpicklingError):

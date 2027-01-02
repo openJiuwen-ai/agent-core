@@ -92,7 +92,7 @@ class ShellProcessRegistry:
     def adopt(
         self, ticket: PendingShellSpawn, proc: ProcessHandle, owner: ProcessOwner | None, *, start: bool = True,
     ) -> None:
-        """Register a new process and its owner; pass start=False when a host launcher resumes the process."""
+        """Register ownership; ``start=False`` leaves resuming the command to its host launcher."""
         with self._lock:
             if ticket.cancelled:
                 raise asyncio.CancelledError("Session stopped while its shell command was starting")

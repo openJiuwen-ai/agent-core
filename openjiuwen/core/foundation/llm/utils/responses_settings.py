@@ -205,6 +205,26 @@ def switch_reasoning(switches: Mapping[str, Any]) -> ReasoningConfig:
     return ReasoningConfig(mode="enabled" if on else "auto", effort=effort)
 
 
+def turns_thinking_off(reasoning: Mapping[str, Any]) -> bool:
+    """Whether a ``reasoning`` dict as sent turns thinking off: effort ``"none"`` or ``"off"``, or ``enabled`` false."""
+    effort = reasoning.get("effort")
+    if isinstance(effort, str) and effort.strip().lower() in _DISABLED_EFFORTS:
+        return True
+    return _flag(reasoning.get("enabled")) is False
+
+
+def turns_thinking_on_without_effort(setting: Any) -> bool:
+    """Whether a planned reasoning setting turns thinking on and leaves the effort to the model.
+
+    That is ``mode: "enabled"`` with no effort, as a ``ReasoningConfig`` or its dict, which the
+    old switches (``enable_thinking``, ``thinking`` enabled) also become. Such a setting sends no
+    ``reasoning`` dict of its own.
+    """
+    if isinstance(setting, Mapping) and is_reasoning_config_intent(setting):
+        setting = ReasoningConfig(**setting)
+    return isinstance(setting, ReasoningConfig) and setting.mode == "enabled" and not setting.effort
+
+
 def _is_raw_reasoning(value: Any) -> bool:
     """Whether ``value`` is a ``reasoning`` dict sent as given, not read as a ``ReasoningConfig``."""
     return isinstance(value, Mapping) and not is_reasoning_config_intent(value)

@@ -88,7 +88,7 @@ user turn）。
 
 该 rail 用 **harness back-ref**（公共只读属性 `harness.active_round`）定位活跃 round —— inner loop 跑在
 TaskScheduler 的 exec task 里，ContextVar 读不到。详见 [`S_18`](../../../.agents/agent-docs/specs/agent_teams/S_18_harness-interaction-contract.md)
-与 [`F_60`](../../../.agents/agent-docs/features/agent_teams/F_60_native-harness-pause-abort-resume.md)。
+与 [`F_60`](../../../.agents/agent-docs/feature-impl/F_20260709_native-harness-pause-abort-resume.md)。
 
 ## 轨迹 turn（`turn.py`）
 
@@ -185,7 +185,10 @@ pause/resume。`checkpoint.py` 使用 JSON 信封和现有 VCS context codec 保
 恢复后 start 保持 IDLE、resume 延续原 Turn 和 queued receipt；不序列化活跃后台执行。
 统一工厂 `provider="native_v2"` 惰性加载本目录的 `NativeV2HarnessProvider`，复用同一 manifest
 装配逻辑，card/checkpoint provider 均为 native_v2。`provider="native"` 仍对应 DeepAgent。
-见 [F_97](../../../.agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md)。
+见 [F_97](../../../.agents/agent-docs/feature-impl/F_20260910_native-harness-protocol-adapter.md)。
+宿主声明 `MODEL_STREAM_OBSERVATION` 时，`agent.start` 之后（`_prepare` 可能重建内部 ReAct agent）
+才打开 `stream_model_events`，模型流 item 映射与 restart 处理复用 `DeepAgentHarness`（见
+`harness_providers/AGENTS.md` 不变量 13）；restart 的 ProviderEvent 以 `native_v2` 为 provider。
 
 ## 成员工具环境
 

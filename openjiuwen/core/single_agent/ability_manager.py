@@ -843,6 +843,10 @@ class AbilityManager:
         """Parse tool-call arguments and return any repaired JSON string."""
         if not isinstance(arguments, str):
             return arguments, None
+        # Zero-argument tool calls from OpenAI-compatible providers commonly
+        # arrive as empty/whitespace arguments (or omitted and normalized to "").
+        if not arguments.strip():
+            return {}, None
         try:
             return json.loads(arguments), None
         except (json.JSONDecodeError, AttributeError, TypeError) as exc:
@@ -1451,6 +1455,26 @@ class AbilityManager:
             if name not in reordered:
                 reordered[name] = card
         self._tools = reordered
+
+    def remove_agent_card(self, name: str) -> Optional[AgentCard]:
+        """Remove only an AgentCard ability by name.
+
+        Unlike :meth:`remove`, same-named ToolCard, WorkflowCard and MCP server
+        abilities are left untouched.  Team coordination code uses this when it
+        reconciles a supervisor's sub-agent surface without disturbing other
+        abilities that happen to share a name.
+
+        Args:
+            name: AgentCard name to remove.
+
+        Returns:
+            Removed AgentCard, or None if no AgentCard with that name exists.
+        """
+        card = self._agents.pop(name, None)
+        if card is not None:
+            self._hidden_agent_names.discard(name)
+            self._mark_registry_changed()
+        return card
 
     def get(self, name: str) -> Optional[Ability]:
         """Get an ability Card by name
@@ -2169,12 +2193,17 @@ class AbilityManager:
         client_tool = self._client_tool(self._tools[tool_call.name], tag)
         if client_tool is not None:
             context = ClientToolContext(tool_call=tool_call, session=session, agent=ctx.agent, callback_context=ctx)
-            # Complete with the arguments the client was asked to run.
-            raw_output = await _maybe_await(client_tool.complete(answer.request.arguments, result, context))
-            output = as_client_tool_output(raw_output, result, tool_name=tool_call.name)
+            # Complete with the arguments the client was asked to run. The default output reads a PDF's
+            # text, which takes time, so it's made off the event loop: the default complete runs in a
+            # thread, while one set on a subclass or an instance may be async, so it runs on the loop.
+            if getattr(client_tool.complete, "__func__", None) is ClientTool.complete:
+                raw_output = await asyncio.to_thread(client_tool.complete, answer.request.arguments, result, context)
+            else:
+                raw_output = await _maybe_await(client_tool.complete(answer.request.arguments, result, context))
+            output = await asyncio.to_thread(as_client_tool_output, raw_output, result, tool_name=tool_call.name)
             content = self._render_tool_result(client_tool, tool_call, output)
         else:
-            output = default_client_output(result, tool_name=tool_call.name)
+            output = await asyncio.to_thread(default_client_output, result, tool_name=tool_call.name)
             content = render_tool_output(output)
         logger.info("Client tool '%s' (%s) finished: status=%s", tool_call.name, tool_call.id, result.status.value)
         tool_msg = ToolMessage(content=content, tool_call_id=tool_call.id)
@@ -2564,6 +2593,16 @@ class AbilityManager:
             content=self._render_tool_result(tool, tool_call, result),
             tool_call_id=tool_call.id,
         )
+        extra = getattr(callback_context, "extra", None)
+        if extra is not None:
+            receipt = extra.pop("_relayed_background_receipt", None)
+            if receipt is not None and receipt[0] is result:
+                _, target_call_id, launch = receipt
+                tool_message.metadata = {
+                    "background_pending": True,
+                    "background_task_id": launch.task_id,
+                    "background_target_call_id": target_call_id,
+                }
 
         return result, tool_message
 

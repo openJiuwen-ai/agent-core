@@ -112,7 +112,8 @@ def _invoke_chat_completion(
 
     # Direct connection. The Windows system proxy returns 407 before the vision gateway answers.
     timeout = httpx.Timeout(120.0, connect=30.0)
-    with httpx.Client(trust_env=False, timeout=timeout) as http_client:
+    verify = True if config.verify_ssl is None else config.verify_ssl
+    with httpx.Client(trust_env=False, timeout=timeout, verify=verify) as http_client:
         client = OpenAI(
             api_key=config.api_key,
             base_url=config.base_url,

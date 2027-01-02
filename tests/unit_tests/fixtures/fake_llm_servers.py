@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, AsyncIterator, Literal, Optional, Union
 
 import httpx
@@ -191,8 +191,10 @@ async def faulty_stream(events: list[bytes], fault: Optional[StreamFault]) -> As
 class _Reply:
     status: int = 200
     error_message: str = ""
+    error_fields: tuple[tuple[str, str], ...] = ()
     text: str = ""
     reasoning: str = ""
+    sealed_reasoning: str = ""
     tool_calls: tuple[FakeToolCall, ...] = ()
     fault: Optional[StreamFault] = None
 
@@ -204,26 +206,48 @@ class FakeModelServer:
         self.requests: list[RecordedRequest] = []
         # Scripted faults that could not fire, one line each.
         self.unfired_faults: list[str] = []
+        # Send a Responses reply's sealed reasoning only when the request's ``include`` asks for it, as OpenAI does.
+        self.seal_only_when_asked = False
+        # Refuse a Responses request that sends back a sealed copy this server didn't send, as OpenAI refuses one
+        # from another organization (code ``invalid_encrypted_content``); the refusal takes no scripted reply.
+        # It names the newest such copy, as the ChatGPT login did live, or with the switch below the oldest.
+        self.refuse_foreign_sealed_copies = False
+        self.name_the_oldest_foreign_copy = False
         self._replies: list[_Reply] = []
+        self._sent_sealed: set[str] = set()
 
     def add_reply(
         self,
         *,
         text: str = "",
         reasoning: str = "",
+        sealed_reasoning: str = "",
         tool_calls: tuple[FakeToolCall, ...] | list[FakeToolCall] = (),
         fault: Optional[StreamFault] = None,
     ) -> None:
         """Queue the next answer.
 
         ``reasoning`` goes out as Chat ``reasoning_content`` (the DeepSeek
-        style) or as a Responses reasoning summary.
+        style) or as a Responses reasoning summary. ``sealed_reasoning`` is
+        the Responses reasoning item's ``encrypted_content``, in its done event;
+        without ``reasoning`` the item has no summary, as when none is asked for.
         """
-        self._replies.append(_Reply(text=text, reasoning=reasoning, tool_calls=tuple(tool_calls), fault=fault))
+        self._replies.append(
+            _Reply(
+                text=text,
+                reasoning=reasoning,
+                sealed_reasoning=sealed_reasoning,
+                tool_calls=tuple(tool_calls),
+                fault=fault,
+            )
+        )
 
-    def add_error(self, status: int, message: str = "fake provider error") -> None:
-        """Queue an HTTP error answer."""
-        self._replies.append(_Reply(status=status, error_message=message))
+    def add_error(
+        self, status: int, message: str = "fake provider error", *, param: str = "", code: str = ""
+    ) -> None:
+        """Queue an HTTP error answer; ``param`` and ``code`` go in the error object when given."""
+        fields = tuple((name, value) for name, value in (("param", param), ("code", code)) if value)
+        self._replies.append(_Reply(status=status, error_message=message, error_fields=fields))
 
     def transport(self) -> httpx.MockTransport:
         """An httpx transport that sends requests to this server, for explicit transport hooks."""
@@ -249,15 +273,26 @@ class FakeModelServer:
         if not path.endswith(("/chat/completions", "/responses")):
             return httpx.Response(404, json={"error": {"message": f"fake server has no route for {path}"}})
 
+        if path.endswith("/responses") and self.refuse_foreign_sealed_copies:
+            foreign = _foreign_sealed_item(body, self._sent_sealed, oldest=self.name_the_oldest_foreign_copy)
+            if foreign is not None:
+                error = {"message": f"The encrypted content for item {foreign} could not be verified.",
+                         "type": "invalid_request_error", "code": "invalid_encrypted_content"}
+                return httpx.Response(400, json={"error": error})
+
         reply = self._replies.pop(0) if self._replies else _Reply(text="ok")
         if reply.status != 200:
-            error = {"message": reply.error_message, "type": "invalid_request_error"}
+            error = {"message": reply.error_message, "type": "invalid_request_error", **dict(reply.error_fields)}
             return httpx.Response(reply.status, json={"error": error})
 
         body = body if isinstance(body, dict) else {}
         model = str(body.get("model") or "")
         number = len(self.requests)
         if path.endswith("/responses"):
+            if self.seal_only_when_asked and _SEALED_COPY_INCLUDE not in (body.get("include") or []):
+                reply = replace(reply, sealed_reasoning="")
+            if reply.sealed_reasoning:
+                self._sent_sealed.add(reply.sealed_reasoning)
             events = _responses_events(reply, model, number)
         elif body.get("stream"):
             include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -332,6 +367,21 @@ async def fake_model_server(monkeypatch) -> AsyncIterator[FakeModelServer]:
     yield server
     await reset_model_client_caches()
     server.assert_every_fault_fired()
+
+
+_SEALED_COPY_INCLUDE = "reasoning.encrypted_content"
+
+
+def _foreign_sealed_item(body: Any, sent: set[str], *, oldest: bool) -> Optional[str]:
+    """The id of the last (or first) reasoning item in a Responses request whose sealed copy isn't one in ``sent``."""
+    items = body.get("input") if isinstance(body, dict) else None
+    foreign = [
+        str(item.get("id") or "")
+        for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict) and item.get("type") == "reasoning"
+        and item.get("encrypted_content") and item.get("encrypted_content") not in sent
+    ]
+    return (foreign[0] if oldest else foreign[-1]) if foreign else None
 
 
 def _json_or_none(content: bytes) -> Any:
@@ -425,18 +475,20 @@ def _responses_events(reply: _Reply, model: str, number: int) -> list[bytes]:
         events.append({"type": "response.output_item.done", "output_index": index, "item": done})
         output.append(done)
 
-    if reply.reasoning:
+    if reply.reasoning or reply.sealed_reasoning:
         part = {"type": "summary_text", "text": reply.reasoning}
         item = {"id": f"rs_fake_{number}", "type": "reasoning", "summary": []}
+        sealed = {"encrypted_content": reply.sealed_reasoning} if reply.sealed_reasoning else {}
+        summary_events = [
+            {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": {**part, "text": ""}},
+            {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": reply.reasoning},
+            {"type": "response.reasoning_summary_text.done", "summary_index": 0, "text": reply.reasoning},
+            {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": part},
+        ]
         add_item(
             item,
-            [
-                {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": {**part, "text": ""}},
-                {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": reply.reasoning},
-                {"type": "response.reasoning_summary_text.done", "summary_index": 0, "text": reply.reasoning},
-                {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": part},
-            ],
-            {**item, "summary": [part]},
+            summary_events if reply.reasoning else [],
+            {**item, "summary": [part] if reply.reasoning else [], **sealed},
         )
     if reply.text:
         part = {"type": "output_text", "text": reply.text, "annotations": []}

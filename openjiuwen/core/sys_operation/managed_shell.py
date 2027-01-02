@@ -4,7 +4,7 @@
 """Invocation-local ownership and output for a runtime-managed shell command."""
 
 import asyncio
-import codecs
+import time
 from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 import anyio
 
+from openjiuwen.core.sys_operation._output_decoder import create_output_decoder
 from openjiuwen.core.sys_operation._process_owner import ProcessOwner
 
 if TYPE_CHECKING:
@@ -53,11 +54,14 @@ class ManagedShellRun:
 
     def __init__(self, excerpt_max_chars: int, *, keep_foreground_output: bool = False) -> None:
         self.started: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        self.started_at: int | None = None
         self._collectors: tuple[asyncio.Task, ...] = ()
         self._foreground: dict[str, list[str]] | None = (
             {"stdout": [], "stderr": []} if keep_foreground_output else None
         )
         self.owner: ProcessOwner | None = None
+        # Encoding for output lines that are not valid UTF-8; set by the shell before collect().
+        self.fallback_encoding: str | None = None
         self.exit_code: int | None = None
         self.stdout = ""
         self.stderr = ""
@@ -67,18 +71,21 @@ class ManagedShellRun:
     async def _drain(self, stream: asyncio.StreamReader | None, channel: str, encoding: str) -> None:
         if stream is None:
             return
-        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        decoder = create_output_decoder(encoding, self.fallback_encoding)
         while True:
             chunk = await stream.read(65536)
             decoded = decoder.decode(chunk, final=not chunk)
             if decoded:
                 if self._foreground is not None:
                     self._foreground[channel].append(decoded)
-                text = getattr(self, channel) + decoded
-                self.truncated |= len(text) > self._limit
-                setattr(self, channel, text[-self._limit:] if self._limit else "")
+                self._append_tail(channel, decoded)
             if not chunk:
                 return
+
+    def _append_tail(self, channel: str, added: str) -> None:
+        text = getattr(self, channel) + added
+        self.truncated |= len(text) > self._limit
+        setattr(self, channel, text[-self._limit:] if self._limit else "")
 
     async def collect(self, process: asyncio.subprocess.Process, encoding: str) -> None:
         """Signal readiness after pipes are attached; stop and reap on every exit."""
@@ -88,6 +95,7 @@ class ManagedShellRun:
             asyncio.create_task(process.wait()),
         )
         try:
+            self.started_at = time.time_ns() // 1_000_000
             self.started.set_result(asyncio.get_running_loop().time())
             await asyncio.wait(self._collectors)
             for task in self._collectors:
@@ -114,6 +122,12 @@ class ManagedShellRun:
         if self._foreground is None:
             return self.stdout, self.stderr
         return "".join(self._foreground["stdout"]), "".join(self._foreground["stderr"])
+
+    def append_stderr(self, text: str) -> None:
+        """Add a host notice to both the foreground result and the bounded tail."""
+        if self._foreground is not None:
+            self._foreground["stderr"].append(text)
+        self._append_tail("stderr", text)
 
     async def close(self, process: asyncio.subprocess.Process, tasks: Sequence[asyncio.Task] = ()) -> None:
         """Close the process tree, drain outstanding readers and reap the command."""

@@ -9,6 +9,10 @@ class DeepAgent(BaseAgent):
 
 高层智能体，委托内部 `ReActAgent` 执行。支持单轮调用和外层任务循环两种模式。Rails 在首次 `invoke()` 时延迟异步注册。
 
+启用 `enable_task_loop` 时，同一实例的 `invoke()`、`stream()` 和交互轮次 `run_one_round()` 互斥，即使会话不同。重叠调用抛出 `BaseError`（`DEEPAGENT_RUNTIME_ERROR`）。并行执行请使用不同实例。
+
+流从首次迭代开始占用实例。提前结束消费时建议调用 `aclose()`。如果流暂停在输出分片处，同一个 asyncio 任务再次执行 `invoke()` 或迭代新流，会先关闭旧流，之后无法继续读取旧流。其他任务不能接管该流。
+
 **属性**:
 
 | 属性 | 类型 | 说明 |
@@ -152,6 +156,23 @@ async def abort(
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `session` | `Optional[Session]` | 当前会话（未使用） |
+
+---
+
+### 本地 Shell 后台任务
+
+宿主在 `await agent.start(...)` 后使用这些方法管理当前交互的本地 Bash 和 PowerShell。它们不注册为模型工具。
+
+| 方法 | 行为 |
+|---|---|
+| `set_background_task_state_callback(callback, *, allow_manual=False)` | 注册轻量同步回调，传入 `None` 解除注册。开启手动交接需要同时提供回调和 `allow_manual=True`。回调接收 `TaskUpdate`，耗时 I/O 由宿主另行调度。 |
+| `list_background_tasks()` | 返回完整 `TaskSnapshot`，包含已交接的 `tasks` 和仍在前台的 `candidates`。 |
+| `await move_to_background(turn_id, tool_call_ids)` | 按当前轮调用 ID 交接原进程。返回每个调用的状态和可用的任务 ID。关闭自动交接时仍可手动交接。容量不足时返回 `at_capacity`，调用继续前台执行。 |
+| `await cancel_background_task(task_id)` | 定向停止后台任务并等待清理。返回 `cancelled`、`already_terminal` 或 `not_found`。手动终止成功后，取消通知随本次交互的下一次模型请求送达，不单独触发请求。 |
+| `remove_background_task(task_id)` | 仅删除本次交互中指定的已结束任务记录。实际删除返回 `True`，否则返回 `False`。不终止进程，待发通知继续投递。 |
+| `has_background_work()` | 判断宿主是否仍需保留这次交互以执行后台任务或投递通知。仅剩待发送的取消通知时返回 `False`。 |
+
+接管后命令沿用原硬超时。运行时保存有限的终态和输出摘要。宿主在向用户展示命令、错误和摘要前，应校验访问权限并脱敏。
 
 ---
 

@@ -5,14 +5,16 @@
 import inspect
 import json
 import re
+import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Container, Iterable, Mapping
 from copy import deepcopy
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from openjiuwen.core.common.logging import LogEventType, llm_logger
 from openjiuwen.core.foundation.llm.reasoning import reasoning_request_controls
 from openjiuwen.core.foundation.llm.request_context import is_disabled_thinking_fallback_allowed
+from openjiuwen.core.foundation.llm.utils.responses_tool_images import IMAGE_LABEL_PREFIX
 
 
 _DISABLED_THINKING_TYPES = {"disabled"}
@@ -69,6 +71,22 @@ _TOP_P_FIELD = re.compile(r"(?<![a-z0-9_])top_p(?![a-z0-9_])")
 _MAX_TOP_P_CACHE_ENTRIES = 128
 _MAX_TEMPERATURE_CACHE_ENTRIES = 128
 _MAX_FIELD_CACHE_ENTRIES = 128
+# OpenAI refuses a readable summary until the organisation is verified ("...verified to generate
+# reasoning summaries"), with param "reasoning.summary". A router may pass the error on wrapped, without a param.
+_REASONING_SUMMARY_PARAM = "reasoning.summary"
+_REASONING_SUMMARY_TEXT = re.compile(r"\breasoning(?: summar(?:y|ies)\b|\.summary\b)")
+_MAX_REASONING_SUMMARY_CACHE_ENTRIES = 128
+# A refused sealed reasoning copy: OpenAI's code, or text naming encrypted content or a thinking signature.
+_SEALED_COPY_REFUSAL_CODE = "invalid_encrypted_content"
+_SEALED_COPY_REFUSAL_TEXT = re.compile(
+    r"\bencrypted[ _]content\b|\b(?:thinking|reasoning)\b.*\bsignature\b|\bsignature\b.*\b(?:thinking|reasoning)\b"
+)
+# The refused sealed copies a client remembers, for all its models together. One request can carry many, so
+# more than the rest.
+_MAX_REFUSED_SEALED_COPY_ENTRIES = 1024
+# Builds a request with readable text in place of its sealed copies (all, or those keyed in the set), and
+# returns it with the keys of the copies it replaced, or None when it replaced none.
+ReadableReasoning = Callable[[Mapping[str, Any], Optional[Container[str]]], Optional[tuple[dict[str, Any], list[str]]]]
 _TEMPERATURE_FIELD = re.compile(r"\btemperature\b")
 _UNSUPPORTED_TEMPERATURE = re.compile(
     r"\b(?:unsupported|unknown|unrecognized) (?:parameter|field)[:\s]+['\"`]?temperature\b"
@@ -82,6 +100,95 @@ _DEFAULT_TEMPERATURE_ONLY = re.compile(
     r"|\b(?:only (?:be (?:set to )?)?|temperature['\"`]? must be (?:set to )?)['\"`]?1(?:\.0+)?['\"`]?"
     r"(?=\s*(?:is (?:allowed|accepted|supported)\b|(?:for|when|with)\b|[.!)]?$))"
 )
+_MAX_TOOL_IMAGE_LAYOUT_CACHE_ENTRIES = 128
+# A refusal of the list-shaped tool output names the output and its shape ("expected a string") ...
+_TOOL_OUTPUT_FIELD = re.compile(r"function_call_output|(?<![\w])output(?![\w])")
+_TOOL_OUTPUT_SHAPE = re.compile(r"\b(?:string|str|array|list)\b")
+# ... and is not about the image itself or a value's length, which the other layout can't fix. OpenAI's
+# "string too long ... maximum length" names an output and a string too.
+_NOT_THE_LAYOUT = re.compile(
+    r"image[ _](?:format|input|size|url|data)|aspect ratio|too large|too long|maximum length|exceeds|size limit"
+    r"|dimension|pixels?\b"
+)
+_TOOL_OUTPUT_LABEL_PREFIXES = {
+    "input_image": IMAGE_LABEL_PREFIX,
+    "input_file": "File loaded from ",
+    "input_video": "Video loaded from ",
+}
+# OpenRouter, for a model that takes no audio or video: HTTP 404 "No endpoints found that support input audio"
+# (or "input video").
+_TOOL_MEDIA_REFUSAL = re.compile(r"no endpoints found that support input (audio|video)")
+_MAX_TOOL_MEDIA_CACHE_ENTRIES = 128
+# OpenAI: "Each request can include up to 64 MiB of decoded audio across all recordings, including audio from
+# earlier turns and tool results." Past it the error code is audio_too_large; its guide gives no HTTP status.
+_AUDIO_TOO_LARGE = re.compile(r"\baudio_too_large\b")
+# The tool clips a client remembers as audio_too_large, for all its models together.
+_MAX_TOO_LARGE_TOOL_AUDIO_ENTRIES = 1024
+
+
+class ToolMediaClip(NamedTuple):
+    """One tool audio or video sent in the user message after the tool results (see :class:`ToolMediaFollowup`).
+
+    ``pointer`` is what the call's output says in place of ``note``, the clip's stored note, and ``parts``
+    are its label and part in the message. An audio clip's ``over_limit_note`` says the request's audio is
+    over the model's limit, for a request refused as ``audio_too_large``.
+    """
+
+    call_id: str
+    kind: str
+    pointer: str
+    note: str
+    parts: tuple[dict[str, Any], ...]
+    over_limit_note: str = ""
+
+    @property
+    def key(self) -> str:
+        """The clip's key in later requests: its call and what the call's output says of it."""
+        return f"{self.call_id}\n{self.pointer}"
+
+
+class _ModelKeys:
+    """The keys a ``(model, key)`` memory holds for one model, for ``in`` tests."""
+
+    def __init__(self, memory: Container[tuple[str, str]], model_key: str) -> None:
+        self._memory = memory
+        self._model_key = model_key
+
+    def __contains__(self, key: object) -> bool:
+        return (self._model_key, key) in self._memory
+
+
+def _stored_note(kinds: Container[str]) -> Callable[[ToolMediaClip], Optional[str]]:
+    """The stored note of each tool clip of ``kinds``, for :meth:`RequestParameterFallback._with_tool_media_notes`."""
+    return lambda clip: clip.note if clip.kind in kinds else None
+
+
+def _over_limit_note(keys: Optional[Container[str]] = None) -> Callable[[ToolMediaClip], Optional[str]]:
+    """The over-limit note of each tool audio, or of those keyed in ``keys``."""
+    return lambda clip: clip.over_limit_note if clip.kind == "audio" and (keys is None or clip.key in keys) else None
+
+
+class ToolMediaFollowup(dict):
+    """The user message after a run of tool outputs that holds their audio and video, with a record of each clip.
+
+    ``message`` holds each clip's parts in turn. The records travel with the request body, as
+    :class:`ReasoningWithCallerSummary` does, so a refused clip can be put back to its note in its call's
+    output (see :class:`RequestParameterFallback`).
+    """
+
+    def __init__(self, message: Mapping[str, Any], clips: Iterable[ToolMediaClip]) -> None:
+        super().__init__(message)
+        self.clips = tuple(clips)
+
+
+class ReasoningWithCallerSummary(dict):
+    """A request's ``reasoning`` dict whose ``summary`` the caller set, so it is sent, and refused, as given.
+
+    Any other summary is the client's, and is retried without when refused (see
+    :class:`RequestParameterFallback`). The mark travels in the request body, so overrides and custom
+    transports written before the retry existed pass it on with no new keyword. A ``reasoning`` dict
+    replaced on the way loses the mark, and its summary counts as the client's.
+    """
 
 
 class RequestParameterFallback:
@@ -96,8 +203,31 @@ class RequestParameterFallback:
     refused ``temperature`` or ``top_p``, and ``retry_without_fields`` for each
     field it names. ``retry_without_disabled_reasoning`` runs the disabled-thinking
     recovery on every request, not only inside the scope, for the Responses clients:
-    it counts only a refusal of ``reasoning.effort: "none"``. Each refusal is
-    remembered only once a retry without the field works.
+    it counts only a refusal of ``reasoning.effort: "none"``. ``retry_without_reasoning_summary``
+    retries a refused ``reasoning.summary`` without it, so the request still gets its answer
+    (with no readable summary), but only a summary the client added: a value the caller set (a
+    :class:`ReasoningWithCallerSummary`) is sent, and refused, as given.
+    Each refusal is remembered only once a retry without the field works.
+    ``readable_reasoning`` builds the request with readable text in
+    place of its sealed reasoning copies (see ``ReadableReasoning``). A request whose sealed copy
+    is refused is sent once more with every sealed copy it carries replaced. Once that works, the
+    copy the refusal names by its item id is remembered for that model, in memory only, together
+    with every sealed copy before it in the request (in a history moved from another account, the
+    older copies are that account's); when the refusal names none of them, every copy the request
+    carried is. Later requests send the remembered copies as text up front, and the copies after the
+    named one still go whole: if the server names an older copy first, each newer copy it can't read
+    costs one more refused request. With ``retry_tool_images_separately``, a Responses request whose
+    tool outputs carry images, and that the endpoint refuses for that shape, is sent once more with
+    the images in a user message after the outputs; the model is remembered. With
+    ``retry_tool_media_as_notes``, a request that the endpoint refuses for a tool's audio or video sent after
+    the tool results (see :class:`ToolMediaFollowup`) is sent once more with those clips back to their
+    notes; the model and the kind refused are remembered. A request refused as ``audio_too_large`` (OpenAI's
+    64 MiB of decoded audio per request) is sent once more with every tool audio sent that way as a note
+    saying the request's audio is over the limit, and those clips are remembered for the model, so later
+    requests send them with that note and newer audio goes.
+    Every retry runs only when the request is refused as it opens: an error a server reports in the
+    response stream after accepting the request, as the ChatGPT login does for input-size errors, is
+    raised as it is.
     """
 
     def __init__(
@@ -110,6 +240,10 @@ class RequestParameterFallback:
         retry_without_top_p: bool = False,
         retry_without_fields: Iterable[str] = (),
         retry_without_disabled_reasoning: bool = False,
+        retry_without_reasoning_summary: bool = False,
+        readable_reasoning: Optional[ReadableReasoning] = None,
+        retry_tool_images_separately: bool = False,
+        retry_tool_media_as_notes: bool = False,
     ) -> None:
         self._provider = provider
         self._api_label = api_label
@@ -118,19 +252,72 @@ class RequestParameterFallback:
         self._retry_without_top_p = retry_without_top_p
         self._retry_fields = {name: self._field_pattern(name) for name in retry_without_fields}
         self._retry_without_disabled_reasoning = retry_without_disabled_reasoning
+        self._retry_without_reasoning_summary = retry_without_reasoning_summary
+        self._readable_reasoning = readable_reasoning
+        self._retry_tool_images_separately = retry_tool_images_separately
+        self._retry_tool_media_as_notes = retry_tool_media_as_notes
+        self._models_rejecting_reasoning_summary: OrderedDict[str, None] = OrderedDict()
         self._models_rejecting_disabled_thinking: OrderedDict[str, None] = OrderedDict()
         self._models_rejecting_stop: OrderedDict[str, None] = OrderedDict()
         self._rejected_temperatures: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._rejected_top_p: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._rejected_fields: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._models_refusing_tool_output_lists: OrderedDict[str, None] = OrderedDict()
+        # (model, "audio" or "video") of a tool's clips refused after the tool results.
+        self._models_refusing_tool_media: OrderedDict[tuple[str, str], None] = OrderedDict()
+        # (model, clip key) of the tool audio sent as notes since an audio_too_large refusal.
+        self._too_large_tool_audio: OrderedDict[tuple[str, str], None] = OrderedDict()
+        # (model, sealed copy key) of the sealed copies sent as text since a refusal. Unlike the other
+        # memories it is read whole, so it has a lock: threads may share a client.
+        self._refused_sealed_copies: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._refused_sealed_copies_lock = threading.Lock()
+
+    def __getstate__(self) -> dict[str, Any]:
+        # A lock can't be copied or pickled, and a model is deep-copied (the prompt-tune tools copy an
+        # agent's model calls); a copy gets a lock of its own instead (see __setstate__).
+        state = self.__dict__.copy()
+        del state["_refused_sealed_copies_lock"]
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._refused_sealed_copies_lock = threading.Lock()
+
+    def use_readable_reasoning(self, readable_reasoning: Optional[ReadableReasoning]) -> None:
+        """Build readable bodies with ``readable_reasoning`` from now on, for a client taking this policy over."""
+        self._readable_reasoning = readable_reasoning
 
     def apply_cached(self, params: dict[str, Any]) -> dict[str, Any]:
+        """``params`` without the fields refused before (see the class docstring).
+
+        A remembered summary refusal leaves out only a summary the client added, not one the caller
+        set (see :class:`ReasoningWithCallerSummary`).
+        """
         if self._retry_without_stop and "stop" in params and self._model_key(params) in self._models_rejecting_stop:
             params = self._without_stop(params)
         model_key = self._model_key(params)
+        if (
+            self._retry_tool_images_separately
+            and model_key in self._models_refusing_tool_output_lists
+            and self._has_tool_output_lists(params)
+        ):
+            params = self._with_tool_images_separate(params)
+        if self._retry_tool_media_as_notes and model_key:
+            kinds = {kind for kind in ("audio", "video") if (model_key, kind) in self._models_refusing_tool_media}
+            stored = _stored_note(kinds)
+            over_limit = _over_limit_note(_ModelKeys(self._too_large_tool_audio, model_key))
+            notes = self._with_tool_media_notes(params, lambda clip: stored(clip) or over_limit(clip))
+            if notes is not None:
+                params, _ = notes
         for name in self._retry_fields:
             if (model_key, name) in self._rejected_fields and self._has_field(params, name):
                 params = self._without_field(params, name)
+        if (
+            self._retry_without_reasoning_summary
+            and model_key in self._models_rejecting_reasoning_summary
+            and self._has_added_reasoning_summary(params)
+        ):
+            params = self._without_reasoning_summary(params)
         scoped = is_disabled_thinking_fallback_allowed()
         if scoped or self._retry_without_disabled_reasoning:
             if model_key in self._models_rejecting_disabled_thinking and self._has_disabled_thinking_params(params):
@@ -146,6 +333,13 @@ class RequestParameterFallback:
         retry_temperature = scoped or self._retry_without_temperature
         if retry_temperature and self._sampling_cache_key(params, "temperature") in self._rejected_temperatures:
             params = self._without_field(params, "temperature")
+        if self._readable_reasoning is not None and model_key:
+            with self._refused_sealed_copies_lock:
+                refused = {key for model, key in self._refused_sealed_copies if model == model_key}
+            readable = self._readable_reasoning(params, refused) if refused else None
+            if readable is not None:
+                params, replaced = readable
+                self._remember_sealed_copies(model_key, replaced)
         return params
 
     async def call(
@@ -156,6 +350,7 @@ class RequestParameterFallback:
         is_stream: bool,
         before_attempt: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
     ) -> Any:
+        """Send ``params`` with ``create``, retrying once per refused setting the policy covers."""
         scoped = is_disabled_thinking_fallback_allowed()
         retry_temperature = scoped or self._retry_without_temperature
         retry_disabled_thinking = scoped or self._retry_without_disabled_reasoning
@@ -166,6 +361,10 @@ class RequestParameterFallback:
                 self._retry_without_stop,
                 self._retry_without_top_p,
                 self._retry_fields,
+                self._retry_without_reasoning_summary,
+                self._readable_reasoning is not None,
+                self._retry_tool_images_separately,
+                self._retry_tool_media_as_notes,
             )
         ):
             if before_attempt is not None:
@@ -177,17 +376,48 @@ class RequestParameterFallback:
         # A refused temperature or top_p, with the value sent; remembered once the retry works.
         rejected_sampling: dict[str, Any] = {}
         rejected_stop = False
+        rejected_summary = False
         rejected_fields: list[str] = []
         rejected_disabled_thinking = False
+        rejected_tool_output_lists = False
+        rejected_tool_media: list[str] = []
+        too_large_tool_audio: list[ToolMediaClip] = []
+        # Keys of the refused sealed copies, sent as text by the retry; remembered once that request works.
+        refused_sealed_copies: list[str] = []
         # Each recovery removes the fields it matches, so it can run only once.
         while True:
+            retrying = "with model defaults"
             try:
                 if before_attempt is not None:
                     await before_attempt(request_params)
                 result = await create(**request_params)
             except Exception as exc:
                 rejected_field = self._refused_retry_field(request_params, exc)
-                if self._retry_without_stop and "stop" in request_params and self._rejects_stop(exc):
+                kind = self._refused_tool_media_kind(exc) if self._retry_tool_media_as_notes else None
+                notes = self._with_tool_media_notes(request_params, _stored_note({kind})) if kind else None
+                if notes is None and self._retry_tool_media_as_notes:
+                    if _AUDIO_TOO_LARGE.search(self._exception_text(exc).lower()):
+                        kind = None
+                        notes = self._with_tool_media_notes(request_params, _over_limit_note())
+                if notes is not None and kind is not None:
+                    request_params, _ = notes
+                    rejected_tool_media.append(kind)
+                    rejected_option = f"a tool's {kind} after the tool results"
+                    retrying = "with its note"
+                elif notes is not None:
+                    request_params, too_large_tool_audio = notes
+                    rejected_option = "the request's audio as too large"
+                    retrying = "with the tools' audio as notes"
+                elif (
+                    self._retry_tool_images_separately
+                    and self._has_tool_output_lists(request_params)
+                    and self._rejects_tool_output_list(exc)
+                ):
+                    request_params = self._with_tool_images_separate(request_params)
+                    rejected_tool_output_lists = True
+                    rejected_option = "images inside tool results"
+                    retrying = "with the images in a user message"
+                elif self._retry_without_stop and "stop" in request_params and self._rejects_stop(exc):
                     request_params = self._without_stop(request_params)
                     rejected_stop = True
                     rejected_option = "stop"
@@ -203,24 +433,47 @@ class RequestParameterFallback:
                     rejected_sampling["top_p"] = self._sent_value(request_params, "top_p")
                     request_params = self._without_field(request_params, "top_p")
                     rejected_option = "top_p"
-                elif rejected_field is not None:
-                    rejected_fields.append(rejected_field)
-                    request_params = self._without_field(request_params, rejected_field)
-                    rejected_option = rejected_field
-                elif not retry_disabled_thinking:
-                    raise exc
-                elif self._has_disabled_thinking_params(request_params) and (
-                    self._refuses_effort_none(exc)
-                    if self._retry_without_disabled_reasoning
-                    else self._is_disabled_thinking_rejection(exc)
+                elif (
+                    self._retry_without_reasoning_summary
+                    and self._has_added_reasoning_summary(request_params)
+                    and self._rejects_reasoning_summary(exc)
                 ):
-                    request_params = self._without_disabled_thinking_params(request_params)
-                    rejected_disabled_thinking = True
-                    rejected_option = "disabled thinking"
+                    request_params = self._without_reasoning_summary(request_params)
+                    rejected_summary = True
+                    rejected_option = _REASONING_SUMMARY_PARAM
                 else:
-                    raise exc
+                    # The request with each sealed copy as readable text, once, when the server refuses one;
+                    # built only here, once none of the settings above explains the refusal.
+                    readable = None
+                    if (
+                        self._readable_reasoning is not None
+                        and not refused_sealed_copies
+                        and self._refuses_sealed_reasoning(exc)
+                    ):
+                        readable = self._readable_reasoning(request_params, None)
+                    if readable is not None:
+                        request_params, replaced = readable
+                        refused_sealed_copies = self._refused_sealed_copies_named(exc, replaced)
+                        rejected_option = "a sealed reasoning copy"
+                        retrying = "with its readable text"
+                    elif rejected_field is not None:
+                        rejected_fields.append(rejected_field)
+                        request_params = self._without_field(request_params, rejected_field)
+                        rejected_option = rejected_field
+                    elif not retry_disabled_thinking:
+                        raise exc
+                    elif self._has_disabled_thinking_params(request_params) and (
+                        self._refuses_effort_none(exc)
+                        if self._retry_without_disabled_reasoning
+                        else self._is_disabled_thinking_rejection(exc)
+                    ):
+                        request_params = self._without_disabled_thinking_params(request_params)
+                        rejected_disabled_thinking = True
+                        rejected_option = "disabled thinking"
+                    else:
+                        raise exc
                 llm_logger.warning(
-                    f"{self._api_label} model rejected {rejected_option}; retrying with model defaults.",
+                    f"{self._api_label} model rejected {rejected_option}; retrying {retrying}.",
                     event_type=LogEventType.LLM_CALL_ERROR,
                     model_name=model_key,
                     model_provider=self._provider,
@@ -247,7 +500,44 @@ class RequestParameterFallback:
                         self._remember(
                             self._models_rejecting_disabled_thinking, model_key, _MAX_DISABLED_THINKING_CACHE_ENTRIES
                         )
+                    if rejected_summary:
+                        self._remember(
+                            self._models_rejecting_reasoning_summary, model_key, _MAX_REASONING_SUMMARY_CACHE_ENTRIES
+                        )
+                    self._remember_sealed_copies(model_key, refused_sealed_copies)
+                    if rejected_tool_output_lists:
+                        self._remember(
+                            self._models_refusing_tool_output_lists, model_key, _MAX_TOOL_IMAGE_LAYOUT_CACHE_ENTRIES
+                        )
+                    for kind in rejected_tool_media:
+                        self._remember(
+                            self._models_refusing_tool_media, (model_key, kind), _MAX_TOOL_MEDIA_CACHE_ENTRIES
+                        )
+                    for clip in too_large_tool_audio:
+                        self._remember(
+                            self._too_large_tool_audio, (model_key, clip.key), _MAX_TOO_LARGE_TOOL_AUDIO_ENTRIES
+                        )
                 return result
+
+    def _remember_sealed_copies(self, model_key: str, keys: Iterable[str]) -> None:
+        with self._refused_sealed_copies_lock:
+            for key in keys:
+                self._remember(self._refused_sealed_copies, (model_key, key), _MAX_REFUSED_SEALED_COPY_ENTRIES)
+
+    @classmethod
+    def _refused_sealed_copies_named(cls, exc: BaseException, keys: list[str]) -> list[str]:
+        """Of the sealed copies a request carried (``keys``, in request order), those to remember.
+
+        The copy the refusal names, as the ChatGPT login's does ("...for item rs_..."), and every copy
+        before it; all of ``keys`` when the refusal names none of them.
+        """
+        text = cls._exception_text(exc)
+        named = [
+            place
+            for place, key in enumerate(keys)
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])", text)
+        ]
+        return keys[: named[-1] + 1] if named else keys
 
     @staticmethod
     def _remember(cache: OrderedDict, key: Any, max_entries: int) -> None:
@@ -278,6 +568,179 @@ class RequestParameterFallback:
                 text = text.replace(name, " ")
         refused = [name for name in sent if self._rejects_field(exc, name, self._retry_fields[name], text=text)]
         return max(refused, key=lambda name: _naming_strength(text, name), default=None)
+
+    @staticmethod
+    def _has_added_reasoning_summary(params: Mapping[str, Any]) -> bool:
+        """Whether ``params`` carries a summary the client added: one not marked as the caller's."""
+        reasoning = params.get("reasoning")
+        return (
+            isinstance(reasoning, Mapping)
+            and "summary" in reasoning
+            and not isinstance(reasoning, ReasoningWithCallerSummary)
+        )
+
+    @staticmethod
+    def _without_reasoning_summary(params: Mapping[str, Any]) -> dict[str, Any]:
+        """``params`` without ``reasoning.summary``; a ``reasoning`` left empty is left out too."""
+        cleaned = dict(params)
+        reasoning = {key: value for key, value in params["reasoning"].items() if key != "summary"}
+        if reasoning:
+            cleaned["reasoning"] = reasoning
+        else:
+            del cleaned["reasoning"]
+        return cleaned
+
+    @classmethod
+    def _rejects_reasoning_summary(cls, exc: BaseException) -> bool:
+        """Whether ``exc`` refuses the readable summary: ``param`` names it, or the text speaks of summaries."""
+        if cls._exception_status_code(exc) != 400:
+            return False
+        body = cls._exception_attr(exc, "body")
+        error = body.get("error", body) if isinstance(body, Mapping) else None
+        param = str(error.get("param") or "").strip().lower() if isinstance(error, Mapping) else ""
+        if param:
+            return param == _REASONING_SUMMARY_PARAM
+        return bool(_REASONING_SUMMARY_TEXT.search(cls._exception_text(exc).lower()))
+
+    @classmethod
+    def _refuses_sealed_reasoning(cls, exc: BaseException) -> bool:
+        """Whether ``exc`` refuses a sealed reasoning copy the request sent back.
+
+        OpenAI says so with the code ``invalid_encrypted_content``; a wrapped error, or another
+        provider, with text naming encrypted content or a thinking signature. A refused
+        ``include`` of the sealed copy is not one.
+        """
+        if cls._exception_status_code(exc) != 400:
+            return False
+        body = cls._exception_attr(exc, "body")
+        error = body.get("error", body) if isinstance(body, Mapping) else None
+        if isinstance(error, Mapping) and str(error.get("code") or "").strip().lower() == _SEALED_COPY_REFUSAL_CODE:
+            return True
+        text = cls._exception_text(exc).lower()
+        return "include" not in text and bool(_SEALED_COPY_REFUSAL_TEXT.search(text))
+
+    @staticmethod
+    def _has_tool_output_lists(params: Mapping[str, Any]) -> bool:
+        input_items = params.get("input")
+        return isinstance(input_items, list) and any(
+            isinstance(item, Mapping)
+            and item.get("type") == "function_call_output"
+            and isinstance(item.get("output"), list)
+            for item in input_items
+        )
+
+    @staticmethod
+    def _with_tool_images_separate(params: Mapping[str, Any]) -> dict[str, Any]:
+        """Move images, files and videos into one user message after each group of tool outputs.
+
+        Keep the tool's own text in its output. Only a matching media label moves with the first part.
+        """
+        converted: list[Any] = []
+        moved: list[Any] = []
+        for item in params.get("input") or []:
+            is_output = isinstance(item, Mapping) and item.get("type") == "function_call_output"
+            if is_output and isinstance(item.get("output"), list):
+                parts = [part for part in item["output"] if isinstance(part, Mapping)]
+                first_media = next(
+                    (index for index, part in enumerate(parts) if part.get("type") in _TOOL_OUTPUT_LABEL_PREFIXES),
+                    len(parts),
+                )
+                if 0 < first_media < len(parts):
+                    previous = parts[first_media - 1]
+                    label = str(previous.get("text") or "")
+                    prefix = _TOOL_OUTPUT_LABEL_PREFIXES[parts[first_media]["type"]]
+                    if previous.get("type") == "input_text" and label.startswith(prefix):
+                        first_media -= 1
+                text = "\n".join(str(part.get("text") or "") for part in parts[:first_media])
+                converted.append({**item, "output": text})
+                moved.extend(dict(part) for part in parts[first_media:])
+                continue
+            if moved and not is_output:
+                converted.append({"role": "user", "content": moved})
+                moved = []
+            converted.append(item)
+        if moved:
+            converted.append({"role": "user", "content": moved})
+        cleaned = dict(params)
+        cleaned["input"] = converted
+        return cleaned
+
+    @staticmethod
+    def _with_tool_media_notes(
+        params: Mapping[str, Any], note_for: Callable[[ToolMediaClip], Optional[str]]
+    ) -> Optional[tuple[dict[str, Any], list[ToolMediaClip]]]:
+        """``params`` with each tool clip that ``note_for`` gives a note for back to that note in its call's
+        output, and those clips; None when there is none.
+
+        The clip leaves its user message (see :class:`ToolMediaFollowup`), and a message left empty goes too.
+        """
+        items = params.get("input")
+        if not isinstance(items, list):
+            return None
+        notes: dict[str, list[tuple[ToolMediaClip, str]]] = {}
+        converted: list[Any] = []
+        for item in items:
+            chosen = [note_for(clip) for clip in item.clips] if isinstance(item, ToolMediaFollowup) else []
+            if any(note is not None for note in chosen):
+                content, start = list(item.get("content") or []), 0
+                kept_clips, kept_parts = [], []
+                for clip, note in zip(item.clips, chosen):
+                    end = start + len(clip.parts)
+                    if note is not None:
+                        notes.setdefault(clip.call_id, []).append((clip, note))
+                    else:
+                        kept_clips.append(clip)
+                        kept_parts.extend(content[start:end])
+                    start = end
+                if kept_clips:
+                    converted.append(ToolMediaFollowup({**item, "content": kept_parts}, kept_clips))
+                continue
+            converted.append(item)
+        if not notes:
+            return None
+
+        def with_notes(text: Any, clips: list[tuple[ToolMediaClip, str]]) -> Any:
+            for clip, note in clips:
+                text = text.replace(clip.pointer, note, 1) if isinstance(text, str) else text
+            return text
+
+        for index, item in enumerate(converted):
+            clips = notes.get(item.get("call_id")) if isinstance(item, Mapping) else None
+            if not clips or item.get("type") != "function_call_output":
+                continue
+            output = item.get("output")
+            if isinstance(output, list):  # a file inside it, after the tool's text
+                output = [
+                    {**part, "text": with_notes(part.get("text"), clips)}
+                    if isinstance(part, Mapping) and part.get("type") == "input_text" else part
+                    for part in output
+                ]
+            converted[index] = {**item, "output": with_notes(output, clips)}
+        cleaned = dict(params)
+        cleaned["input"] = converted
+        return cleaned, [clip for clips in notes.values() for clip, _ in clips]
+
+    @classmethod
+    def _refused_tool_media_kind(cls, exc: BaseException) -> Optional[str]:
+        """``"audio"`` or ``"video"`` when ``exc`` says the model takes no input of that kind, else None."""
+        match = _TOOL_MEDIA_REFUSAL.search(cls._exception_text(exc).lower())
+        return match[1] if match else None
+
+    @classmethod
+    def _rejects_tool_output_list(cls, exc: BaseException) -> bool:
+        """Whether ``exc`` refuses the list shape of a tool output, not an image in it.
+
+        An image refused for its format, size or shape, or a value refused as too long, fails the same
+        way in the other layout, and OpenRouter's "No endpoints found that support image input" means a
+        text-only model.
+        """
+        status_code = cls._exception_status_code(exc)
+        if status_code is None or not 400 <= status_code < 500 or status_code in _DISABLED_THINKING_NON_RETRY_STATUSES:
+            return False
+        text = cls._exception_text(exc).lower()
+        if _NOT_THE_LAYOUT.search(text):
+            return False
+        return bool(_TOOL_OUTPUT_FIELD.search(text) and _TOOL_OUTPUT_SHAPE.search(text))
 
     @staticmethod
     def _without_stop(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -461,7 +924,12 @@ class RequestParameterFallback:
 
         reasoning = params.get("reasoning")
         if isinstance(reasoning, Mapping):
-            reasoning_params = dict(reasoning)
+            # A caller's summary keeps its mark, so it is still sent, and refused, as given.
+            reasoning_params = (
+                ReasoningWithCallerSummary(reasoning)
+                if isinstance(reasoning, ReasoningWithCallerSummary)
+                else dict(reasoning)
+            )
             if cls._is_false_flag(reasoning.get("enabled")):
                 reasoning_params.pop("enabled")
             if cls._is_disabled_reasoning_effort(reasoning.get("effort")):
